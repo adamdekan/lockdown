@@ -618,6 +618,26 @@ func (s *State) ActiveTask(agent *Node, resource string, now time.Time) *Task {
 	return best
 }
 
+// SealRequest encrypts the request text to everyone who may approve it, plus
+// the requester.
+func (s *State) SealRequest(r *Request, t RequestText) error {
+	res := s.Policy.Resource(r.Resource)
+	req := s.Nodes[r.Node]
+	if res == nil || req == nil {
+		return errors.New("unknown resource or requester")
+	}
+	to := []string{req.Recipient}
+	for _, n := range s.Nodes {
+		if s.live(n) != nil && n.ID != req.ID && s.ApproverOK(r, n) == nil {
+			to = append(to, n.Recipient)
+		}
+	}
+	b, _ := json.Marshal(t)
+	var err error
+	r.Sealed, err = Seal(b, to)
+	return err
+}
+
 // Grant is an approval in force.
 type Grant struct {
 	Request   string

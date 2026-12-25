@@ -1,0 +1,559 @@
+// Package gateway brokers privileged sessions. It is the only component that
+// can decrypt credentials. Users and agents reach resources through it, it
+// authorizes, injects the credential, records, and ends the session as soon as
+// the authorization no longer holds.
+package gateway
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"filippo.io/age"
+	"github.com/adamdekan/lockdown/internal/audit"
+	"github.com/adamdekan/lockdown/internal/control"
+	"github.com/adamdekan/lockdown/internal/mesh"
+	"github.com/adamdekan/lockdown/internal/policy"
+	"github.com/adamdekan/lockdown/internal/trust"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/time/rate"
+)
+
+type Gateway struct {
+	Self     *trust.Node
+	Key      *trust.Key
+	Identity age.Identity
+	HostKey  ssh.Signer
+	Ledger   *trust.Ledger
+	Mesh     *mesh.Engine
+	Stack    mesh.Stack
+	Audit    *audit.Log
+	Ctl      *control.Client
+	Dir      string
+	Log      *slog.Logger
+
+	mu        sync.Mutex
+	sessions  map[string]*Session
+	listeners map[string]*listener
+	limits    map[string]*rate.Limiter
+	sso       map[string]ssoResult
+	cancels   map[uint64]func()
+	seen      map[string]int64 // highest secret version used, survives restarts
+	lastLink  atomic.Int64
+	kick      chan struct{}
+	recq      chan struct{}
+}
+
+type listener struct {
+	res  *policy.Resource
+	lns  []net.Listener
+	stop context.CancelFunc
+}
+
+// Linked records contact with a control server.
+func (g *Gateway) Linked() { g.lastLink.Store(time.Now().Unix()) }
+
+// Kick re-evaluates everything, for example because the ledger changed.
+func (g *Gateway) Kick() {
+	select {
+	case g.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (g *Gateway) Init() error {
+	g.sessions, g.listeners = map[string]*Session{}, map[string]*listener{}
+	g.limits, g.sso, g.cancels = map[string]*rate.Limiter{}, map[string]ssoResult{}, map[uint64]func(){}
+	g.kick, g.recq = make(chan struct{}, 1), make(chan struct{}, 1)
+	g.seen = map[string]int64{}
+	if b, err := os.ReadFile(filepath.Join(g.Dir, "secrets.seen")); err == nil {
+		if err := json.Unmarshal(b, &g.seen); err != nil {
+			return err
+		}
+	}
+	return os.MkdirAll(filepath.Join(g.Dir, "rec"), 0o700)
+}
+
+func (g *Gateway) Run(ctx context.Context) error {
+	if err := g.serveAPI(ctx); err != nil {
+		return err
+	}
+	go g.shipRecordings(ctx)
+	go g.vaultLoop(ctx)
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		g.reconcile(ctx)
+		g.recheck()
+		select {
+		case <-ctx.Done():
+			g.mu.Lock()
+			ss := make([]*Session, 0, len(g.sessions))
+			for _, s := range g.sessions {
+				ss = append(ss, s)
+			}
+			g.mu.Unlock()
+			for _, s := range ss {
+				s.End("gateway shutdown")
+			}
+			return nil
+		case <-g.kick:
+		case <-t.C:
+		}
+	}
+}
+
+// reconcile opens and closes listeners to match policy.
+func (g *Gateway) reconcile(ctx context.Context) {
+	st := g.Ledger.State()
+	want := map[string]*policy.Resource{}
+	if st.Policy != nil && st.LiveNode(g.Self.ID) != nil {
+		for _, r := range st.Policy.Resources {
+			if g.Self.HasTag(r.Gateway) {
+				want[r.Name] = r
+			}
+		}
+	}
+	for name, l := range g.listeners {
+		r := want[name]
+		if r != nil && r.Type == l.res.Type && r.Port == l.res.Port && r.VIP4 == l.res.VIP4 {
+			continue // handlers look up the current definition themselves
+		}
+		l.stop()
+		for _, x := range l.lns {
+			x.Close()
+		}
+		g.Stack.DelAddr(l.res.VIP4)
+		g.Stack.DelAddr(l.res.VIP6)
+		delete(g.listeners, name)
+	}
+	for name, r := range want {
+		if g.listeners[name] != nil {
+			continue
+		}
+		lctx, stop := context.WithCancel(ctx)
+		l := &listener{res: r, stop: stop}
+		var err error
+		for _, a := range []netip.Addr{r.VIP6, r.VIP4} {
+			if err = g.Stack.AddAddr(a); err != nil {
+				break
+			}
+			var ln net.Listener
+			if ln, err = g.Stack.ListenTCP(netip.AddrPortFrom(a, uint16(r.Port))); err != nil {
+				break
+			}
+			l.lns = append(l.lns, ln)
+		}
+		if err != nil {
+			g.Log.Error("cannot serve resource", "resource", name, "err", err)
+			stop()
+			for _, x := range l.lns {
+				x.Close()
+			}
+			continue
+		}
+		g.listeners[name] = l
+		for _, ln := range l.lns {
+			go g.serve(lctx, name, r.Type, ln)
+		}
+		g.Log.Info("serving", "resource", name, "type", r.Type, "vip", r.VIP6)
+	}
+}
+
+func (g *Gateway) serve(ctx context.Context, name, typ string, ln net.Listener) {
+	if typ == "http" || typ == "mcp" {
+		s := &http.Server{Handler: g.httpHandler(name), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
+		context.AfterFunc(ctx, func() { s.Close() })
+		s.Serve(ln)
+		return
+	}
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		go func() {
+			defer c.Close()
+			defer func() {
+				if p := recover(); p != nil {
+					g.Log.Error("session handler", "resource", name, "panic", p)
+				}
+			}()
+			n := g.Mesh.WhoIs(c.RemoteAddr())
+			if n == nil {
+				return
+			}
+			switch typ {
+			case "ssh":
+				g.serveSSH(ctx, c, n, name)
+			case "postgres":
+				g.servePostgres(ctx, c, n, name)
+			case "tcp":
+				g.serveTCP(ctx, c, n, name)
+			}
+		}()
+	}
+}
+
+// Access is one thing a principal wants to do.
+type Access struct {
+	Node     *trust.Node
+	Resource string
+	Action   string
+	Op       string // digest of the exact operation, for per request approval
+	Summary  string // shown to approvers, sealed
+	Facts    policy.Facts
+}
+
+type authz struct {
+	res   *policy.Resource
+	v     policy.Verdict
+	grant *trust.Grant
+	task  *trust.Task
+}
+
+var errGone = errors.New("resource does not exist")
+
+// authorize evaluates current verified state. It has no side effects.
+func (g *Gateway) authorize(a *Access) (authz, error) { return g.evaluate(a, true) }
+
+func (g *Gateway) evaluate(a *Access, wait bool) (authz, error) {
+	st := g.Ledger.State()
+	now := time.Now()
+	var z authz
+	if st.Policy == nil {
+		return z, errors.New("no valid policy")
+	}
+	if st.LiveNode(g.Self.ID) == nil {
+		return z, errors.New("this gateway is revoked or expired")
+	}
+	if d := now.Sub(time.Unix(g.lastLink.Load(), 0)); d > st.Policy.OfflineMax.D() {
+		return z, errors.New("no contact with a control server for too long, refusing on stale state")
+	}
+	if err := st.Live(st.Nodes[a.Node.ID], now); err != nil {
+		return z, fmt.Errorf("identity is no longer valid: %w", err)
+	}
+	z.res = st.Policy.Resource(a.Resource)
+	if z.res == nil || !g.Self.HasTag(z.res.Gateway) {
+		return z, errGone
+	}
+	f := a.Facts
+	f.Now = now
+	if a.Node.Kind == "agent" {
+		if z.task = st.ActiveTask(a.Node, a.Resource, now); z.task != nil {
+			f.Task, f.Purpose = true, z.task.Purpose
+		}
+	}
+	f.SSO = g.ssoFresh(st, a.Node, now, wait)
+	op := ""
+	if z.res.Approval.PerRequest {
+		op = a.Op
+	}
+	if z.grant = st.Granted(a.Node, a.Resource, a.Action, op, now); z.grant != nil {
+		f.Approved, f.Approvals = true, len(z.grant.Approvers)
+	}
+	z.v = st.Engine.Decide(st.Principal(a.Node), a.Action, st.Engine.TargetFor(z.res), f)
+	return z, nil
+}
+
+func (g *Gateway) event(typ string, a *Access, z *authz) audit.Event {
+	st := g.Ledger.State()
+	ev := audit.Event{Type: typ, Principal: st.Principal(a.Node).String(), User: a.Node.User, Node: a.Node.ID, Resource: a.Resource, Action: a.Action, Detail: map[string]string{}}
+	if z != nil {
+		ev.Outcome, ev.Policies = string(z.v.Outcome), z.v.Policies
+		if z.task != nil {
+			ev.Task, ev.Purpose = z.task.ID, z.task.Purpose
+		}
+		if z.grant != nil {
+			ev.Detail["request"] = z.grant.Request
+			ev.Detail["approved_by"] = strings.Join(z.grant.Approvers, ",")
+		}
+	}
+	if a.Op != "" {
+		ev.Detail["op_sha256"] = a.Op
+	}
+	return ev
+}
+
+// DeniedError explains a refusal to the caller.
+type DeniedError struct {
+	Outcome policy.Outcome
+	Request string
+	Msg     string
+}
+
+func (e *DeniedError) Error() string { return e.Msg }
+
+// admit authorizes with all side effects: the audit event, the approval
+// request when one is needed, and the single use of a per request approval.
+// The event is durable before access is given; if it cannot be, nobody gets in.
+func (g *Gateway) admit(ctx context.Context, typ string, a *Access) (authz, error) {
+	z, err := g.authorize(a)
+	if err != nil {
+		ev := g.event(typ, a, nil)
+		ev.Outcome, ev.Detail["reason"] = "deny", err.Error()
+		g.Audit.Write(ev)
+		return z, &DeniedError{policy.Deny, "", err.Error()}
+	}
+	if z.v.Outcome == policy.Allow && !g.rateOK(z.res, a.Node) {
+		z.v.Outcome = policy.Deny
+		ev := g.event(typ, a, &z)
+		ev.Detail["reason"] = "rate limit"
+		g.Audit.Write(ev)
+		return z, &DeniedError{policy.Deny, "", "rate limit reached for this resource"}
+	}
+	if z.v.Outcome == policy.Allow && z.grant != nil && z.res.Approval.PerRequest {
+		ok, err := g.Ctl.Claim(ctx, "op/"+z.grant.Request, 0)
+		if err != nil || !ok {
+			// Used up, or use cannot be recorded. Ask again.
+			z.v.Outcome, z.v.Needs = policy.NeedsApproval, []string{"approval"}
+			if err != nil {
+				return z, &DeniedError{policy.Deny, "", "approval cannot be redeemed while no control server is reachable"}
+			}
+		}
+	}
+	de := &DeniedError{Outcome: z.v.Outcome}
+	switch z.v.Outcome {
+	case policy.Allow:
+		if err := g.Audit.Write(g.event(typ, a, &z)); err != nil {
+			return z, &DeniedError{policy.Deny, "", "the audit log is unavailable, access refused"}
+		}
+		return z, nil
+	case policy.NeedsApproval:
+		id, err := g.fileRequest(ctx, a, z.res)
+		if err != nil {
+			de.Msg = "approval is required but the request could not be filed: " + err.Error()
+		} else {
+			de.Request = id
+			de.Msg = "approval required, request " + id + " is waiting for " + strings.Join(z.res.Approval.By, " or ")
+		}
+	case policy.NeedsSSO:
+		de.Msg = "a fresh single sign-on is required, run: lockdown login"
+	case policy.NeedsTask:
+		de.Msg = "this agent has no active task for " + a.Resource + ", its sponsor must start one"
+	default:
+		de.Msg = fmt.Sprintf("denied by policy: %s on %s", a.Action, a.Resource)
+	}
+	ev := g.event(typ, a, &z)
+	if de.Request != "" {
+		ev.Detail["request"] = de.Request
+	}
+	if len(z.v.Errors) > 0 {
+		ev.Detail["policy_error"] = strings.Join(z.v.Errors, "; ")
+	}
+	g.Audit.Write(ev)
+	return z, de
+}
+
+// fileRequest reuses an open request for the same access when there is one.
+func (g *Gateway) fileRequest(ctx context.Context, a *Access, res *policy.Resource) (string, error) {
+	st := g.Ledger.State()
+	op := ""
+	if res.Approval.PerRequest {
+		op = a.Op
+	}
+	for id, r := range st.Requests {
+		if r.Node == a.Node.ID && r.Resource == a.Resource && r.Action == a.Action && r.Op == op &&
+			len(st.Approvals[id]) == 0 && time.Since(r.Created) < 30*time.Minute {
+			return id, nil
+		}
+	}
+	r := &trust.Request{ID: trust.NewID(), Node: a.Node.ID, Resource: a.Resource, Action: a.Action, Op: op,
+		Window: min(res.Approval.MaxWindow.D(), time.Hour), Created: time.Now(), Via: g.Self.ID}
+	t := trust.RequestText{Summary: a.Summary}
+	if a.Facts.Purpose != "" {
+		t.Reason = a.Facts.Purpose
+	}
+	if tk := st.ActiveTask(a.Node, a.Resource, time.Now()); tk != nil {
+		t.Reason = tk.Purpose
+	}
+	if err := st.SealRequest(r, t); err != nil {
+		return "", err
+	}
+	env, err := trust.Sign(st.Net, trust.KRequest, r, g.Key)
+	if err != nil {
+		return "", err
+	}
+	if _, err := g.Ctl.Put(ctx, env); err != nil {
+		return "", err
+	}
+	g.Ledger.Put(&trust.Item{Kind: trust.KRequest, ID: r.ID, Env: env})
+	return r.ID, nil
+}
+
+func (g *Gateway) rateOK(r *policy.Resource, n *trust.Node) bool {
+	if r.Limits.PerMinute == 0 {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	k := n.ID + "/" + r.Name
+	l := g.limits[k]
+	if l == nil || l.Burst() != r.Limits.PerMinute {
+		l = rate.NewLimiter(rate.Limit(float64(r.Limits.PerMinute)/60), r.Limits.PerMinute)
+		g.limits[k] = l
+	}
+	return l.Allow()
+}
+
+// Session is a live privileged connection.
+type Session struct {
+	ID      string
+	Access  *Access
+	Started time.Time
+	Rec     *Recorder
+	Ctx     context.Context
+	g       *Gateway
+	cancel  context.CancelFunc
+	once    sync.Once
+	max     time.Duration
+	reason  string
+	detail  map[string]string
+}
+
+// open admits an access and starts a recorded session.
+func (g *Gateway) open(ctx context.Context, a *Access, header any) (*Session, *authz, error) {
+	id := g.Self.ID + "-" + trust.NewID()
+	z, err := g.admit(ctx, "session.request", a)
+	if err != nil {
+		return nil, nil, err
+	}
+	s := &Session{ID: id, Access: a, Started: time.Now(), g: g, max: z.res.Limits.MaxSession.D(), detail: map[string]string{}}
+	s.Ctx, s.cancel = context.WithCancel(ctx)
+	if z.res.Type != "tcp" {
+		if s.Rec, err = g.newRecorder(id, header, func(err error) { s.End("recording failed: " + err.Error()) }); err != nil {
+			s.cancel()
+			return nil, nil, &DeniedError{policy.Deny, "", "the session cannot be recorded, access refused"}
+		}
+	}
+	ev := g.event("session.start", a, &z)
+	ev.Session = id
+	if err := g.Audit.Write(ev); err != nil {
+		s.cancel()
+		return nil, nil, &DeniedError{policy.Deny, "", "the audit log is unavailable, access refused"}
+	}
+	g.mu.Lock()
+	g.sessions[id] = s
+	g.mu.Unlock()
+	return s, &z, nil
+}
+
+// Note adds a value to the closing audit event.
+func (s *Session) Note(k, v string) { s.g.mu.Lock(); s.detail[k] = v; s.g.mu.Unlock() }
+
+// End closes the session once and records why.
+func (s *Session) End(reason string) {
+	s.once.Do(func() {
+		s.reason = reason
+		s.cancel()
+		s.g.mu.Lock()
+		delete(s.g.sessions, s.ID)
+		det := map[string]string{"reason": reason, "duration": time.Since(s.Started).Round(time.Millisecond).String()}
+		for k, v := range s.detail {
+			det[k] = v
+		}
+		s.g.mu.Unlock()
+		if s.Rec != nil {
+			n, sum := s.Rec.Close()
+			det["recording_chunks"], det["recording_sha256"] = fmt.Sprint(n), sum
+		}
+		ev := s.g.event("session.end", s.Access, nil)
+		ev.Session, ev.Detail = s.ID, det
+		if err := s.g.Audit.Write(ev); err != nil {
+			s.g.Log.Error("audit", "err", err)
+		}
+	})
+}
+
+// Reason is why the session ended, valid after End.
+func (s *Session) Reason() string { return s.reason }
+
+// recheck ends every session that would not be allowed any more.
+func (g *Gateway) recheck() {
+	g.mu.Lock()
+	ss := make([]*Session, 0, len(g.sessions))
+	for _, s := range g.sessions {
+		ss = append(ss, s)
+	}
+	g.mu.Unlock()
+	for _, s := range ss {
+		if time.Since(s.Started) > s.max {
+			s.End("maximum session time reached")
+			continue
+		}
+		z, err := g.evaluate(s.Access, false)
+		if err != nil {
+			s.End(err.Error())
+		} else if z.v.Outcome != policy.Allow && !(z.v.Outcome == policy.NeedsApproval && z.res.Approval.PerRequest) {
+			s.End("access withdrawn: now " + string(z.v.Outcome))
+		}
+	}
+}
+
+func (g *Gateway) SessionCount() int { g.mu.Lock(); defer g.mu.Unlock(); return len(g.sessions) }
+
+var simpleRE = regexp.MustCompile(`^[A-Za-z0-9 _./:=@%+,-]+$`)
+
+// tlsConfig builds the client configuration for an upstream.
+func tlsConfig(t policy.TLS, host string) (*tls.Config, error) {
+	c := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host}
+	if t.ServerName != "" {
+		c.ServerName = t.ServerName
+	}
+	if t.CA != "" {
+		c.RootCAs = x509.NewCertPool()
+		if !c.RootCAs.AppendCertsFromPEM([]byte(t.CA)) {
+			return nil, errors.New("tls.ca holds no certificate")
+		}
+	}
+	return c, nil
+}
+
+// waitApproval blocks an interactive user until the request is decided.
+func (g *Gateway) waitApproval(ctx context.Context, a *Access) bool {
+	end := time.Now().Add(10 * time.Minute)
+	for time.Now().Before(end) {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(300 * time.Millisecond):
+		}
+		z, err := g.authorize(a)
+		if err != nil || (z.v.Outcome != policy.NeedsApproval && z.v.Outcome != policy.Allow) {
+			return false
+		}
+		if z.v.Outcome == policy.Allow {
+			return true
+		}
+		st := g.Ledger.State()
+		for id, r := range st.Requests {
+			if r.Node == a.Node.ID && r.Resource == a.Resource && r.Action == a.Action && time.Since(r.Created) < 10*time.Minute &&
+				slices.ContainsFunc(st.Approvals[id], func(x *trust.Approval) bool { return !x.Approve }) {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+// LinkedAt restores the time of the last contact after a restart.
+func (g *Gateway) LinkedAt(t time.Time) { g.lastLink.Store(t.Unix()) }

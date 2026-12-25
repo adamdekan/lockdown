@@ -156,12 +156,18 @@ type Request struct {
 	Node     string        `json:"node"`
 	Resource string        `json:"resource"`
 	Action   string        `json:"action"`
-	Op       string        `json:"op,omitempty"` // digest of the exact operation
-	Summary  string        `json:"summary,omitempty"`
-	Reason   string        `json:"reason,omitempty"`
+	Op       string        `json:"op,omitempty"`     // digest of the exact operation
+	Sealed   []byte        `json:"sealed,omitempty"` // RequestText for approvers and requester only
 	Window   time.Duration `json:"window"`
 	Created  time.Time     `json:"created"`
 	Via      string        `json:"via,omitempty"` // gateway that filed it for the node
+}
+
+// RequestText is what an approver reads. It can contain commands or SQL, so it
+// is encrypted and the control server never sees it.
+type RequestText struct {
+	Summary string `json:"summary"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 type Approval struct {

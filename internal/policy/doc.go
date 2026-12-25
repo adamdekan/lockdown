@@ -55,6 +55,9 @@ type Doc struct {
 	Routes    []*Route            `json:"routes,omitempty" yaml:"routes"`
 	Cedar     string              `json:"cedar" yaml:"cedar"`
 	Tests     []Test              `json:"tests,omitempty" yaml:"tests"`
+	// OfflineMax is how long gateways keep serving on cached state when no
+	// control server answers. It bounds how long a revocation can be delayed.
+	OfflineMax Duration `json:"offline_max" yaml:"offline_max"`
 }
 
 type Relay struct {
@@ -67,6 +70,7 @@ type OIDC struct {
 	ClientID string   `json:"client_id" yaml:"client_id"`
 	Claim    string   `json:"claim,omitempty" yaml:"claim"` // default "email"
 	MaxAge   Duration `json:"max_age" yaml:"max_age"`       // how long a login counts as fresh
+	CA       string   `json:"ca,omitempty" yaml:"ca"`       // PEM, for issuers with a private CA
 }
 
 type DNS struct {
@@ -247,6 +251,9 @@ func (d *Doc) Normalize() error {
 			users[i] = strings.ToLower(users[i])
 		}
 	}
+	if d.OfflineMax == 0 {
+		d.OfflineMax = Duration(24 * time.Hour)
+	}
 	secretKinds := []string{"postgres", "ssh-ca", "ssh-key", "password", "token"}
 	for _, s := range d.Secrets {
 		if !ValidName(s.Name) || seen["s/"+s.Name] {
@@ -285,6 +292,9 @@ func (d *Doc) Normalize() error {
 		seen["r/"+r.Name] = true
 		if !ValidTag(r.Gateway) {
 			return e("gateway must be a tag")
+		}
+		if r.Type != "tcp" && len(d.Auditors) == 0 {
+			return e("sessions are recorded, so at least one auditor is required")
 		}
 		if r.Port == 0 {
 			r.Port = defaultPorts[r.Type]

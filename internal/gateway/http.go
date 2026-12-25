@@ -1,0 +1,269 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/adamdekan/lockdown/internal/netx"
+	"github.com/adamdekan/lockdown/internal/policy"
+)
+
+const maxCall = 2 << 20
+
+type httpAddr string
+
+func (a httpAddr) Network() string { return "tcp" }
+func (a httpAddr) String() string  { return string(a) }
+
+func refuse(w http.ResponseWriter, code int, kind, msg, req string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	m := map[string]string{"error": kind, "message": msg}
+	if req != "" {
+		m["request"] = req
+	}
+	json.NewEncoder(w).Encode(m)
+}
+
+// cleanPath refuses paths that a policy and an upstream could read differently.
+func cleanPath(u *url.URL) bool {
+	raw := strings.ToLower(u.EscapedPath())
+	for _, x := range []string{"%2f", "%5c", "%00", "%2e", "%25", "\\", ";"} {
+		if strings.Contains(raw, x) {
+			return false
+		}
+	}
+	c := path.Clean(u.Path)
+	return u.Path == c || u.Path == c+"/"
+}
+
+func (g *Gateway) httpHandler(name string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := g.Mesh.WhoIs(httpAddr(r.RemoteAddr))
+		st := g.Ledger.State()
+		if n == nil || st.Policy == nil || st.Policy.Resource(name) == nil {
+			refuse(w, http.StatusForbidden, "denied", "unknown caller or resource", "")
+			return
+		}
+		res := st.Policy.Resource(name)
+		if !cleanPath(r.URL) || r.Method == http.MethodConnect || r.Method == http.MethodTrace || r.Header.Get("Upgrade") != "" {
+			refuse(w, http.StatusBadRequest, "bad_request", "ambiguous path, unsupported method or protocol upgrade", "")
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCall))
+		if err != nil {
+			refuse(w, http.StatusRequestEntityTooLarge, "too_large", "request bodies are limited to 2 MiB", "")
+			return
+		}
+		a := &Access{Node: n, Resource: name, Facts: policy.Facts{Method: r.Method, Path: r.URL.Path}}
+		if res.Type == "mcp" {
+			if body, err = mcpAccess(a, r, body); err != nil {
+				refuse(w, http.StatusBadRequest, "bad_request", err.Error(), "")
+				return
+			}
+		} else {
+			a.Action = "http:write"
+			if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+				a.Action = "http:read"
+			}
+			a.Op = policy.Digest(r.Method, r.URL.RequestURI(), string(body))
+			a.Summary = r.Method + " " + r.URL.RequestURI()
+			if len(body) > 0 {
+				a.Summary += "\n" + string(body[:min(len(body), 4096)])
+			}
+		}
+		z, err := g.admit(r.Context(), "http.request", a)
+		if err != nil {
+			var de *DeniedError
+			errors.As(err, &de)
+			kind := map[policy.Outcome]string{policy.NeedsApproval: "approval_required", policy.NeedsSSO: "sso_required", policy.NeedsTask: "task_required"}[de.Outcome]
+			if kind == "" {
+				kind = "denied"
+			}
+			refuse(w, http.StatusForbidden, kind, de.Msg, de.Request)
+			return
+		}
+		g.forward(w, r, body, a, &z)
+	})
+}
+
+func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a *Access, z *authz) {
+	res := z.res
+	target, err := url.Parse(res.Upstream)
+	if err != nil {
+		refuse(w, http.StatusBadGateway, "upstream", "bad upstream", "")
+		return
+	}
+	var fields map[string]string
+	var values []string
+	if res.Secret != "" {
+		if fields, err = g.fields(res.Secret); err != nil {
+			g.Log.Error("credential", "resource", res.Name, "err", err)
+			refuse(w, http.StatusBadGateway, "upstream", "the credential is not available", "")
+			return
+		}
+		values = secretValues(fields)
+	}
+	tc, err := tlsConfig(res.TLS, target.Hostname())
+	if err != nil {
+		refuse(w, http.StatusBadGateway, "upstream", "bad TLS settings", "")
+		return
+	}
+	red := &redactor{values: values}
+	// The authorization is checked again while a response is streaming.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if y, err := g.evaluate(a, false); err != nil || (y.v.Outcome != policy.Allow && !(y.v.Outcome == policy.NeedsApproval && res.Approval.PerRequest)) {
+					cancel()
+				}
+			}
+		}
+	}()
+	status := 0
+	p := &httputil.ReverseProxy{
+		Transport:     g.transport(res.Name+policy.Digest(res.TLS.CA, res.TLS.ServerName, target.Host), &http.Transport{DialContext: netx.Dial, TLSClientConfig: tc, DisableCompression: true, IdleConnTimeout: time.Minute}),
+		FlushInterval: -1,
+		Rewrite: func(p *httputil.ProxyRequest) {
+			p.SetURL(target)
+			p.Out.Host = target.Host
+			p.Out.Header.Set("Accept-Encoding", "identity") // compressed output could not be inspected
+			p.Out.Header.Del("Range")
+			for k := range p.Out.Header {
+				if strings.HasPrefix(k, "Lockdown-") {
+					p.Out.Header.Del(k)
+				}
+			}
+			p.Out.Header.Set("Lockdown-Principal", g.Ledger.State().Principal(a.Node).String())
+			if res.Inject != nil {
+				v := res.Inject.Format
+				secret := fields["token"]
+				if secret == "" {
+					secret = fields["password"]
+				}
+				v = strings.ReplaceAll(strings.ReplaceAll(v, "{{secret}}", secret), "{{basic}}", basic(fields))
+				p.Out.Header.Set(res.Inject.Header, v)
+			}
+		},
+		ModifyResponse: func(q *http.Response) error {
+			status = q.StatusCode
+			if e := q.Header.Get("Content-Encoding"); e != "" && e != "identity" && len(values) > 0 {
+				return errors.New("upstream sent a compressed response that cannot be inspected")
+			}
+			for k, vs := range q.Header {
+				for i := range vs {
+					vs[i] = red.str(vs[i])
+				}
+				q.Header[k] = vs
+			}
+			if len(values) > 0 {
+				q.Header.Del("Content-Length")
+				q.ContentLength = -1
+				q.Body = red.wrap(q.Body)
+			}
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			g.Log.Warn("http upstream", "resource", res.Name, "err", err)
+			refuse(w, http.StatusBadGateway, "upstream", "the target cannot be reached", "")
+		},
+	}
+	out := r.Clone(ctx)
+	out.Body, out.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+	func() {
+		defer func() {
+			if e := recover(); e != nil && e != http.ErrAbortHandler {
+				panic(e)
+			}
+		}()
+		p.ServeHTTP(w, out)
+	}()
+	ev := g.event("http.response", a, nil)
+	ev.Detail["status"] = fmt.Sprint(status)
+	if red.hits > 0 {
+		ev.Detail["credential_redacted"] = fmt.Sprint(red.hits)
+	}
+	g.Audit.Write(ev)
+}
+
+// transport keeps one connection pool per upstream definition.
+func (g *Gateway) transport(key string, t *http.Transport) *http.Transport {
+	transportsMu.Lock()
+	defer transportsMu.Unlock()
+	if o := transports[key]; o != nil {
+		return o
+	}
+	transports[key] = t
+	return t
+}
+
+// mcpAccess reads a Model Context Protocol message. The body is re-encoded from
+// the parsed form, so duplicate keys cannot show the policy one tool and the
+// server another.
+func mcpAccess(a *Access, r *http.Request, body []byte) ([]byte, error) {
+	a.Action = "mcp:list"
+	a.Summary = "MCP " + r.Method
+	if r.Method != http.MethodPost {
+		return body, nil
+	}
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.UseNumber()
+	var m map[string]any
+	if err := d.Decode(&m); err != nil {
+		return nil, errors.New("expected one JSON-RPC message (batches are not supported)")
+	}
+	if d.More() {
+		return nil, errors.New("trailing data after the message")
+	}
+	method, _ := m["method"].(string)
+	params, _ := m["params"].(map[string]any)
+	name, _ := params["name"].(string)
+	if h := r.Header.Get("Mcp-Method"); h != "" && h != method {
+		return nil, errors.New("Mcp-Method header does not match the message")
+	}
+	a.Facts.Method = method
+	switch method {
+	case "tools/call":
+		if name == "" {
+			return nil, errors.New("tool name is missing")
+		}
+		if h := r.Header.Get("Mcp-Name"); h != "" && h != name {
+			return nil, errors.New("Mcp-Name header does not match the message")
+		}
+		args, _ := json.Marshal(params["arguments"])
+		a.Action, a.Facts.Tool = "mcp:call", name
+		a.Op = policy.Digest("mcp", name, string(args))
+		a.Summary = "tool " + name + " " + string(args[:min(len(args), 4096)])
+	case "resources/read", "prompts/get", "resources/subscribe", "completion/complete":
+		a.Action = "mcp:read"
+		a.Summary = "MCP " + method
+	case "":
+		if m["result"] == nil && m["error"] == nil {
+			return nil, errors.New("method is missing")
+		}
+	case "initialize", "server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list", "ping", "subscriptions/listen", "tasks/get", "tasks/update", "tasks/cancel", "logging/setLevel":
+	default:
+		if !strings.HasPrefix(method, "notifications/") {
+			a.Action = "mcp:other"
+		}
+	}
+	b, err := json.Marshal(m)
+	return b, err
+}
