@@ -26,6 +26,7 @@ type kernelStack struct {
 	link   netlink.Link
 	routes map[netip.Prefix]bool
 	exit   bool
+	has6   bool
 }
 
 // NewKernelStack creates a TUN interface. It needs CAP_NET_ADMIN.
@@ -44,7 +45,14 @@ func NewKernelStack(name string, net6 netip.Prefix) (Stack, error) {
 	}
 	netx.EnableMark()
 	k := &kernelStack{Device: d, link: l, routes: map[netip.Prefix]bool{}}
+	if _, err := os.Stat("/proc/sys/net/ipv6"); err == nil {
+		b, _ := os.ReadFile("/proc/sys/net/ipv6/conf/" + name + "/disable_ipv6")
+		k.has6 = strings.TrimSpace(string(b)) != "1"
+	}
 	for _, p := range []netip.Prefix{trust.Range4, net6} {
+		if p.Addr().Is6() && !k.has6 {
+			continue
+		}
 		if err := k.route(p, true); err != nil {
 			d.Close()
 			return nil, fmt.Errorf("route %s: %w", p, err)
@@ -81,7 +89,7 @@ func (k *kernelStack) SetRoutes(rs []netip.Prefix, exit bool) error {
 	want := map[netip.Prefix]bool{}
 	var errs []error
 	for _, p := range rs {
-		if p.Bits() == 0 {
+		if p.Bits() == 0 || (p.Addr().Is6() && !k.has6) {
 			continue
 		}
 		want[p] = true
@@ -107,6 +115,9 @@ func (k *kernelStack) SetRoutes(rs []netip.Prefix, exit bool) error {
 func (k *kernelStack) setExit(on bool) error {
 	var errs []error
 	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		if fam == netlink.FAMILY_V6 && !k.has6 {
+			continue
+		}
 		def := netip.MustParsePrefix("0.0.0.0/0")
 		if fam == netlink.FAMILY_V6 {
 			def = netip.MustParsePrefix("::/0")
@@ -135,6 +146,7 @@ func (k *kernelStack) Close() error {
 }
 
 func (k *kernelStack) Kernel() bool { return true }
+func (k *kernelStack) Has6() bool   { return k.has6 }
 
 func (k *kernelStack) ListenTCP(a netip.AddrPort) (net.Listener, error) {
 	return net.ListenTCP("tcp", net.TCPAddrFromAddrPort(a))

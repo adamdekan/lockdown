@@ -40,6 +40,17 @@ func Resolve(st *trust.State, name string) []netip.Addr {
 	return nil
 }
 
+// Usable drops IPv6 addresses on hosts without IPv6.
+func Usable(s Stack, ips ...netip.Addr) []netip.Addr {
+	var out []netip.Addr
+	for _, ip := range ips {
+		if ip.Is4() || s.Has6() {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
 func (e *Engine) serveDNS(w dns.ResponseWriter, q *dns.Msg) {
 	m := new(dns.Msg)
 	m.SetReply(q)
@@ -54,8 +65,9 @@ func (e *Engine) serveDNS(w dns.ResponseWriter, q *dns.Msg) {
 	zone := Domain(st) + "."
 	if dns.IsSubDomain(zone, name) {
 		m.Authoritative = true
-		ips := Resolve(st, name)
-		if ips == nil && name != zone {
+		all := Resolve(st, name)
+		ips := Usable(e.cfg.Stack, all...)
+		if all == nil && name != zone {
 			m.Rcode = dns.RcodeNameError
 		}
 		for _, ip := range ips {

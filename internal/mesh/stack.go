@@ -21,4 +21,5 @@ type Stack interface {
 	ListenUDP(netip.AddrPort) (net.PacketConn, error)
 	Dial(ctx context.Context, network string, to netip.AddrPort) (net.Conn, error)
 	Kernel() bool
+	Has6() bool // false when the host has IPv6 switched off
 }

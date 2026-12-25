@@ -149,7 +149,7 @@ func (g *Gateway) reconcile(ctx context.Context) {
 		lctx, stop := context.WithCancel(ctx)
 		l := &listener{res: r, stop: stop}
 		var err error
-		for _, a := range []netip.Addr{r.VIP6, r.VIP4} {
+		for _, a := range mesh.Usable(g.Stack, r.VIP6, r.VIP4) {
 			if err = g.Stack.AddAddr(a); err != nil {
 				break
 			}

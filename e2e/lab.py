@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""A small internet made of Linux network namespaces, for end-to-end tests.
+
+  203.0.113.0/24 "internet":  ctl1 .10  ctl2 .11  relay3 .12  ctldb .15  idp .20
+     natA .101  home office    alice 192.168.1.2, bob 192.168.1.3
+     natB .102  symmetric NAT  agent 192.168.2.2 (no privileges, user space)
+     natC .103  data center    gw1 10.10.0.2, gw2 10.10.0.3, router 10.10.0.4,
+                               db .10, web1 .11, api .12, web2 .13
+
+All credentials are generated here and are synthetic. Needs root.
+usage: lab.py up | down
+"""
+import json
+import os
+import pathlib
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent
+RUN = pathlib.Path(os.environ.get("LAB_DIR", "/tmp/lockdown-lab"))
+BIN = ROOT.parent / "bin" / "lockdown"
+PG = sorted(pathlib.Path("/usr/lib/postgresql").glob("*/bin"))[-1]
+DEX = os.environ.get("DEX_BIN", "/opt/dex-bin")
+DEXWEB = os.environ.get("DEX_WEB", "/opt/dex-web")
+PASS = "synthetic passphrase for the lab"
+AGENT_UID = "12345"
+
+INET = {"ctl1": 10, "ctl2": 11, "relay3": 12, "ctldb": 15, "idp": 20}
+SITES = {
+    "natA": (101, "192.168.1", {"alice": 2, "bob": 3}),
+    "natB": (102, "192.168.2", {"agent": 2}),
+    "natC": (103, "10.10.0", {"gw1": 2, "gw2": 3, "router": 4, "db": 10, "web1": 11, "api": 12, "web2": 13}),
+}
+
+
+def sh(cmd, ns=None, check=True, **kw):
+    if ns:
+        cmd = ["ip", "netns", "exec", ns] + (["sh", "-c", cmd] if isinstance(cmd, str) else [str(c) for c in cmd])
+    r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, **kw)
+    if check and r.returncode:
+        raise RuntimeError(f"failed: {cmd}\n{r.stdout}{r.stderr}")
+    return r
+
+
+def pids():
+    p = RUN / "pids.json"
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def start(name, ns, cmd, uid=None, env=None, cwd=None):
+    log = open(RUN / "log" / f"{name}.log", "a")
+    full = ["ip", "netns", "exec", ns]
+    if uid:
+        full += ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all"]
+    p = subprocess.Popen(full + [str(c) for c in cmd], stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
+                         env=dict(os.environ, **(env or {})), cwd=cwd)
+    d = pids()
+    d[name] = p.pid
+    (RUN / "pids.json").write_text(json.dumps(d))
+    return p
+
+
+def stop(name, sig=signal.SIGKILL):
+    d = pids()
+    pid = d.pop(name, None)
+    if pid:
+        try:
+            os.killpg(pid, sig)
+        except ProcessLookupError:
+            pass
+        (RUN / "pids.json").write_text(json.dumps(d))
+
+
+def wait(what, f, timeout=20.0, step=0.1):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        try:
+            last = f()
+            if last:
+                return last
+        except Exception as e:  # noqa: BLE001 - polled until it works
+            last = e
+        time.sleep(step)
+    raise SystemExit(f"timeout waiting for {what}: {last}")
+
+
+def network():
+    ns = ["inet"] + list(INET) + list(SITES) + [h for s in SITES.values() for h in s[2]]
+    for n in ns:
+        sh(f"ip netns add {n} && ip -n {n} link set lo up")
+    sh("ip -n inet link add br0 type bridge && ip -n inet link set br0 up")
+
+    def plug(host, bridge_ns, br, ip, gw=None, dev="eth0"):
+        v = f"v{host}"[:12]
+        sh(f"ip -n {bridge_ns} link add {v} type veth peer name {dev} netns {host} && ip -n {bridge_ns} link set {v} master {br} up")
+        sh(f"ip -n {host} addr add {ip}/24 dev {dev} && ip -n {host} link set {dev} up")
+        if gw:
+            sh(f"ip -n {host} route add default via {gw}")
+
+    for h, i in INET.items():
+        plug(h, "inet", "br0", f"203.0.113.{i}")
+    for nat, (wan, lan, hosts) in SITES.items():
+        plug(nat, "inet", "br0", f"203.0.113.{wan}", dev="wan")
+        sh(f"ip -n {nat} link add br0 type bridge && ip -n {nat} addr add {lan}.1/24 dev br0 && ip -n {nat} link set br0 up")
+        sh("sysctl -qw net.ipv4.ip_forward=1", ns=nat)
+        # natB gives every destination its own random port, which defeats hole punching.
+        rnd = "random,fully-random" if nat == "natB" else ""
+        rules = f"""table ip nat {{
+  chain outgoing {{
+    type nat hook postrouting priority 100
+    oifname "wan" masquerade {rnd}
+  }}
+}}
+table ip filter {{
+  chain forwarding {{
+    type filter hook forward priority 0; policy drop;
+    iifname "br0" accept
+    ct state established,related accept
+  }}
+  chain incoming {{
+    type filter hook input priority 0; policy accept;
+    iifname "wan" ct state new drop
+  }}
+}}
+"""
+        subprocess.run(["ip", "netns", "exec", nat, "nft", "-f", "-"], input=rules, text=True, check=True)
+        for h, i in hosts.items():
+            plug(h, nat, "br0", f"{lan}.{i}", gw=f"{lan}.1")
+    for h in ("alice", "bob"):
+        d = pathlib.Path(f"/etc/netns/{h}")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "resolv.conf").write_text("nameserver 100.100.100.53\nsearch acme.internal\n")
+
+
+def postgres(name, ns, ip):
+    d = RUN / name
+    d.mkdir()
+    sh(f"chown postgres {d}")
+    run = ["setpriv", "--reuid=postgres", "--regid=postgres", "--clear-groups"]
+    sh(run + [str(PG / "initdb"), "-D", str(d / "data"), "-U", "postgres", "--auth=scram-sha-256", f"--pwfile={RUN}/secret/{name}", "--no-sync"], cwd="/tmp")
+    with open(d / "data" / "pg_hba.conf", "a") as f:
+        f.write("host all all 0.0.0.0/0 scram-sha-256\n")
+    start(name, ns, run + [PG / "postgres", "-D", d / "data", "-h", ip, "-k", d, "-c", "log_statement=all", "-c", "fsync=off"], cwd="/tmp")
+    wait(name, lambda: sh(run + [str(PG / "pg_isready"), "-h", ip], ns=ns, check=False).returncode == 0)
+
+
+def psql(ns, ip, pw, sql, db="postgres"):
+    return sh(["env", f"PGPASSWORD={pw}", "psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-h", ip, "-U", "postgres", "-d", db, "-c", sql], ns=ns)
+
+
+def sshd(ns, ip, logins, ca=None, key=None):
+    d = RUN / f"sshd-{ns}"
+    d.mkdir()
+    sh(f"ssh-keygen -q -t ed25519 -N '' -f {d}/host")
+    os.makedirs("/run/sshd", exist_ok=True)
+    conf = f"""Port 22
+ListenAddress {ip}
+HostKey {d}/host
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+PidFile {d}/pid
+LogLevel VERBOSE
+StrictModes no
+Subsystem sftp internal-sftp
+"""
+    if ca:
+        (d / "ca.pub").write_text(ca)
+        conf += f"TrustedUserCAKeys {d}/ca.pub\nAuthorizedKeysFile none\n"
+    if key:
+        conf += "AuthorizedKeysFile .ssh/authorized_keys\n"
+    (d / "conf").write_text(conf)
+    for u in logins:
+        sh(f"id {u} >/dev/null 2>&1 || useradd -m -s /bin/bash {u}; usermod -p '*' {u}")
+        if key:
+            sh(f"install -d -m 700 -o {u} /home/{u}/.ssh && echo '{key}' > /home/{u}/.ssh/authorized_keys && chown {u} /home/{u}/.ssh/authorized_keys && chmod 600 /home/{u}/.ssh/authorized_keys")
+    start(f"sshd-{ns}", ns, ["/usr/sbin/sshd", "-D", "-e", "-f", d / "conf"])
+    return (d / "host.pub").read_text().strip()
+
+
+def idp():
+    d = RUN / "idp"
+    d.mkdir()
+    sh(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -keyout {d}/k.pem -out {d}/c.pem -subj /CN=idp -addext subjectAltName=IP:203.0.113.20")
+    h = "$2a$10$4vU4xY2jVSZ9GPltdtYGqOOjkKyaCl.UfPu3F5lQGvG1BR2Hgwf9W"  # "synthetic-pass"
+    (d / "conf.yaml").write_text(json.dumps({
+        "issuer": "https://203.0.113.20:5556", "storage": {"type": "memory"},
+        "web": {"https": "203.0.113.20:5556", "tlsCert": f"{d}/c.pem", "tlsKey": f"{d}/k.pem"},
+        "frontend": {"dir": DEXWEB}, "oauth2": {"skipApprovalScreen": True},
+        "staticClients": [{"id": "lockdown", "name": "Lockdown", "public": True, "redirectURIs": ["http://127.0.0.1:7777/callback"]}],
+        "enablePasswordDB": True,
+        "staticPasswords": [{"email": f"{u}@acme.test", "hash": h, "username": u, "userID": u} for u in ("alice", "bob")]}))
+    start("idp", "idp", [DEX, "serve", d / "conf.yaml"])
+    return (d / "c.pem").read_text()
+
+
+POLICY = """
+control: [{c1}, {c2}]
+relays:
+  - {{url: {c1}, stun: "203.0.113.10:3478"}}
+  - {{url: {c2}, stun: "203.0.113.11:3478"}}
+  - {{url: {r3}, stun: "203.0.113.12:3478"}}
+offline_max: 1h
+oidc:
+  issuer: https://203.0.113.20:5556
+  client_id: lockdown
+  max_age: 8h
+  ca: |
+{idp_ca}
+groups:
+  sre: [alice@acme.test, bob@acme.test]
+  leads: [bob@acme.test]
+auditors:
+  - {{user: bob@acme.test, recipient: {auditor}}}
+resources:
+  - name: orders-db
+    type: postgres
+    gateway: tag:gw
+    upstream: 10.10.0.10:5432
+    database: orders
+    secret: orders-admin
+    tls: {{mode: "off"}}
+    profiles:
+      read: {{grants: ["GRANT pg_read_all_data TO {{{{role}}}}"]}}
+      write: {{grants: ["GRANT pg_read_all_data, pg_write_all_data TO {{{{role}}}}"]}}
+    approval: {{by: ["group:leads"], max_window: 30m}}
+    limits: {{rows: 500}}
+  - name: web1
+    type: ssh
+    gateway: tag:gw
+    upstream: 10.10.0.11:22
+    host_key: "{web1_key}"
+    logins: [lab-deploy, root]
+    secret: ssh-ca
+    approval: {{by: ["group:leads"]}}
+  - name: web2
+    type: ssh
+    gateway: tag:gw
+    upstream: 10.10.0.13:22
+    host_key: "{web2_key}"
+    logins: [lab-legacy]
+    secret: web2-key
+  - name: tickets
+    type: http
+    gateway: tag:gw
+    upstream: http://10.10.0.12:8080
+    tls: {{mode: "off"}}
+    secret: tickets-token
+    inject: {{header: Authorization, format: "Bearer {{{{secret}}}}"}}
+    approval: {{by: ["group:sre"], per_request: true}}
+  - name: tickets-mcp
+    type: mcp
+    gateway: tag:gw
+    upstream: http://10.10.0.12:8080
+    tls: {{mode: "off"}}
+    secret: tickets-token
+    inject: {{header: Authorization, format: "Bearer {{{{secret}}}}"}}
+  - name: api-raw
+    type: tcp
+    gateway: tag:gw
+    port: 8080
+    upstream: 10.10.0.12:8080
+secrets:
+  - {{name: orders-admin, kind: postgres, gateway: "tag:gw", resource: orders-db}}
+  - {{name: ssh-ca, kind: ssh-ca, gateway: "tag:gw"}}
+  - {{name: web2-key, kind: ssh-key, gateway: "tag:gw", resource: web2}}
+  - {{name: tickets-token, kind: token, gateway: "tag:gw"}}
+routes:
+  - {{name: datacenter, cidr: 10.10.0.0/24, via: "tag:router"}}
+cedar: |
+  // Humans
+  @id("sre-ssh") permit (principal in Group::"sre", action in Action::"ssh", resource == Resource::"web1")
+  when {{ context.login == "lab-deploy" }};
+  @id("root-needs-sso-and-approval") permit (principal in Group::"sre", action in Action::"ssh", resource == Resource::"web1")
+  when {{ context.login == "root" && context.sso && context.approved }};
+  @id("sre-legacy-ssh") permit (principal in Group::"sre", action in Action::"ssh", resource == Resource::"web2");
+  @id("sre-db-read") permit (principal in Group::"sre", action == Action::"db:read", resource == Resource::"orders-db");
+  @id("db-write-approved") permit (principal in Group::"sre", action == Action::"db:write", resource == Resource::"orders-db")
+  when {{ context.approved }};
+  @id("sre-tickets") permit (principal in Group::"sre", action in Action::"http", resource == Resource::"tickets");
+  @id("sre-mcp") permit (principal in Group::"sre", action in Action::"mcp", resource == Resource::"tickets-mcp");
+  @id("leads-vault") permit (principal in Group::"leads", action in [Action::"reveal", Action::"rotate"], resource is Secret);
+  @id("leads-raw") permit (principal in Group::"leads", action == Action::"tcp:connect", resource == Resource::"api-raw");
+  @id("ping") permit (principal is User, action == Action::"connect", resource is Host) when {{ context.proto == "icmp" }};
+  @id("alice-iperf") permit (principal == User::"alice@acme.test", action == Action::"connect", resource == Host::"bob-pc")
+  when {{ context.port == 5201 }};
+  @id("route-web") permit (principal in Group::"leads", action == Action::"connect", resource == Route::"datacenter")
+  when {{ context.port == 8080 }};
+
+  // The triage agent: only with a live task, never destructive without a human.
+  @id("bot-read") permit (principal == Agent::"triage-bot", action in [Action::"db:read", Action::"http:read", Action::"mcp:list"], resource)
+  when {{ context.task }};
+  @id("bot-ticket-write") permit (principal == Agent::"triage-bot", action == Action::"http:write", resource == Resource::"tickets")
+  when {{ context.task && context.approved }};
+  @id("bot-ssh") permit (principal == Agent::"triage-bot", action == Action::"ssh:exec", resource == Resource::"web1")
+  when {{ context.task && context.login == "lab-deploy" && context.simple && context.command like "uptime*" }};
+  @id("bot-tools") permit (principal == Agent::"triage-bot", action == Action::"mcp:call", resource == Resource::"tickets-mcp")
+  when {{ context.task && context.tool == "search" }};
+  @id("bot-reveal-mistake") permit (principal == Agent::"triage-bot", action == Action::"reveal", resource);
+tests:
+  - {{as: alice@acme.test, action: "db:write", resource: orders-db, expect: approval}}
+  - {{as: mallory@evil.test, action: "db:read", resource: orders-db, expect: deny}}
+  - {{as: "agent:triage-bot@alice@acme.test", action: "db:read", resource: orders-db, expect: task}}
+  - {{as: "agent:triage-bot@alice@acme.test", action: "db:write", resource: orders-db, with: {{task: true, approved: true}}, expect: deny}}
+  - {{as: "agent:triage-bot@nobody@acme.test", action: "db:read", resource: orders-db, with: {{task: true}}, expect: deny}}
+"""
+
+
+def ld(*args, ns="ctl1", check=True, **kw):
+    return sh([BIN, *args], ns=ns, check=check, **kw)
+
+
+def admin(*args, check=True):
+    return ld("admin", *args, "--admin-dir", RUN / "net/admin", "--passphrase-file", RUN / "secret/pass", check=check)
+
+
+def invite(name, *args):
+    p = RUN / "secret" / f"{name}.token"
+    p.write_text(admin("invite", *args).stdout.strip())
+    p.chmod(0o644 if name == "agent" else 0o600)
+    return p
+
+
+NODES = {
+    "gw1": ("gw1", []), "gw2": ("gw2", ["--userspace"]), "router": ("router", []), "alice": ("alice", ["--accept-routes"]), "bob": ("bob", ["--accept-routes"]),
+    "agent": ("agent", ["--userspace", "--proxy", "127.0.0.1:1080"]),
+}
+
+
+def node(name):
+    ns, extra = NODES[name]
+    names = {"alice": "alice-pc", "bob": "bob-pc", "agent": "triage-bot"}
+    d = RUN / "node" / name
+    if not d.exists():
+        d.mkdir(parents=True)
+        if name == "agent":
+            sh(f"chown {AGENT_UID} {d}")
+            d.chmod(0o700)
+    start(name, ns, [BIN, "up", "--dir", d, "--name", names.get(name, name), "--token-file", RUN / f"secret/{name}.token",
+                     "--passphrase-file", RUN / "secret/pass", *extra], uid=AGENT_UID if name == "agent" else None, env={"HOME": "/tmp"})
+
+
+def control(n):
+    start(f"ctl{n}", f"ctl{n}", [BIN, "control", "--dir", RUN / "net/server", "--listen", ":8443", "--db-file", RUN / "secret/ctldb.url"])
+
+
+def status(name):
+    r = ld("status", "--dir", RUN / "node" / name, "--json", ns=NODES[name][0])
+    return json.loads(r.stdout)
+
+
+def up():
+    down()
+    for d in ("log", "secret", "node"):
+        (RUN / d).mkdir(parents=True)
+    RUN.chmod(0o755)
+    (RUN / "secret/pass").write_text(PASS)
+    for s in ("ctldb", "db", "tickets-token"):
+        (RUN / "secret" / s).write_text(secrets.token_hex(16))
+        (RUN / "secret" / s).chmod(0o644)
+    network()
+    postgres("ctldb", "ctldb", "203.0.113.15")
+    pw = (RUN / "secret/ctldb").read_text()
+    psql("ctldb", "203.0.113.15", pw, "CREATE DATABASE lockdown")
+    (RUN / "secret/ctldb.url").write_text(f"postgres://postgres:{pw}@203.0.113.15:5432/lockdown?sslmode=disable")
+    postgres("db", "db", "10.10.0.10")
+    dbpw = (RUN / "secret/db").read_text()
+    psql("db", "10.10.0.10", dbpw, "CREATE DATABASE orders")
+    psql("db", "10.10.0.10", dbpw, "CREATE TABLE orders (id int primary key, item text); INSERT INTO orders SELECT g, 'item '||g FROM generate_series(1,1000) g", "orders")
+    sh(f"ssh-keygen -q -t ed25519 -N '' -f {RUN}/secret/ca && ssh-keygen -q -t ed25519 -N '' -f {RUN}/secret/web2")
+    web1 = sshd("web1", "10.10.0.11", ["lab-deploy"], ca=(RUN / "secret/ca.pub").read_text())
+    web2 = sshd("web2", "10.10.0.13", ["lab-legacy"], key=(RUN / "secret/web2.pub").read_text().strip())
+    start("api", "api", [sys.executable, "-I", ROOT / "target_api.py", "10.10.0.12", RUN / "secret/tickets-token"])
+    ca = idp()
+
+    ld("init", "--dir", RUN / "net", "--name", "acme", "--admin", "root@acme.test", "--url", "https://203.0.113.10:8443", "--passphrase-file", RUN / "secret/pass")
+    c1 = json.loads((RUN / "net/admin/admin.json").read_text())["control"][0]
+    c2 = c1.replace(".10:", ".11:")
+    control(1)
+    control(2)
+    wait("control servers", lambda: all(sh(f"curl -sk --noproxy '*' https://203.0.113.{10+i}:8443/readyz", ns="ctl1", check=False).stdout == "ready\n" for i in (0, 1)))
+    invite("relay3", "--kind", "relay", "--name", "relay3")
+    start("relay3", "relay3", [BIN, "relay", "--dir", RUN / "node/relay3", "--token-file", RUN / "secret/relay3.token"])
+    pin = wait("relay pin", lambda: [w for w in (RUN / "log/relay3.log").read_text().split() if w.startswith("pin=")])[0][4:]
+    auditor = ld("keygen", "--out", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass").stdout.strip()
+    (RUN / "policy.yaml").write_text(POLICY.format(c1=c1, c2=c2, r3=f"https://203.0.113.12:8443#{pin}", auditor=auditor, web1_key=web1, web2_key=web2,
+                                                   idp_ca="\n".join("    " + x for x in ca.strip().splitlines())))
+    print(admin("policy", "apply", RUN / "policy.yaml").stdout, end="")
+    for g in ("gw1", "gw2"):
+        invite(g, "--kind", "gateway", "--name", g, "--tags", "tag:gw")
+    invite("router", "--kind", "service", "--name", "router", "--tags", "tag:router")
+    invite("alice", "--user", "alice@acme.test")
+    invite("bob", "--user", "bob@acme.test")
+    invite("agent", "--kind", "agent", "--name", "triage-bot", "--user", "alice@acme.test")
+    for n in NODES:
+        node(n)
+    for n in NODES:
+        wait(f"node {n}", lambda: status(n)["Link"]["ok"])
+    wait("gateways enrolled", lambda: admin("nodes").stdout.count("gateway") == 2)
+    (RUN / "secret/db.pw").write_text(dbpw)
+    admin("secret", "put", "orders-admin", "--username", "postgres", "--value-file", RUN / "secret/db.pw")
+    admin("secret", "put", "ssh-ca", "--value-file", RUN / "secret/ca")
+    admin("secret", "put", "web2-key", "--value-file", RUN / "secret/web2")
+    admin("secret", "put", "tickets-token", "--value-file", RUN / "secret/tickets-token")
+    print("lab is up:", RUN)
+
+
+def down():
+    for n in list(pids()):
+        stop(n)
+    time.sleep(0.2)
+    for n in ["inet"] + list(INET) + list(SITES) + [h for s in SITES.values() for h in s[2]]:
+        sh(f"ip netns del {n}", check=False)
+        shutil.rmtree(f"/etc/netns/{n}", ignore_errors=True)
+    for u in ("lab-deploy", "lab-legacy"):
+        sh(f"userdel -r {u}", check=False)
+    shutil.rmtree(RUN, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    {"up": up, "down": down}[sys.argv[1]]()

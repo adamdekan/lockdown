@@ -87,6 +87,7 @@ func (n *netStack) DelAddr(a netip.Addr) error {
 
 func (n *netStack) SetRoutes([]netip.Prefix, bool) error { return nil }
 func (n *netStack) Kernel() bool                         { return false }
+func (n *netStack) Has6() bool                           { return true }
 
 func (n *netStack) ListenTCP(a netip.AddrPort) (net.Listener, error) {
 	return gonet.ListenTCP(n.st, full(a), proto(a.Addr()))

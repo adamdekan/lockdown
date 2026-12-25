@@ -94,7 +94,7 @@ func New(ctx context.Context, cfg Config, l *trust.Ledger, log *slog.Logger) (*E
 	}
 	e.bind.localEP = e.endpoints
 	e.filter = NewFilter(cfg.Stack, e.decide)
-	for _, a := range []netip.Addr{cfg.Self.IP6, cfg.Self.IP4} {
+	for _, a := range Usable(cfg.Stack, cfg.Self.IP6, cfg.Self.IP4) {
 		if err := cfg.Stack.AddAddr(a); err != nil {
 			return nil, err
 		}
@@ -566,7 +566,7 @@ func (e *Engine) Dial(ctx context.Context, network, addr string) (net.Conn, erro
 		return nil, err
 	}
 	st := e.ledger.State()
-	ips := Resolve(st, host)
+	ips := Usable(e.cfg.Stack, Resolve(st, host)...)
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ips = []netip.Addr{ip}
 	}

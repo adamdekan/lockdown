@@ -42,7 +42,7 @@ func (g *Gateway) serveAPI(ctx context.Context) error {
 		seq, hash := g.Audit.Head()
 		json.NewEncoder(w).Encode(map[string]any{"seq": seq, "hash": hash})
 	})
-	for _, a := range []netip.Addr{g.Self.IP6, g.Self.IP4} {
+	for _, a := range mesh.Usable(g.Stack, g.Self.IP6, g.Self.IP4) {
 		ln, err := g.Stack.ListenTCP(netip.AddrPortFrom(a, mesh.GatewayPort))
 		if err != nil {
 			return err
