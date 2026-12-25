@@ -317,6 +317,11 @@ func decideCmd(ctx context.Context, name string, yes bool, args []string) error 
 	}
 	l := node.NewLocal(*dir)
 	led, self, err := l.Ledger(ctx)
+	// The request may have been filed a moment ago and still be on its way.
+	for i := 0; i < 15 && err == nil && led.State().Requests[f.arg(0)] == nil; i++ {
+		time.Sleep(200 * time.Millisecond)
+		led, self, err = l.Ledger(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -655,7 +660,7 @@ func cmdPsql(ctx context.Context, args []string) error {
 	}
 	st := led.State()
 	if st.Policy == nil || st.Policy.Resource(f.arg(0)) == nil {
-		return errors.New("no such resource")
+		return errors.New("usage: lockdown psql RESOURCE [--profile NAME] [-- PSQL OPTIONS], for a database resource")
 	}
 	r := st.Policy.Resource(f.arg(0))
 	tmp, err := os.MkdirTemp("", "lockdown-pg-") // mode 0700

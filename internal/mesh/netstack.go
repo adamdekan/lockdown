@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -30,11 +31,13 @@ type netStack struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	once   sync.Once
+	self   map[bool]*atomic.Bool // the own address per family (true is IPv4) is set
 }
 
 func NewNetstack() (Stack, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &netStack{ep: channel.New(4096, MTU, ""), events: make(chan tun.Event, 4), ctx: ctx, cancel: cancel,
+		self: map[bool]*atomic.Bool{false: {}, true: {}},
 		st: stack.New(stack.Options{
 			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
@@ -70,8 +73,16 @@ func full(a netip.AddrPort) tcpip.FullAddress {
 	return f
 }
 
+// AddAddr adds an address. The first one per family is the node's own and the
+// source of every outgoing connection. Service addresses never are: gVisor would
+// otherwise pick whichever looks closest to the destination, and the other end
+// drops packets that don't come from the address of this node.
 func (n *netStack) AddAddr(a netip.Addr) error {
-	err := n.st.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: proto(a), AddressWithPrefix: tcpip.AddrFromSlice(a.AsSlice()).WithPrefix()}, stack.AddressProperties{})
+	var props stack.AddressProperties
+	if self := n.self[a.Is4()].Swap(true); self {
+		props.PEB = stack.NeverPrimaryEndpoint
+	}
+	err := n.st.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: proto(a), AddressWithPrefix: tcpip.AddrFromSlice(a.AsSlice()).WithPrefix()}, props)
 	if err != nil {
 		if _, dup := err.(*tcpip.ErrDuplicateAddress); !dup {
 			return fmt.Errorf("add address %s: %v", a, err)
@@ -101,9 +112,17 @@ func (n *netStack) ListenUDP(a netip.AddrPort) (net.PacketConn, error) {
 func (n *netStack) Dial(ctx context.Context, network string, to netip.AddrPort) (net.Conn, error) {
 	if network == "udp" {
 		f := full(to)
-		return gonet.DialUDP(n.st, nil, &f, proto(to.Addr()))
+		c, err := gonet.DialUDP(n.st, nil, &f, proto(to.Addr()))
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
 	}
-	return gonet.DialContextTCP(ctx, n.st, full(to), proto(to.Addr()))
+	c, err := gonet.DialContextTCP(ctx, n.st, full(to), proto(to.Addr()))
+	if err != nil {
+		return nil, err // not a nil *TCPConn in a non-nil interface
+	}
+	return c, nil
 }
 
 func (n *netStack) File() *os.File           { return nil }

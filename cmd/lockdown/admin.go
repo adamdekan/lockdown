@@ -223,6 +223,7 @@ func cmdAdmin(ctx context.Context, args []string) error {
 	threshold := f.Int("threshold", 0, "how many admins must sign")
 	offline := f.String("backup", "", "ledger file to work on without any server (breakglass)")
 	yes := f.Bool("yes", false, "do not ask")
+	force := f.Bool("force", false, "change the authority although nodes would lose their standing")
 	if err := f.parse(args[1:]); err != nil {
 		return err
 	}
@@ -365,6 +366,10 @@ func cmdAdmin(ctx context.Context, args []string) error {
 		if n.Threshold < 1 || n.Threshold > len(n.Admins) {
 			return errors.New("the threshold does not fit the number of admins")
 		}
+		if weak := underSigned(a.led, st, &n); len(weak) > 0 && !*force {
+			return fmt.Errorf("this change would cut off the network, because these don't carry %d signature(s) of the new admins yet: %s\nadd the admin first, let every admin run: lockdown admin resign, then change the threshold or remove an admin (--force overrides)",
+				n.Threshold, strings.Join(weak, ", "))
+		}
 		if err := a.put(ctx, trust.KAuthority, n); err != nil {
 			return err
 		}
@@ -372,7 +377,6 @@ func cmdAdmin(ctx context.Context, args []string) error {
 		if st.Authority.Threshold > 1 {
 			fmt.Printf("%d more admin(s) must run: lockdown admin cosign authority %010d\n", st.Authority.Threshold-1, n.Epoch)
 		}
-		fmt.Println("statements that a removed admin signed alone stop counting. Run: lockdown admin resign")
 	case "resign":
 		c := 0
 		for _, k := range []string{trust.KDelegation, trust.KPolicy} {
@@ -388,6 +392,7 @@ func cmdAdmin(ctx context.Context, args []string) error {
 				if _, err := a.cl.Put(ctx, it.Env); err != nil {
 					return err
 				}
+				fmt.Printf("signed %s %s\n", k, it.ID)
 				c++
 			}
 		}
@@ -403,6 +408,30 @@ func cmdAdmin(ctx context.Context, args []string) error {
 		return fmt.Errorf("unknown admin command %q", sub)
 	}
 	return nil
+}
+
+// underSigned lists what would lose its quorum under a new authority.
+func underSigned(l *trust.Ledger, st *trust.State, n *trust.Authority) (out []string) {
+	now := time.Now()
+	for _, it := range l.All(trust.KPolicy) {
+		if it.Env.Hash() == st.PolicyHash && it.Env.CountSigners(st.Net, n.Keys()) < n.Threshold {
+			out = append(out, "policy "+it.ID)
+		}
+	}
+	for _, x := range st.Nodes {
+		if st.Live(x, now) != nil {
+			continue
+		}
+		need := 1
+		if x.Kind == "gateway" || x.Kind == "relay" {
+			need = n.Threshold
+		}
+		if it := l.Get(trust.KDelegation, x.Delegation); it != nil && it.Env.CountSigners(st.Net, n.Keys()) < need {
+			out = append(out, x.Kind+" "+x.Name)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func loadPolicy(path string) (*policy.Doc, error) {

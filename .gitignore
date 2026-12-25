@@ -5,3 +5,4 @@
 *.token
 *.env
 .env*
+__pycache__/

@@ -29,8 +29,8 @@ const (
 	mPQInit   = 4 // see pq.go
 	mPQAck    = 5
 	pathTTL   = 6500 * time.Millisecond
-	pingEvery = 2 * time.Second
-	aliveFor  = 6 * time.Second
+	pingEvery = time.Second
+	aliveFor  = 4 * time.Second
 	idleAfter = 90 * time.Second
 )
 
@@ -132,8 +132,9 @@ func (b *Bind) peer(k relay.Key) *Peer {
 	return b.peers[k]
 }
 
-// SetPeer adds or updates a peer from its signed presence.
-func (b *Bind) SetPeer(k relay.Key, disco [32]byte, eps []netip.AddrPort, home string, watch bool) *Peer {
+// SetPeer adds or updates a peer from its signed presence. It reports whether a
+// known peer has restarted, in which case the post-quantum exchange starts over.
+func (b *Bind) SetPeer(k relay.Key, disco [32]byte, eps []netip.AddrPort, home string, watch bool) (_ *Peer, restarted bool) {
 	b.mu.Lock()
 	p := b.peers[k]
 	if p == nil {
@@ -147,6 +148,8 @@ func (b *Bind) SetPeer(k relay.Key, disco [32]byte, eps []netip.AddrPort, home s
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.shared == nil || p.discoPub != disco {
+		restarted = p.shared != nil
+		p.pq = pqState{}
 		p.discoPub = disco
 		p.shared = new([32]byte)
 		box.Precompute(p.shared, &disco, b.discoPriv)
@@ -156,7 +159,7 @@ func (b *Bind) SetPeer(k relay.Key, disco [32]byte, eps []netip.AddrPort, home s
 		eps = eps[:24]
 	}
 	p.eps, p.home, p.watch = eps, home, watch
-	return p
+	return p, restarted
 }
 
 func (b *Bind) RemovePeer(k relay.Key) {

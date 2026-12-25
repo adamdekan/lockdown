@@ -158,9 +158,10 @@ func (g *Gateway) rewrap(ctx context.Context, st *trust.State, d *policy.Secret,
 	if !slices.Contains(have, g.Self.ID) || st.Secrets[d.Name][0] != s {
 		return
 	}
-	if ok, err := g.Ctl.Claim(ctx, "secret/"+d.Name, time.Minute); err != nil || !ok {
+	if ok, err := g.lockSecret(ctx, d.Name, time.Minute); err != nil || !ok {
 		return
 	}
+	defer g.unlockSecret(d.Name)
 	f, err := g.fields(d.Name)
 	if err == nil {
 		err = g.putSecret(ctx, d, s.Version+1, "active", f)
@@ -171,6 +172,19 @@ func (g *Gateway) rewrap(ctx context.Context, st *trust.State, d *policy.Secret,
 	}
 	g.Audit.Write(audit.Event{Type: "secret.rewrap", Outcome: "ok", Principal: "gateway:" + g.Self.Name, Node: g.Self.ID, Resource: d.Name,
 		Detail: map[string]string{"version": fmt.Sprint(s.Version + 1), "recipients": fmt.Sprint(len(want))}})
+}
+
+// lockSecret keeps two gateways from changing one credential at the same time.
+func (g *Gateway) lockSecret(ctx context.Context, name string, ttl time.Duration) (bool, error) {
+	return g.Ctl.Claim(ctx, "secret/"+name, ttl)
+}
+
+// unlockSecret shortens the claim instead of dropping it, so that the new
+// version reaches the other gateways before one of them can take it.
+func (g *Gateway) unlockSecret(name string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	g.Ctl.Claim(ctx, "secret/"+name, 3*time.Second)
 }
 
 func randomPassword() string {
@@ -185,13 +199,20 @@ func randomPassword() string {
 func (g *Gateway) Rotate(ctx context.Context, name, why string) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	ok, err := g.Ctl.Claim(ctx, "secret/"+name, 2*time.Minute)
-	if err != nil {
-		return err
+	for try := 0; ; try++ {
+		ok, err := g.lockSecret(ctx, name, 2*time.Minute)
+		if err != nil {
+			return err
+		}
+		if ok {
+			break
+		}
+		if try == 10 {
+			return errors.New("another gateway is working on this credential")
+		}
+		time.Sleep(time.Second)
 	}
-	if !ok {
-		return errors.New("another gateway is working on this credential")
-	}
+	defer g.unlockSecret(name)
 	st := g.Ledger.State()
 	d := st.Policy.Secret(name)
 	if d == nil || !g.Self.HasTag(d.Gateway) {

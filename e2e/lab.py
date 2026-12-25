@@ -272,6 +272,7 @@ secrets:
   - {{name: tickets-token, kind: token, gateway: "tag:gw"}}
 routes:
   - {{name: datacenter, cidr: 10.10.0.0/24, via: "tag:router"}}
+  - {{name: internet, cidr: 0.0.0.0/0, via: "tag:router"}}
 cedar: |
   // Humans
   @id("sre-ssh") permit (principal in Group::"sre", action in Action::"ssh", resource == Resource::"web1")
@@ -291,6 +292,8 @@ cedar: |
   when {{ context.port == 5201 }};
   @id("route-web") permit (principal in Group::"leads", action == Action::"connect", resource == Route::"datacenter")
   when {{ context.port == 8080 }};
+
+  @id("exit") permit (principal in Group::"leads", action == Action::"connect", resource == Route::"internet");
 
   // The triage agent: only with a live task, never destructive without a human.
   @id("bot-read") permit (principal == Agent::"triage-bot", action in [Action::"db:read", Action::"http:read", Action::"mcp:list"], resource)
@@ -332,7 +335,7 @@ NODES = {
 }
 
 
-def node(name):
+def node(name, *more):
     ns, extra = NODES[name]
     names = {"alice": "alice-pc", "bob": "bob-pc", "agent": "triage-bot"}
     d = RUN / "node" / name
@@ -342,7 +345,7 @@ def node(name):
             sh(f"chown {AGENT_UID} {d}")
             d.chmod(0o700)
     start(name, ns, [BIN, "up", "--dir", d, "--name", names.get(name, name), "--token-file", RUN / f"secret/{name}.token",
-                     "--passphrase-file", RUN / "secret/pass", *extra], uid=AGENT_UID if name == "agent" else None, env={"HOME": "/tmp"})
+                     "--passphrase-file", RUN / "secret/pass", *extra, *more], uid=AGENT_UID if name == "agent" else None, env={"HOME": "/tmp"})
 
 
 def control(n):

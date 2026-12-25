@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -55,6 +54,7 @@ type Engine struct {
 	dev    *device.Device
 	filter *Filter
 	kem    kemKeys
+	conns  sync.Map // open connections made with Dial
 
 	mu       sync.Mutex
 	peers    map[string]*Peer // by node id
@@ -354,11 +354,16 @@ func (e *Engine) apply() {
 	e.mu.Unlock()
 	if self == nil || st.Live(self, now) != nil {
 		e.mu.Lock()
+		if len(e.peers) > 0 {
+			e.log.Error("this node was revoked or has expired, all connections are closed")
+		}
 		for id, p := range e.peers {
 			e.drop(id, p)
 		}
 		e.mu.Unlock()
-		return // this node was revoked or has expired: no peers, no traffic
+		// The other end can't say goodbye any more, so programs would hang.
+		e.conns.Range(func(c, _ any) bool { c.(net.Conn).Close(); return true })
+		return
 	}
 	e.syncRelays(st)
 	e.publish()
@@ -431,7 +436,13 @@ func (e *Engine) apply() {
 			continue
 		}
 		seen[id] = true
-		p := e.bind.SetPeer(k, [32]byte(db), pr.Endpoints, pr.Relay, watch[id])
+		p, restarted := e.bind.SetPeer(k, [32]byte(db), pr.Endpoints, pr.Relay, watch[id])
+		if restarted {
+			// The peer lost its WireGuard sessions. Drop ours as well, otherwise
+			// WireGuard would keep using a dead one for another 15 seconds.
+			e.dev.IpcSet("public_key=" + hex.EncodeToString(p.Key[:]) + "\nremove=true\n")
+			delete(e.applied, id)
+		}
 		e.peers[id] = p
 		host(id, n.IP6)
 		if st.UsableIP4(n) {
@@ -577,18 +588,59 @@ func (e *Engine) Dial(ctx context.Context, network, addr string) (net.Conn, erro
 	if err != nil {
 		return nil, err
 	}
-	var last error = errors.New("no address")
-	for _, ip := range ips {
-		c, err := e.cfg.Stack.Dial(ctx, network, netip.AddrPortFrom(ip, uint16(pn)))
-		if err == nil {
-			return c, nil
-		}
-		last = err
-		if ctx.Err() != nil {
-			break
-		}
+	// Race the address families with a small head start for the first: the other
+	// end may run on a host where one of them is switched off.
+	ctx, cancel := context.WithCancel(ctx)
+	type result struct {
+		c   net.Conn
+		err error
 	}
+	ch := make(chan result, len(ips))
+	for i, ip := range ips {
+		go func() {
+			select {
+			case <-time.After(time.Duration(i) * 200 * time.Millisecond):
+			case <-ctx.Done():
+				ch <- result{nil, ctx.Err()}
+				return
+			}
+			c, err := e.cfg.Stack.Dial(ctx, network, netip.AddrPortFrom(ip, uint16(pn)))
+			ch <- result{c, err}
+		}()
+	}
+	var last error
+	for i := range ips {
+		r := <-ch
+		if r.err == nil {
+			cancel()
+			go func() {
+				for range len(ips) - i - 1 {
+					if x := <-ch; x.c != nil {
+						x.c.Close()
+					}
+				}
+			}()
+			t := &tracked{r.c, &e.conns}
+			e.conns.Store(t, nil)
+			return t, nil
+		}
+		last = r.err
+	}
+	cancel()
 	return nil, last
+}
+
+type tracked struct {
+	net.Conn
+	in *sync.Map
+}
+
+func (t *tracked) Close() error { t.in.Delete(t); return t.Conn.Close() }
+func (t *tracked) CloseWrite() error {
+	if c, ok := t.Conn.(interface{ CloseWrite() error }); ok {
+		return c.CloseWrite()
+	}
+	return t.Close()
 }
 
 type PeerStatus struct {

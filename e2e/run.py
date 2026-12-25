@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""End-to-end proof. Runs against the lab from lab.py with real daemons, real
+targets and real traffic. Every check prints what was observed.
+
+usage: run.py [--keep] [--no-up]"""
+import html
+import json
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+import lab
+from lab import BIN, NODES, PASS, RUN, ld, sh, start, status, stop, wait
+
+RESULTS = []
+T0 = time.time()
+
+
+def section(t):
+    print(f"\n== {t}", flush=True)
+    RESULTS.append(("section", t, ""))
+
+
+def check(name, ok, seen=""):
+    seen = " ".join(str(seen).split())[:170]
+    RESULTS.append(("pass" if ok else "FAIL", name, seen))
+    print(f"  {'pass' if ok else 'FAIL'}  {name}" + (f"\n        {seen}" if seen else ""), flush=True)
+    return ok
+
+
+def cli(who, *args, chk=False, **kw):
+    args = list(args)
+    d = ["--dir", RUN / "node" / who]
+    return ld(args[0], *d, *args[1:], ns=NODES[who][0], check=chk, **kw)
+
+
+def out(r):
+    return (r.stdout + r.stderr).strip()
+
+
+def sql(who, res, profile, q):
+    return cli(who, "psql", res, "--profile", profile, "--", "-qAtc", q)
+
+
+def http(who, path, *extra, res="tickets"):
+    return sh(["curl", "-s", "--noproxy", "*", "-m", "20", *extra, f"http://{res}.acme.internal{path}"], ns=NODES[who][0], check=False)
+
+
+def approve(who, rid, verb="approve"):
+    return cli(who, verb, rid, "--passphrase-file", RUN / "secret/pass")
+
+
+def rid(text):
+    m = re.search(r"request[\" :]+([a-z2-7]{16})", text)
+    return m.group(1) if m else ""
+
+
+class Agent:
+    """Speaks MCP to `lockdown mcp`, the way an AI agent's host would."""
+
+    def __init__(self):
+        self.p = subprocess.Popen(["ip", "netns", "exec", "agent", "setpriv", f"--reuid={lab.AGENT_UID}", f"--regid={lab.AGENT_UID}", "--clear-groups", str(BIN), "mcp", "--dir",
+                                   str(RUN / "node/agent")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.n = 0
+        self.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def send(self, m):
+        self.p.stdin.write(json.dumps(m) + "\n")
+        self.p.stdin.flush()
+
+    def rpc(self, method, params):
+        self.n += 1
+        self.send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        while True:
+            m = json.loads(self.p.stdout.readline())
+            if m.get("id") == self.n:
+                return m
+
+    def tool(self, name, **args):
+        r = self.rpc("tools/call", {"name": name, "arguments": args})
+        if "error" in r:
+            return {"error": r["error"]["message"]}
+        r = r["result"]
+        return {"error": r["content"][0]["text"]} if r.get("isError") else r["structuredContent"]
+
+
+def sign_in(who, email):
+    """Drives a real Dex login page like a browser."""
+    p = subprocess.Popen(["ip", "netns", "exec", NODES[who][0], str(BIN), "login", "--dir", str(RUN / "node" / who), "--port", "7777"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p.stdout.readline()
+    url = p.stdout.readline().strip()
+    jar = RUN / f"jar-{who}"
+    jar.unlink(missing_ok=True)
+    curl = ["curl", "-sk", "--noproxy", "*", "-b", str(jar), "-c", str(jar), "-L"]
+    page = sh(curl + ["-w", "\n%{url_effective}", url], ns=NODES[who][0]).stdout
+    body, eff = page.rsplit("\n", 1)
+    act = html.unescape(re.search(r'action="([^"]+)"', body).group(1))
+    r = sh(curl + ["--data-urlencode", f"login={email}", "--data-urlencode", "password=synthetic-pass", urllib.parse.urljoin(eff, act)], ns=NODES[who][0])
+    rest, _ = p.communicate(timeout=20)
+    return p.returncode, (rest + r.stdout).strip()
+
+
+def dbq(q):
+    return lab.psql("ctldb", "203.0.113.15", (RUN / "secret/ctldb").read_text(), q, "lockdown").stdout.strip()
+
+
+def network_checks():
+    section("Network: encrypted, direct where possible, relayed where not, closed by default")
+    s = wait("direct path", lambda: (x := status("alice")) and [p for p in x["Mesh"]["Peers"] if p["Name"] == "gw1" and p["Path"] == "direct"] and x)
+    g = next(p for p in s["Mesh"]["Peers"] if p["Name"] == "gw1")
+    check("laptop and gateway, each behind its own NAT, connect directly", g["Path"] == "direct", f"alice-pc to gw1 at {g['Addr']}, {g['RTT']}")
+    a = status("agent")["Mesh"]
+    g = next(p for p in a["Peers"] if p["Name"].startswith("gw") and p["Alive"])
+    check("agent behind a symmetric NAT falls back to a relay", g["Path"] == "relay" and a["DirectTx"] == 0, f"triage-bot to {g['Name']}: {g['Path']} via {a['Home'].split('#')[0]}")
+    check("every peer has a post-quantum key (ML-KEM-768) in place", all(p["PQ"] for p in s["Mesh"]["Peers"] if p["Handshake"][:4] != "0001"), f"{sum(p['PQ'] for p in s['Mesh']['Peers'])} peers")
+
+    marker = "MARKER" + PASS[:0] + "7f3a91"
+    tok = (RUN / "secret/tickets-token").read_text()
+    caps = [start("cap-wan", "natC", ["tcpdump", "-i", "wan", "-s0", "-U", "-w", RUN / "wan.pcap"]), start("cap-lan", "natC", ["tcpdump", "-i", "br0", "-s0", "-U", "-w", RUN / "lan.pcap"]),
+            start("cap-api", "api", ["tcpdump", "-i", "eth0", "-s0", "-U", "-w", RUN / "api.pcap"])]
+    time.sleep(0.8)
+    http("alice", "/echo", "-H", f"X-Note: {marker}")
+    time.sleep(0.6)
+    for c in ("cap-wan", "cap-lan", "cap-api"):
+        stop(c, 15)
+    [c.wait() for c in caps]
+    wan, inner = (RUN / "wan.pcap").read_bytes(), (RUN / "api.pcap").read_bytes()
+    check("a capture on the internet link shows neither content nor credential", marker.encode() not in wan and tok.encode() not in wan and len(wan) > 1000, f"{len(wan)} bytes captured")
+    check("control: the same capture method at the target does see both", marker.encode() in inner and tok.encode() in inner)
+
+    r = sh("timeout 3 curl -s --noproxy '*' http://10.10.0.12:8080/tickets", ns="alice", check=False)
+    check("alice cannot reach the data center subnet directly", r.returncode == 124, "timeout, packets dropped by policy at the router")
+    r = sh("timeout 5 curl -s --noproxy '*' http://10.10.0.12:8080/tickets", ns="bob", check=False)
+    check("bob can, through the subnet router (and still lacks the API token)", "bad token" in r.stdout, r.stdout)
+    r = sh("timeout 3 nc -vz 10.10.0.10 5432", ns="bob", check=False)
+    check("but only on the port that policy names", r.returncode != 0, "10.10.0.10:5432 dropped")
+    start("iperf", "bob", ["iperf3", "-s"])
+    start("nc22", "bob", ["nc", "-lk", "2222"])
+    r = sh("ping -c1 -W3 bob-pc", ns="alice", check=False)
+    check("names resolve and ping works between laptops", r.returncode == 0, r.stdout.splitlines()[1] if r.returncode == 0 else out(r))
+    r = sh("timeout 3 nc -vz bob-pc 2222", ns="alice", check=False)
+    check("an open port that no policy allows stays closed", r.returncode != 0, "bob-pc:2222 dropped")
+
+    def bps(host):
+        r = sh(["iperf3", "-c", host, "-t", "3", "-J"], ns="alice", check=False)
+        return json.loads(r.stdout)["end"]["sum_received"]["bits_per_second"] / 1e9
+    m = bps("bob-pc")
+    raw = bps("192.168.1.3")
+    check("throughput through the mesh", m > 0.5, f"{m:.2f} Gbit/s encrypted, {raw:.1f} Gbit/s raw veth, both ends and iperf on this shared 4 core machine")
+
+
+def broker_checks():
+    section("Brokered access: the credential stays in the gateway")
+    r = sql("alice", "orders-db", "read", "select current_user, count(*) from orders")
+    check("alice reads the database under a one-session role", r.stdout.startswith("ld_") and r.stdout.strip().endswith("|1000"), out(r))
+    r = sql("alice", "orders-db", "read", "delete from orders")
+    check("the read profile cannot write, the database itself refuses", "permission denied" in out(r), out(r))
+    r = sql("alice", "orders-db", "read", "select * from orders")
+    check("bulk extraction stops at the row limit", "row limit of 500" in out(r), out(r)[-90:])
+    pw = (RUN / "secret/db").read_text()
+    roles = wait("role cleanup", lambda: lab.psql("db", "10.10.0.10", pw, "select count(*) from pg_roles where rolname like 'ld\\_%'").stdout.strip() == "0")
+    check("session roles are gone afterwards", roles)
+    r = sql("alice", "orders-db", "write", "insert into orders values (5000, 'x')")
+    q = rid(out(r))
+    check("writing needs approval, a request was filed", bool(q), out(r))
+    r = approve("alice", q)
+    check("alice cannot approve herself", "cannot approve" in out(r) or "not an approver" in out(r), out(r).splitlines()[-1])
+    r = cli("bob", "approve", q, "--passphrase-file", RUN / "secret/ctldb")
+    check("a wrong passphrase approves nothing", r.returncode != 0, out(r).splitlines()[-1])
+    r = approve("bob", q)
+    check("bob approves with the passphrase protected key", r.returncode == 0, out(r))
+    r = wait("write", lambda: (x := sql("alice", "orders-db", "write", "insert into orders values (5000, 'approved') returning item")) and x.returncode == 0 and x, 6)
+    check("now the write goes through", "approved" in r.stdout, out(r))
+
+    r = cli("alice", "ssh", "lab-deploy@web1", "id; exit 3")
+    check("SSH with a certificate that lives for minutes, exit code intact", r.returncode == 3 and "lab-deploy" in r.stdout, out(r))
+    lg = (RUN / "log/sshd-web1.log").read_text()
+    check("the server's own log names the human", "alice@acme.test via lockdown session" in lg, re.search(r"Accepted publickey.*", lg).group(0))
+    r = cli("alice", "ssh", "mail@web1", "id")
+    check("logins that are not offered are refused", r.returncode == 254, out(r))
+    r = http("alice", "/tickets")
+    check("API call without holding the token", "disk almost full" in r.stdout, r.stdout)
+    tok = (RUN / "secret/tickets-token").read_text()
+    r = http("alice", "/echo", "-H", "Lockdown-Principal: root@evil.test")
+    check("an endpoint that echoes the token is redacted, identity headers cannot be forged", tok not in r.stdout and "redacted" in r.stdout and '"Lockdown-Principal": "alice@acme.test"' in r.stdout, r.stdout[-130:])
+    r = sh(["curl", "-s", "--noproxy", "*", "--path-as-is", "http://tickets.acme.internal/x/%2e%2e/echo"], ns="alice", check=False)
+    check("ambiguous paths are refused", "ambiguous" in r.stdout, r.stdout)
+    r = sh("timeout 4 nc -w2 api-raw.acme.internal 8080 </dev/null", ns="alice", check=False)
+    e = sh("printf 'GET /tickets HTTP/1.0\\r\\n\\r\\n' | timeout 5 nc api-raw.acme.internal 8080", ns="bob", check=False)
+    check("raw TCP: bob may, alice may not", r.stdout == "" and "bad token" in e.stdout, "alice: closed, bob: " + e.stdout.splitlines()[0])
+
+
+def sso_checks():
+    section("Single sign-on: verified by the gateway itself against a real Dex server")
+    r = cli("alice", "ssh", "root@web1", "id")
+    check("root login asks for a fresh sign-on", "single sign-on" in out(r), out(r))
+    code, o = sign_in("alice", "bob@acme.test")
+    check("signing in as someone else on this device is refused", code != 0 and "another person" in o, o.splitlines()[-1])
+    code, o = sign_in("alice", "alice@acme.test")
+    check("alice signs in", code == 0, o.splitlines()[0])
+    r = wait("approval stage", lambda: (x := cli("alice", "ssh", "root@web1", "id")) and rid(out(x)) and x, 8)
+    check("sign-on alone is not enough for root, approval is next", True, out(r))
+    approve("bob", rid(out(r)))
+    lab.wait("root", lambda: "approval required" not in out(cli("alice", "ssh", "root@web1", "id")), 6)
+    r = cli("alice", "ssh", "root@web1", "id")
+    check("with both, root access works", "uid=0(root)" in r.stdout, out(r))
+
+
+def agent_checks(ag):
+    section("AI agent: own identity, mandate, human in the loop (driven over MCP)")
+    r = ag.tool("list_access")
+    db = next(x for x in r["access"] if x["resource"] == "orders-db")
+    check("the agent sees what it could do and what is missing", db["actions"]["db:read"] == "needs task", db["actions"])
+    r = ag.tool("db_query", resource="orders-db", profile="read", sql="select 1")
+    check("without a mandate it gets nothing", "no active task" in r.get("error", ""), r)
+    r = cli("bob", "task", "triage-bot", "--purpose", "x", "--resources", "orders-db", "--passphrase-file", RUN / "secret/pass")
+    check("only its sponsor can give it one", "not the sponsor" in out(r), out(r))
+    r = cli("alice", "task", "triage-bot", "--purpose", "triage ticket 1", "--resources", "orders-db,web1,tickets,tickets-mcp", "--for", "30m", "--passphrase-file", RUN / "secret/pass")
+    check("alice signs a 30 minute task", r.returncode == 0, out(r))
+    r = wait("task", lambda: (x := ag.tool("db_query", resource="orders-db", profile="read", sql="select id, item from orders order by id limit 2")) and "rows" in x and x, 6)
+    check("now it can query", r["rows"] == [[1, "item 1"], [2, "item 2"]], r)
+    r = ag.tool("db_query", resource="orders-db", profile="write", sql="delete from orders")
+    check("never beyond its policy, even with a task", "denied by policy" in r.get("error", ""), r)
+    r = ag.tool("ssh_exec", resource="web1", login="lab-deploy", command="uptime -p")
+    check("an allowed command runs", r.get("exit") == 0 and "up" in r["stdout"], r)
+    r = ag.tool("ssh_exec", resource="web1", login="lab-deploy", command="uptime; cat /etc/passwd")
+    check("command chaining past the allowed prefix is refused", "denied by policy" in r.get("error", ""), r)
+    post = dict(resource="tickets", method="POST", path="/tickets", body='{"title":"from the agent"}')
+    r = ag.tool("http_request", **post)
+    q = rid(r.get("body", ""))
+    check("a write pauses for a human", r.get("status") == 403 and bool(q), r["body"])
+    o = wait("request", lambda: q in (x := out(cli("alice", "requests"))) and x, 5)
+    check("the human sees the exact call", "from the agent" in o and "triage ticket 1" in o, o.split(q)[1])
+    r = sh(["setpriv", f"--reuid={lab.AGENT_UID}", f"--regid={lab.AGENT_UID}", "--clear-groups", BIN, "approve", "--dir", RUN / "node/agent", q, "--passphrase-file", RUN / "secret/pass"], ns="agent", check=False)
+    check("the agent cannot approve itself", r.returncode != 0, out(r).splitlines()[-1])
+    approve("alice", q)
+    r = wait("agent write", lambda: (x := ag.tool("http_request", **post)) and x.get("status") == 201 and x, 6)
+    check("after approval exactly this call works", '"by": "agent:triage-bot"' in r["body"], r["body"])
+    r = ag.tool("http_request", **post)
+    check("once: repeating it needs a new approval", r.get("status") == 403 and rid(r["body"]) not in ("", q), r["body"])
+    r = ag.tool("http_request", **dict(post, body='{"title":"something else"}'))
+    check("a different body was never covered", r.get("status") == 403)
+    r = ag.tool("http_request", resource="tickets", method="GET", path="/echo")
+    tok = (RUN / "secret/tickets-token").read_text()
+    check("the agent cannot trick the API into showing the token", tok not in r["body"] and "redacted" in r["body"])
+
+    def mcp(body, *h):
+        return json.loads(ag_curl("http://tickets-mcp/mcp", "-X", "POST", "-d", body, *h))
+    r = mcp('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{}}}')
+    check("proxied MCP server: allowed tool runs", r.get("result", {}).get("content", [{}])[0].get("text") == "ran search", r)
+    r = mcp('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_everything","arguments":{}}}')
+    check("proxied MCP server: other tools are refused", r.get("error") == "denied", r)
+    r = mcp('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_everything","name":"search","arguments":{}}}')
+    calls = http("bob", "/calls").stdout
+    check("a duplicate key trick cannot smuggle a tool past policy", "delete_everything" not in calls, "server saw " + calls)
+    r = mcp('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}}', "-H", "Mcp-Name: delete_everything")
+    check("a header that contradicts the body is refused", "does not match" in str(r), r)
+    gw = "gw1" if any(p["Name"] == "gw1" and p["Alive"] for p in status("agent")["Mesh"]["Peers"]) else "gw2"
+    r = ag_curl(f"http://{gw}:8200/v1/secret/reveal", "-d", '{"name":"orders-admin"}')
+    check("agents never see a secret, even where a policy mistake allows it", "denied" in r, r)
+    r = cli("bob", "secret", "reveal", "tickets-token", "--field", "token")
+    check("control: a human with the right can reveal it", r.stdout.strip() == tok, "value matches (not shown)")
+    known = [(RUN / "secret" / s).read_text().strip() for s in ("tickets-token", "db", "ca", "web2")]
+    files = b"".join(p.read_bytes() for p in (RUN / "node/agent").rglob("*") if p.is_file())
+    check("no credential is anywhere in the agent's files", not any(k.encode() in files or k.splitlines()[1 if "\n" in k else 0].encode() in files for k in known), f"{len(files)} bytes searched")
+
+
+def ag_curl(url, *args):
+    cred = (RUN / "node/agent/proxy.cred").read_text()
+    return sh(["curl", "-s", "-m", "20", "--noproxy", "", "-x", f"http://lockdown:{cred}@127.0.0.1:1080", *args, url], ns="agent", check=False).stdout
+
+
+def rotation_checks():
+    section("Credential rotation")
+    old = (RUN / "secret/db").read_text()
+    r = cli("alice", "secret", "rotate", "orders-admin")
+    check("alice may not rotate", "denied" in out(r), out(r))
+    r = cli("bob", "secret", "rotate", "orders-admin")
+    check("bob rotates the database admin password", "rotated" in out(r), out(r))
+    x = sh(["env", f"PGPASSWORD={old}", "psql", "-X", "-h", "10.10.0.10", "-U", "postgres", "-c", "select 1"], ns="db", check=False)
+    check("the old password is dead", "authentication failed" in out(x), out(x))
+    new = cli("bob", "secret", "reveal", "orders-admin", "--field", "password").stdout.strip()
+    (RUN / "secret/db").write_text(new)
+    lg = (RUN / "log/db.log").read_text()
+    check("the new password never appeared in the database log", new not in lg and "ALTER ROLE" in lg and len(new) > 30)
+    r = sql("alice", "orders-db", "read", "select 'still works'")
+    check("sessions work with the new one", "still works" in r.stdout, out(r))
+    before = open("/home/lab-legacy/.ssh/authorized_keys").read()
+    r = cli("bob", "secret", "rotate", "web2-key")
+    after = open("/home/lab-legacy/.ssh/authorized_keys").read()
+    x = cli("alice", "ssh", "lab-legacy@web2", "whoami")
+    check("SSH key rotated on the server, old key removed, access works", "rotated" in out(r) and before.split()[1] not in after and "lab-legacy" in x.stdout, f"{out(r)} {out(x)}")
+
+
+def failure_checks():
+    section("Availability: servers are killed with SIGKILL")
+    ag = wait("agent", lambda: status("agent")["Mesh"]["Home"])
+    home = {"203.0.113.10": "ctl1", "203.0.113.11": "ctl2", "203.0.113.12": "relay3"}[re.search(r"//([\d.]+)", ag).group(1)]
+    t = time.time()
+    stop(home)
+    wait("relay failover", lambda: "disk" in ag_curl("http://tickets/tickets"), 25)
+    check(f"the agent's relay ({home}) dies, traffic moves to another", True, f"working again after {time.time()-t:.1f}s")
+    if home.startswith("ctl"):
+        lab.control(int(home[-1]))
+    else:
+        start("relay3", "relay3", [BIN, "relay", "--dir", RUN / "node/relay3"])
+
+    stop("ctl1")
+    r = sql("alice", "orders-db", "read", "select 1")
+    check("one control server down: nothing changes for users", r.returncode == 0, out(r))
+    rr = cli("alice", "request", "web1", "ssh:shell", "--reason", "failover test")
+    check("approvals keep working on the second one", rr.returncode == 0, out(rr))
+    stop("ctl2")
+    time.sleep(1)
+    r = cli("alice", "ssh", "lab-deploy@web1", "echo served from verified local state")
+    check("both control servers down: new sessions still work", "served" in r.stdout, out(r))
+    stop("gw2")
+    lab.node("gw2")
+    wait("gw2 restart", lambda: status("gw2")["Policy"] > 0, 10)
+    check("a gateway even restarts without any control server", True, f"policy {status('gw2')['Policy']} from its cache, link ok: {status('gw2')['Link']['ok']}")
+    r = ag_curl("http://tickets/tickets", "-X", "POST", "-d", "{}")
+    check("what needs the server fails closed", "could not be filed" in r or "cannot be redeemed" in r, r)
+    lab.control(1)
+    lab.control(2)
+    wait("control back", lambda: status("gw2")["Link"]["ok"] and status("gw1")["Link"]["ok"] and status("alice")["Link"]["ok"], 25)
+
+    act = status("alice")["Mesh"]["Active"]["gateway tag:gw"]
+    t = time.time()
+    stop(act)
+    wait("gateway failover", lambda: "disk" in http("alice", "/tickets", "-m", "1").stdout, 25, 0.2)
+    check(f"the active gateway ({act}) dies, the other takes over the same addresses", True, f"working again after {time.time()-t:.1f}s")
+    lab.node(act)
+    wait("gateway back", lambda: status(act)["Link"]["ok"], 15)
+
+
+def attack_checks():
+    section("A fully compromised control server (attacker can write its database)")
+    time.sleep(2)
+    r = cli("bob", "audit", "verify")
+    check("before: every node's log verifies", r.returncode == 0, out(r))
+    r = cli("alice", "audit", "verify")
+    check("only auditors can read it", "auditors only" in out(r), out(r))
+    known = [(RUN / "secret" / s).read_text().strip().splitlines()[-2 if s in ("ca", "web2") else 0] for s in ("tickets-token", "db", "ca", "web2")]
+    dump = sh([lab.PG / "pg_dump", "-h", "203.0.113.15", "-U", "postgres", "lockdown", "--inserts"], ns="ctldb", env=dict(PGPASSWORD=(RUN / "secret/ctldb").read_text(), PATH="/usr/bin:/bin:/usr/sbin")).stdout
+    raw = b"".join(bytes.fromhex(h) for h in re.findall(r"\\x([0-9a-f]+)", dump))
+    import base64
+    inner = b"".join(base64.b64decode(p) for p in re.findall(rb'"payload":"([A-Za-z0-9+/=]+)"', raw))
+    hay = raw + inner
+    leaks = [w for w in known + ["from the agent", "select id, item", "cat /etc/passwd"] if w.encode() in hay]
+    check("a full database dump holds no credential, command, SQL or request text", not leaks and len(hay) > 50000 and b"orders-admin" in hay, f"{len(hay)} bytes searched, control word found, leaks: {leaks}")
+
+    ep = status("alice")["Policy"]
+    evil = dbq("select encode(data,'hex') from items where kind='policy' order by id desc limit 1")
+    p = json.loads(bytes.fromhex(evil))
+    pl = json.loads(base64.b64decode(p["payload"]))
+    pl["epoch"], pl["cedar"] = ep + 1, "permit(principal, action, resource);"
+    p["payload"] = base64.b64encode(json.dumps(pl).encode()).decode()
+
+    def inject(kind, id_, obj):
+        dbq(f"with r as (update meta set rev=rev+1 returning rev) insert into items(kind,id,rev,data) select '{kind}','{id_}',rev,'\\x{json.dumps(obj).encode().hex()}' from r")
+        dbq("notify lockdown")
+    inject("policy", f"{ep+1:010d}", p)
+    time.sleep(1.5)
+    r = sql("alice", "orders-db", "write", "select 1")
+    b = sh("timeout 3 nc -vz bob-pc 2222", ns="alice", check=False)
+    check("a forged allow-everything policy is ignored by every node", status("gw1")["Policy"] == ep and b.returncode != 0, f"nodes stay on policy {ep}")
+
+    q = json.loads(cli("alice", "requests", "--json").stdout)
+    ap = dbq("select encode(data,'hex') from items where kind='approval' limit 1")
+    a = json.loads(bytes.fromhex(ap))
+    al = json.loads(base64.b64decode(a["payload"]))
+    target = wait("a pending request", lambda: rid(ag_curl("http://tickets/tickets", "-X", "POST", "-m", "3", "-d", '{"title":"forged"}')), 12)
+    row = json.loads(bytes.fromhex(dbq(f"select encode(data,'hex') from items where kind='request' and id='{target}'")))
+    import hashlib
+    al.update(id="forgedforgedforg", request=target, request_hash=hashlib.sha256(base64.b64decode(row["payload"])).hexdigest())
+    a["payload"] = base64.b64encode(json.dumps(al).encode()).decode()
+    inject("approval", al["id"], a)
+    time.sleep(1.5)
+    r = ag_curl("http://tickets/tickets", "-X", "POST", "-d", '{"title":"forged"}')
+    check("a forged approval grants nothing", "approval_required" in r, r)
+
+    gw = dbq("select emitter from audit where convert_from(data,'utf8') like '%audit%' group by emitter order by count(*) desc limit 1")
+    n = int(dbq(f"select max(seq) from audit where emitter='{gw}'"))
+    dbq(f"create table stash as select * from audit where emitter='{gw}'")
+    dbq(f"delete from audit where emitter='{gw}' and seq=5")
+    r = cli("bob", "audit", "verify")
+    check("deleting one audit event is detected", "TAMPERED" in out(r), [x for x in out(r).splitlines() if "TAMPERED" in x])
+    dbq(f"insert into audit select * from stash where seq=5; update audit set data=(select data from stash where seq=6) where emitter='{gw}' and seq=7")
+    r = cli("bob", "audit", "verify")
+    check("replacing one is detected", "TAMPERED" in out(r), [x for x in out(r).splitlines() if "TAMPERED" in x])
+    dbq(f"update audit a set data=s.data from stash s where a.emitter=s.emitter and a.seq=s.seq; delete from audit where emitter='{gw}' and seq>{n-3}")
+    r = cli("bob", "audit", "verify")
+    check("hiding the newest events is detected", "TAMPERED" in out(r), [x for x in out(r).splitlines() if "TAMPERED" in x])
+    dbq("insert into audit select * from stash on conflict do nothing; drop table stash")
+    r = cli("bob", "audit", "verify")
+    check("control: restored, it verifies again", r.returncode == 0)
+
+
+def audit_checks():
+    section("Audit and recordings")
+    ev = [json.loads(x) for x in cli("bob", "audit", "tail").stdout.splitlines()]
+    e = next(x for x in ev if x["type"] == "session.start" and x.get("task"))
+    check("every agent action names agent, sponsor, task and purpose", e["principal"] == "agent:triage-bot" and e["user"] == "alice@acme.test" and e["purpose"] == "triage ticket 1", {k: e[k] for k in ("principal", "user", "task", "purpose", "resource", "action", "policies")})
+    d = [x for x in ev if x.get("outcome") == "deny"]
+    check("denials are on record too", len(d) >= 5, f"{len(d)} denials of {len(ev)} events, for example {d[-1]['principal']} {d[-1]['action']} {d[-1]['resource']}")
+    s = [x for x in ev if x["type"] == "session.start" and x["action"] == "ssh:exec" and x["principal"] == "agent:triage-bot"][0]["session"]
+    r = cli("bob", "replay", s, "--identity", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass")
+    check("the auditor replays what the agent did, and it matches the signed log", "uptime -p" in r.stdout and "matches the signed audit log" in r.stderr, out(r))
+    s = [x for x in ev if x["type"] == "session.start" and x["resource"] == "orders-db"][0]["session"]
+    r = cli("bob", "replay", s, "--identity", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass")
+    check("SQL statements are in the recording", "select" in r.stdout, out(r))
+
+
+def kill_checks(ag):
+    section("Kill switch and revocation")
+    p = subprocess.Popen(["ip", "netns", "exec", "alice", str(BIN), "ssh", "--dir", str(RUN / "node/alice"), "lab-deploy@web1", "echo started; sleep 60"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p.stdout.readline()
+    q = subprocess.Popen(["ip", "netns", "exec", "agent", "sh", "-c", "sleep 60"])
+    t = time.time()
+    r = cli("alice", "kill", "agent", "triage-bot", "--reason", "test", "--passphrase-file", RUN / "secret/pass")
+    t1 = time.time()
+    wait("agent cut off", lambda: "disk" not in ag_curl("http://tickets/tickets", "-m", "1"), 10, 0.05)
+    check("the sponsor kills the agent, it is cut off", r.returncode == 0, f"{time.time()-t1:.2f}s after the command returned (upper bound, includes a 1s probe)")
+    q.kill()
+    t = time.time()
+    lab.admin("revoke", "user", "alice@acme.test", "--reason", "test")
+    p.wait(timeout=15)
+    check("an admin revokes alice, her running SSH session ends", True, f"after {time.time()-t:.2f}s: {p.stdout.read()}")
+    r = sh("timeout 3 curl -s --noproxy '*' -m 2 http://tickets.acme.internal/tickets", ns="alice", check=False)
+    check("her device has no network any more", "disk" not in r.stdout)
+    d = RUN / "node/thief"
+    r = ld("up", "--dir", d, "--userspace", "--name", "thief", "--token-file", RUN / "secret/bob.token", "--passphrase-file", RUN / "secret/pass", ns="ctl1", check=False)
+    check("a used join token admits nobody else", "used up" in out(r), out(r))
+
+
+def admin_checks():
+    section("Administration: exit node, quorum, break glass")
+    seen = RUN / "exit.txt"
+    start("webidp", "idp", [sys.executable, "-u", "-m", "http.server", "9000", "--bind", "203.0.113.20", "--directory", "/var/empty" if False else str(RUN / "idp")])
+    stop("bob")
+    lab.node("bob", "--exit-node", "router")
+    wait("exit node", lambda: sh("curl -s --noproxy '*' -m 2 -o /dev/null http://203.0.113.20:9000/", ns="bob", check=False).returncode == 0, 20)
+    time.sleep(0.5)
+    ips = [x.split()[0] for x in (RUN / "log/webidp.log").read_text().splitlines() if '"GET' in x]
+    check("with an exit node, internet traffic leaves from the data center", ips[-1:] == ["203.0.113.103"], f"server saw {ips[-1:]}, bob's own site is 203.0.113.101")
+
+    b = RUN / "backup.json"
+    lab.admin("backup", b)
+    r = lab.admin("breakglass", "orders-admin", "--backup", b)
+    x = json.loads(r.stdout)
+    check("break glass: the admin key opens a secret offline from a backup", x["fields"]["password"] == (RUN / "secret/db").read_text(), "matches the live password (not shown)")
+    a2 = ["--admin-dir", str(RUN / "admin2"), "--passphrase-file", str(RUN / "secret/pass")]
+    ld("admin", "new", "--name", "second@acme.test", *a2)
+    sh(f"cp {RUN}/net/admin/admin.json {RUN}/admin2/")
+    r = lab.admin("authority", "--add", RUN / "admin2/admin.pub", "--threshold", "2", check=False)
+    check("raising the quorum too early would cut off the gateways, so it is refused", "would cut off the network" in out(r), out(r))
+    lab.admin("authority", "--add", RUN / "admin2/admin.pub")
+    ld("admin", "resign", *a2)
+    lab.admin("authority", "--threshold", "2")
+    ep = status("gw1")["Policy"]
+    r = lab.admin("policy", "apply", RUN / "policy.yaml")
+    new = int(re.search(r"policy (\d+) proposed", r.stdout).group(1))
+    time.sleep(1.5)
+    check("with two admins required, one signature changes nothing", status("gw1")["Policy"] != new, r.stdout)
+    r = ld("admin", "cosign", "policy", f"{new:010d}", "--yes", *a2)
+    wait("cosigned policy", lambda: status("gw1")["Policy"] == new, 8)
+    check("the second signature puts it in force", True, r.stdout.splitlines()[-1])
+
+
+def main():
+    if "--no-up" not in sys.argv:
+        lab.up()
+        print(f"lab started in {time.time()-T0:.0f}s")
+    ag = None
+    try:
+        if "--skip-basics" not in sys.argv:
+            network_checks()
+            broker_checks()
+            sso_checks()
+        ag = Agent()
+        agent_checks(ag)
+        rotation_checks()
+        if "--skip-failures" not in sys.argv:
+            failure_checks()
+            audit_checks()
+            attack_checks()
+        kill_checks(ag)
+        admin_checks()
+    except BaseException as e:  # noqa: BLE001 - report, then fail
+        check("the run completed", False, f"{type(e).__name__}: {e}")
+        import traceback
+        traceback.print_exc()
+    n = sum(r[0] == "pass" for r in RESULTS)
+    f = [r for r in RESULTS if r[0] == "FAIL"]
+    print(f"\n{n} passed, {len(f)} failed in {time.time()-T0:.0f}s")
+    (RUN / "results.json").write_text(json.dumps(RESULTS, indent=1))
+    if "--keep" not in sys.argv:
+        lab.down()
+    sys.exit(bool(f))
+
+
+main()
