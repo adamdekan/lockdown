@@ -1,0 +1,22 @@
+# One control server (with relay and STUN) and one gateway on one host.
+# deploy/quickstart.sh prepares the files that this needs.
+name: lockdown
+x-hardened: &hardened
+  image: ${LOCKDOWN_IMAGE:-lockdown:local}
+  user: "${LOCKDOWN_UID:-65532}:${LOCKDOWN_GID:-65532}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+services:
+  control:
+    <<: *hardened
+    command: [control, --dir, /data/server, --listen, ":8443"]
+    ports: ["${LOCKDOWN_PORT:-8443}:8443/tcp", "${LOCKDOWN_STUN_PORT:-3478}:3478/udp"]
+    volumes: ["${LOCKDOWN_DIR:?}/server:/data/server"]
+  gateway:
+    <<: *hardened
+    command: [up, --userspace, --dir, /data/gateway, --token-file, /data/gateway/join.token]
+    volumes: ["${LOCKDOWN_DIR:?}/gateway:/data/gateway"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on: [control]

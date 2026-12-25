@@ -1,0 +1,8 @@
+.git
+bin
+dist
+e2e
+*.key
+*.token
+.env*
+quickstart

@@ -2,6 +2,8 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -58,5 +60,72 @@ func TestChain(t *testing.T) {
 	l.f.Close() // disk failure
 	if l.Write(Event{Type: "y"}) == nil {
 		t.Error("write reported success without durable storage")
+	}
+}
+
+// Events arrive complete and in order when the server is away for a while, the
+// memory list overflows or the node restarts.
+func TestShip(t *testing.T) {
+	defer func(n int) { maxRecent = n }(maxRecent)
+	maxRecent = 100
+	dir, key := t.TempDir(), trust.NewKey()
+	log := slog.New(slog.DiscardHandler)
+	var mu sync.Mutex
+	var got []int64
+	down := true
+	put := func(_ context.Context, envs []*trust.Envelope) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if down {
+			return errors.New("away")
+		}
+		for _, e := range envs {
+			var ev Event
+			json.Unmarshal(e.Payload, &ev)
+			got = append(got, ev.Seq)
+		}
+		return nil
+	}
+	total := 0
+	for round := range 3 {
+		l, err := Open(dir, "net", key, log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		stopped := make(chan struct{})
+		go func() { l.Ship(ctx, put); close(stopped) }()
+		var wg sync.WaitGroup
+		for range 500 {
+			wg.Add(1)
+			go func() { defer wg.Done(); l.Write(Event{Type: "x"}) }()
+		}
+		wg.Wait()
+		total += 500
+		if round > 0 {
+			mu.Lock()
+			down = false
+			mu.Unlock()
+			for i := 0; i < 500; i++ {
+				mu.Lock()
+				n := len(got)
+				mu.Unlock()
+				if n == total {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		cancel()
+		<-stopped
+		l.Close()
+	}
+	if len(got) != total {
+		t.Fatalf("%d of %d events arrived", len(got), total)
+	}
+	for i, s := range got {
+		if s != int64(i+1) {
+			t.Fatalf("event %d arrived at place %d", s, i+1)
+		}
 	}
 }

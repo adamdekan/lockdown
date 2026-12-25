@@ -1,0 +1,35 @@
+# Lockdown policy. Everything that is not permitted here is denied.
+# Rules are Cedar (https://docs.cedarpolicy.com). Tests run before each change
+# is accepted, on your side and again on the server.
+groups:
+  admins: ["@ADMIN@"]
+auditors:
+  - {user: "@ADMIN@", recipient: "@AUDITOR@"}
+
+# An example you can switch on: a web service on this host, reached through the
+# gateway. Store its token with:
+#   lockdown admin secret put demo-token --value-file FILE
+secrets:
+  - {name: demo-token, kind: token, gateway: "tag:gw"}
+resources:
+  - name: demo
+    type: http
+    gateway: "tag:gw"
+    upstream: http://host.docker.internal:8080
+    tls: {mode: "off"}
+    secret: demo-token
+    inject: {header: Authorization, format: "Bearer {{secret}}"}
+    approval: {by: ["group:admins"], per_request: true}
+
+cedar: |
+  @id("admins-read") permit (principal in Group::"admins", action == Action::"http:read", resource == Resource::"demo");
+  @id("admins-vault") permit (principal in Group::"admins", action in [Action::"reveal", Action::"rotate"], resource is Secret);
+  // Agents of the admins: read with a task, write when a human approved the exact call.
+  @id("agents-read") permit (principal is Agent, action == Action::"http:read", resource == Resource::"demo") when { context.task };
+  @id("agents-write") permit (principal is Agent, action == Action::"http:write", resource == Resource::"demo") when { context.task && context.approved };
+  @id("sponsor-write") permit (principal in Group::"admins", action == Action::"http:write", resource == Resource::"demo") when { context.approved };
+
+tests:
+  - {as: "@ADMIN@", action: "http:read", resource: demo, expect: allow}
+  - {as: "stranger@example.test", action: "http:read", resource: demo, expect: deny}
+  - {as: "agent:helper@@ADMIN@", action: "http:read", resource: demo, expect: task}

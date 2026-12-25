@@ -196,6 +196,45 @@ def broker_checks():
     check("raw TCP: bob may, alice may not", r.stdout == "" and "bad token" in e.stdout, "alice: closed, bob: " + e.stdout.splitlines()[0])
 
 
+def tool_checks():
+    section("Everyday tools")
+    r = sh(["setpriv", f"--reuid={lab.AGENT_UID}", f"--regid={lab.AGENT_UID}", "--clear-groups", BIN, "run", "--dir", RUN / "node/agent", "--", "curl", "-s", "http://tickets/tickets"], ns="agent", check=False)
+    check("lockdown run connects an unprivileged program through the local proxy", "disk almost full" in r.stdout or "task_required" in r.stdout, out(r))
+    f = start("fwd", "alice", [BIN, "forward", "--dir", RUN / "node/alice", "web1:22", "--listen", "127.0.0.1:2022"])
+    r = wait("forward", lambda: (x := sh("timeout 3 nc 127.0.0.1 2022 </dev/null | head -c 7", ns="alice", check=False)).stdout.startswith("SSH-2.0") and x, 8)
+    check("a local port can be forwarded to a resource", True, r.stdout)
+    r = sh(f"script -qec '{BIN} ssh --dir {RUN}/node/alice lab-deploy@web1' /dev/null <<'X'\nstty size; echo tty=$(tty)\nexit\nX", ns="alice", check=False)
+    check("an interactive shell gets a real terminal", "tty=/dev/pts/" in r.stdout, r.stdout[-120:])
+    src, dst = RUN / "sftp.bin", RUN / "sftp.back"
+    src.write_bytes(b"\x00\x01lockdown" * 20000)
+    opt = f"-F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o PreferredAuthentications=none -o ProxyCommand='{BIN} nc --dir {RUN}/node/alice web1 22'"
+    r = sh(f"printf 'put {src} /tmp/lockdown-sftp-test\nget /tmp/lockdown-sftp-test {dst}\nrm /tmp/lockdown-sftp-test\n' | sftp {opt} -b - lab-deploy@web1", ns="alice", check=False)
+    check("files go both ways with plain sftp, unchanged", dst.exists() and dst.read_bytes() == src.read_bytes(), out(r)[-120:] if r.returncode else f"{src.stat().st_size} bytes")
+    hook = start("hook", "bob", [sys.executable, "-u", "-c", "import http.server as h\nclass H(h.BaseHTTPRequestHandler):\n def do_POST(s): print(s.rfile.read(int(s.headers['content-length'])).decode()); s.send_response(200); s.end_headers()\nh.HTTPServer(('127.0.0.1',9900),H).serve_forever()"])
+    time.sleep(0.5)
+    r = cli("bob", "audit", "tail", "--webhook", "http://127.0.0.1:9900/")
+    n = (RUN / "log/hook.log").read_text().count('"seq"')
+    check("audit events reach a SIEM webhook", n > 5 and n == len(r.stdout.splitlines()), f"{n} events delivered")
+
+
+def perf_checks():
+    section("Speed (four virtual CPUs shared by all 20 machines of the lab)")
+    fmt = "%{time_total}\\n"
+    direct = sorted(float(x) for x in sh(f"for i in $(seq 40); do curl -s -o /dev/null -w '{fmt}' --noproxy '*' http://10.10.0.12:8080/tickets; done", ns="gw1").stdout.split())
+    via = sorted(float(x) for x in sh(f"for i in $(seq 40); do curl -s -o /dev/null -w '{fmt}' --noproxy '*' http://tickets.acme.internal/tickets; done", ns="alice").stdout.split())
+    check("API call: policy, credential, durable audit and mesh together", via[20] < 0.1, f"median {via[20]*1000:.1f} ms through Lockdown, {direct[20]*1000:.1f} ms without")
+    t = time.time()
+    for _ in range(5):
+        sql("alice", "orders-db", "read", "select 1")
+    check("database session with a fresh role, from start to finish", True, f"{(time.time()-t)/5*1000:.0f} ms on average")
+    t = time.time()
+    for _ in range(5):
+        cli("alice", "ssh", "lab-deploy@web1", "true")
+    check("SSH command with a fresh certificate, from start to finish", True, f"{(time.time()-t)/5*1000:.0f} ms on average")
+    rss = {n: int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{lab.pids()[n]}/status").read()).group(1)) // 1024 for n in ("ctl1", "gw1", "agent")}
+    check("memory per process", max(rss.values()) < 300, f"{rss} MiB")
+
+
 def sso_checks():
     section("Single sign-on: verified by the gateway itself against a real Dex server")
     r = cli("alice", "ssh", "root@web1", "id")
@@ -507,12 +546,18 @@ def main():
         print(f"lab started in {time.time()-T0:.0f}s")
     ag = None
     try:
+        if "--only-tools" in sys.argv:
+            tool_checks()
+            perf_checks()
+            return
         if "--only-console" in sys.argv:
             console_checks()
             return
         if "--skip-basics" not in sys.argv:
             network_checks()
             broker_checks()
+            tool_checks()
+            perf_checks()
             sso_checks()
         ag = Agent()
         agent_checks(ag)

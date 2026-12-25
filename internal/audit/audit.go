@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,7 +48,12 @@ type pending struct {
 }
 
 // Log is an append-only event log owned by one node.
+var maxRecent = 20000
+
 type Log struct {
+	recent []*trust.Envelope // written, not yet known to be shipped
+	first  int64             // sequence number of recent[0]
+
 	net, emitter, path string
 	key                *trust.Key
 	log                *slog.Logger
@@ -171,6 +177,7 @@ func (l *Log) commit(batch []pending) error {
 	}
 	seq, prev := l.seq, l.prev
 	var buf []byte
+	var envs []*trust.Envelope
 	for _, p := range batch {
 		seq++
 		p.ev.Emitter, p.ev.Seq, p.ev.Prev, p.ev.Time = l.emitter, seq, prev, time.Now().UTC()
@@ -181,6 +188,7 @@ func (l *Log) commit(batch []pending) error {
 		prev = e.Hash()
 		b, _ := json.Marshal(e)
 		buf = append(append(buf, b...), '\n')
+		envs = append(envs, e)
 	}
 	if _, err := l.f.Write(buf); err != nil {
 		l.fail = fmt.Errorf("audit log failed, refusing all access until restart: %w", err)
@@ -189,6 +197,14 @@ func (l *Log) commit(batch []pending) error {
 	if err := l.f.Sync(); err != nil {
 		l.fail = fmt.Errorf("audit log failed, refusing all access until restart: %w", err)
 		return l.fail
+	}
+	// Keep the events for shipping. The list has no holes: when it is full or
+	// ends before the file does, the shipper reads the rest from the file.
+	if next := l.first + int64(len(l.recent)); len(l.recent) == 0 || (next == l.seq+1 && len(l.recent)+len(envs) <= maxRecent) {
+		if len(l.recent) == 0 {
+			l.first = l.seq + 1
+		}
+		l.recent = append(l.recent, envs...)
 	}
 	l.seq, l.prev = seq, prev
 	return nil
@@ -214,19 +230,10 @@ func (l *Log) Ship(ctx context.Context, put func(context.Context, []*trust.Envel
 	for {
 		head, _ := l.Head()
 		for sent < head && ctx.Err() == nil {
-			l.mu.Lock()
-			envs, _, err := readFile(l.path)
-			l.mu.Unlock()
+			batch, err := l.unsentAfter(sent)
 			if err != nil {
 				l.log.Error("audit spool", "err", err)
 				break
-			}
-			var batch []*trust.Envelope
-			for _, e := range envs {
-				var h Event
-				if json.Unmarshal(e.Payload, &h) == nil && h.Seq > sent && len(batch) < 200 {
-					batch = append(batch, e)
-				}
 			}
 			if len(batch) == 0 {
 				break
@@ -250,9 +257,37 @@ func (l *Log) Ship(ctx context.Context, put func(context.Context, []*trust.Envel
 		case <-ctx.Done():
 			return
 		case <-l.wake:
+			time.Sleep(50 * time.Millisecond) // collect what belongs together
 		case <-wait.C:
 		}
 	}
+}
+
+// unsentAfter returns the next events to upload. They are normally still in
+// memory. The file is read only after a restart or a long outage.
+func (l *Log) unsentAfter(sent int64) ([]*trust.Envelope, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if d := sent + 1 - l.first; len(l.recent) > 0 && d > 0 {
+		d = min(d, int64(len(l.recent)))
+		l.recent, l.first = l.recent[d:], l.first+d
+	}
+	if len(l.recent) > 0 && l.first == sent+1 {
+		return slices.Clone(l.recent[:min(len(l.recent), 200)]), nil
+	}
+	envs, _, err := readFile(l.path)
+	if err != nil {
+		return nil, err
+	}
+	for i, e := range envs {
+		var h Event
+		if json.Unmarshal(e.Payload, &h) == nil && h.Seq == sent+1 {
+			envs = envs[i:]
+			l.recent, l.first = slices.Clone(envs[:min(len(envs), maxRecent)]), sent+1
+			return slices.Clone(l.recent[:min(len(l.recent), 200)]), nil
+		}
+	}
+	return nil, nil
 }
 
 // compact drops shipped events once the spool is large, keeping the last one

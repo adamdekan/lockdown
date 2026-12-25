@@ -501,7 +501,7 @@ func (b *Bind) disco(pkt []byte, from netip.AddrPort, via *Peer) {
 				return
 			}
 			if cur == nil {
-				b.log.Info("direct path", "peer", p.Key.String()[:8], "addr", from, "rtt", rtt.Round(time.Microsecond))
+				b.log.Debug("direct path", "peer", p.Key.String()[:8], "addr", from, "rtt", rtt.Round(time.Microsecond))
 			} else if cur.addr == from {
 				ep = cur.ep
 			}

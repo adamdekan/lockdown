@@ -1,0 +1,33 @@
+# Control server. Put genesis.json, tls.crt and tls.key from "lockdown init"
+# (its server/ directory) into /var/lib/lockdown-control.
+# For several servers add: --db-file /etc/lockdown/postgres.url
+[Unit]
+Description=Lockdown control server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/lockdown control --dir /var/lib/lockdown-control --metrics 127.0.0.1:9100
+DynamicUser=yes
+StateDirectory=lockdown-control
+StateDirectoryMode=0700
+Restart=always
+RestartSec=2
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

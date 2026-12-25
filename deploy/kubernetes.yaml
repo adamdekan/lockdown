@@ -1,0 +1,77 @@
+# Two stateless control servers on PostgreSQL and one gateway, all unprivileged.
+# Before applying, create the namespace and:
+#   kubectl -n lockdown create secret generic lockdown-server --from-file=server/genesis.json --from-file=server/tls.crt --from-file=server/tls.key
+#   kubectl -n lockdown create secret generic lockdown-db --from-file=url=postgres.url
+#   kubectl -n lockdown create secret generic lockdown-gateway --from-file=join.token
+# The Service address must be the one given to "lockdown init --url".
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lockdown
+  labels: {pod-security.kubernetes.io/enforce: restricted}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: control, namespace: lockdown}
+spec:
+  type: LoadBalancer
+  selector: {app: lockdown-control}
+  ports:
+    - {name: https, port: 8443, targetPort: 8443, protocol: TCP}
+    - {name: stun, port: 3478, targetPort: 3478, protocol: UDP}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: control, namespace: lockdown}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: lockdown-control}}
+  template:
+    metadata: {labels: {app: lockdown-control}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      topologySpreadConstraints:
+        - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway, labelSelector: {matchLabels: {app: lockdown-control}}}
+      containers:
+        - name: control
+          image: lockdown:local
+          args: [control, --dir, /server, --db-file, /db/url]
+          ports: [{containerPort: 8443}, {containerPort: 3478, protocol: UDP}]
+          readinessProbe: {httpGet: {path: /readyz, port: 8443, scheme: HTTPS}, periodSeconds: 5}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 512Mi}}
+          volumeMounts: [{name: server, mountPath: /server, readOnly: true}, {name: db, mountPath: /db, readOnly: true}]
+      volumes:
+        - {name: server, secret: {secretName: lockdown-server}}
+        - {name: db, secret: {secretName: lockdown-db}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: control, namespace: lockdown}
+spec: {minAvailable: 1, selector: {matchLabels: {app: lockdown-control}}}
+---
+# The gateway keeps its identity and its audit log on a volume.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: gateway, namespace: lockdown}
+spec:
+  serviceName: gateway
+  replicas: 1
+  selector: {matchLabels: {app: lockdown-gateway}}
+  template:
+    metadata: {labels: {app: lockdown-gateway}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: gateway
+          image: lockdown:local
+          args: [up, --userspace, --dir, /state, --token-file, /token/join.token]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 1Gi}}
+          volumeMounts: [{name: state, mountPath: /state}, {name: token, mountPath: /token, readOnly: true}]
+      volumes: [{name: token, secret: {secretName: lockdown-gateway}}]
+  volumeClaimTemplates:
+    - metadata: {name: state}
+      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 5Gi}}}
