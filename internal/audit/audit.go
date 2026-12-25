@@ -1,0 +1,307 @@
+// Package audit keeps a signed, hash chained event log per emitter. Events are
+// durable on local disk before the action they describe goes ahead, and are
+// shipped to the control server from there.
+package audit
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/adamdekan/lockdown/internal/trust"
+)
+
+const Kind = "audit"
+
+type Event struct {
+	Emitter   string            `json:"emitter"`
+	Seq       int64             `json:"seq"`
+	Prev      string            `json:"prev"`
+	Time      time.Time         `json:"time"`
+	Type      string            `json:"type"`
+	Outcome   string            `json:"outcome,omitempty"`
+	Principal string            `json:"principal,omitempty"`
+	User      string            `json:"user,omitempty"` // accountable human
+	Node      string            `json:"node,omitempty"`
+	Resource  string            `json:"resource,omitempty"`
+	Action    string            `json:"action,omitempty"`
+	Session   string            `json:"session,omitempty"`
+	Task      string            `json:"task,omitempty"`
+	Purpose   string            `json:"purpose,omitempty"`
+	Policies  []string          `json:"policies,omitempty"`
+	Detail    map[string]string `json:"detail,omitempty"`
+}
+
+type pending struct {
+	ev   *Event
+	done chan error
+}
+
+// Log is an append-only event log owned by one node.
+type Log struct {
+	net, emitter, path string
+	key                *trust.Key
+	log                *slog.Logger
+	in                 chan pending
+	quit               chan struct{}
+	stopped            chan struct{}
+	mu                 sync.Mutex
+	f                  *os.File
+	seq                int64
+	prev               string
+	fail               error
+	wake               chan struct{}
+}
+
+func Open(dir, net string, key *trust.Key, log *slog.Logger) (*Log, error) {
+	l := &Log{net: net, emitter: trust.NodeID(key.Public()), key: key, log: log, path: filepath.Join(dir, "audit.jsonl"),
+		in: make(chan pending, 256), quit: make(chan struct{}), stopped: make(chan struct{}), wake: make(chan struct{}, 1)}
+	envs, good, err := readFile(l.path)
+	if err != nil {
+		return nil, err
+	}
+	if n := len(envs); n > 0 {
+		var e Event
+		if err := json.Unmarshal(envs[n-1].Payload, &e); err != nil {
+			return nil, err
+		}
+		l.seq, l.prev = e.Seq, envs[n-1].Hash()
+	}
+	if l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_RDWR, 0o600); err != nil {
+		return nil, err
+	}
+	// A crash can leave a half written last line. It was never acknowledged.
+	if err := l.f.Truncate(good); err != nil {
+		return nil, err
+	}
+	if _, err := l.f.Seek(good, 0); err != nil {
+		return nil, err
+	}
+	go l.run()
+	return l, nil
+}
+
+func readFile(path string) ([]*trust.Envelope, int64, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, 0, nil
+	} else if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	r := bufio.NewReader(f)
+	var out []*trust.Envelope
+	var good int64
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return out, good, nil
+		}
+		e := &trust.Envelope{}
+		if json.Unmarshal(line, e) != nil {
+			return out, good, nil
+		}
+		out = append(out, e)
+		good += int64(len(line))
+	}
+}
+
+// Write records an event. When it returns nil the event is on disk; when it
+// returns an error the caller must not go ahead.
+func (l *Log) Write(ev Event) error {
+	p := pending{&ev, make(chan error, 1)}
+	select {
+	case l.in <- p:
+	case <-l.quit:
+		return errors.New("audit log closed")
+	}
+	select {
+	case err := <-p.done:
+		return err
+	case <-l.stopped:
+		return errors.New("audit log closed")
+	}
+}
+
+// run commits events in groups so that one fsync covers all waiting writers.
+func (l *Log) run() {
+	defer close(l.stopped)
+	for {
+		var batch []pending
+		select {
+		case <-l.quit:
+			return
+		case p := <-l.in:
+			batch = append(batch, p)
+		}
+	more:
+		for len(batch) < 256 {
+			select {
+			case p := <-l.in:
+				batch = append(batch, p)
+			default:
+				break more
+			}
+		}
+		err := l.commit(batch)
+		for _, p := range batch {
+			p.done <- err
+		}
+		select {
+		case l.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (l *Log) commit(batch []pending) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.fail != nil {
+		return l.fail
+	}
+	seq, prev := l.seq, l.prev
+	var buf []byte
+	for _, p := range batch {
+		seq++
+		p.ev.Emitter, p.ev.Seq, p.ev.Prev, p.ev.Time = l.emitter, seq, prev, time.Now().UTC()
+		e, err := trust.Sign(l.net, Kind, p.ev, l.key)
+		if err != nil {
+			return err
+		}
+		prev = e.Hash()
+		b, _ := json.Marshal(e)
+		buf = append(append(buf, b...), '\n')
+	}
+	if _, err := l.f.Write(buf); err != nil {
+		l.fail = fmt.Errorf("audit log failed, refusing all access until restart: %w", err)
+		return l.fail
+	}
+	if err := l.f.Sync(); err != nil {
+		l.fail = fmt.Errorf("audit log failed, refusing all access until restart: %w", err)
+		return l.fail
+	}
+	l.seq, l.prev = seq, prev
+	return nil
+}
+
+// Head returns the newest sequence number and hash.
+func (l *Log) Head() (int64, string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.seq, l.prev
+}
+
+func (l *Log) Close() { close(l.quit); <-l.stopped; l.f.Close() }
+
+// Ship uploads events in order and remembers how far it got.
+func (l *Log) Ship(ctx context.Context, put func(context.Context, []*trust.Envelope) error) {
+	mark := l.path + ".sent"
+	var sent int64
+	if b, err := os.ReadFile(mark); err == nil {
+		sent, _ = strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	}
+	backoff := time.Second
+	for {
+		head, _ := l.Head()
+		for sent < head && ctx.Err() == nil {
+			l.mu.Lock()
+			envs, _, err := readFile(l.path)
+			l.mu.Unlock()
+			if err != nil {
+				l.log.Error("audit spool", "err", err)
+				break
+			}
+			var batch []*trust.Envelope
+			for _, e := range envs {
+				var h Event
+				if json.Unmarshal(e.Payload, &h) == nil && h.Seq > sent && len(batch) < 200 {
+					batch = append(batch, e)
+				}
+			}
+			if len(batch) == 0 {
+				break
+			}
+			if err := put(ctx, batch); err != nil {
+				l.log.Warn("audit shipping delayed", "err", err, "waiting", head-sent)
+				break
+			}
+			sent += int64(len(batch))
+			trust.WriteFile(mark, []byte(strconv.FormatInt(sent, 10)))
+			backoff = time.Second
+			l.compact(sent)
+		}
+		wait := time.NewTimer(backoff)
+		backoff = min(backoff*2, 10*time.Second)
+		if sent >= head {
+			wait.Reset(time.Minute)
+			backoff = time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-l.wake:
+		case <-wait.C:
+		}
+	}
+}
+
+// compact drops shipped events once the spool is large, keeping the last one
+// because the chain continues from it.
+func (l *Log) compact(sent int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	st, err := l.f.Stat()
+	if err != nil || st.Size() < 8<<20 || sent != l.seq {
+		return
+	}
+	envs, _, err := readFile(l.path)
+	if err != nil || len(envs) == 0 {
+		return
+	}
+	b, _ := json.Marshal(envs[len(envs)-1])
+	if err := trust.WriteFile(l.path, append(b, '\n')); err != nil {
+		return
+	}
+	f, err := os.OpenFile(l.path, os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		l.fail = err
+		return
+	}
+	l.f.Close()
+	l.f = f
+}
+
+// Verify checks an emitter's complete chain and returns the decoded events.
+func Verify(net string, n *trust.Node, envs []*trust.Envelope) ([]Event, error) {
+	prev := ""
+	out := make([]Event, 0, len(envs))
+	for i, e := range envs {
+		var ev Event
+		if e == nil || e.Kind != Kind || json.Unmarshal(e.Payload, &ev) != nil {
+			return out, fmt.Errorf("event %d is unreadable", i+1)
+		}
+		switch {
+		case !e.SignedBy(net, n.SignKey):
+			return out, fmt.Errorf("event %d: signature invalid", i+1)
+		case ev.Emitter != n.ID:
+			return out, fmt.Errorf("event %d: wrong emitter", i+1)
+		case ev.Seq != int64(i+1):
+			return out, fmt.Errorf("event %d is missing (found %d)", i+1, ev.Seq)
+		case ev.Prev != prev:
+			return out, fmt.Errorf("event %d: chain broken", i+1)
+		}
+		prev = e.Hash()
+		out = append(out, ev)
+	}
+	return out, nil
+}
