@@ -1,0 +1,411 @@
+// Package policy holds the signed policy document and the Cedar based decision
+// engine. Every enforcement point (packet filter, gateways, control server)
+// evaluates the same document, so there is one source of truth.
+package policy
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Duration is a time.Duration that reads and writes "15m" style text.
+type Duration time.Duration
+
+func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(time.Duration(d).String()) }
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	v, err := time.ParseDuration(s)
+	*d = Duration(v)
+	return err
+}
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	v, err := time.ParseDuration(n.Value)
+	*d = Duration(v)
+	return err
+}
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// Doc is the whole authorization state of a network. It is written as YAML,
+// stored as JSON and only takes effect once a quorum of admins has signed it.
+type Doc struct {
+	Epoch     int64               `json:"epoch" yaml:"-"`
+	Created   time.Time           `json:"created" yaml:"-"`
+	Control   []string            `json:"control,omitempty" yaml:"control"`
+	Relays    []Relay             `json:"relays,omitempty" yaml:"relays"`
+	OIDC      *OIDC               `json:"oidc,omitempty" yaml:"oidc"`
+	DNS       DNS                 `json:"dns" yaml:"dns"`
+	Groups    map[string][]string `json:"groups,omitempty" yaml:"groups"`
+	Auditors  []Auditor           `json:"auditors,omitempty" yaml:"auditors"`
+	Resources []*Resource         `json:"resources,omitempty" yaml:"resources"`
+	Secrets   []*Secret           `json:"secrets,omitempty" yaml:"secrets"`
+	Routes    []*Route            `json:"routes,omitempty" yaml:"routes"`
+	Cedar     string              `json:"cedar" yaml:"cedar"`
+	Tests     []Test              `json:"tests,omitempty" yaml:"tests"`
+}
+
+type Relay struct {
+	URL  string `json:"url" yaml:"url"`                       // https://host:port#spki-pin
+	STUN string `json:"stun,omitempty" yaml:"stun,omitempty"` // host:port
+}
+
+type OIDC struct {
+	Issuer   string   `json:"issuer" yaml:"issuer"`
+	ClientID string   `json:"client_id" yaml:"client_id"`
+	Claim    string   `json:"claim,omitempty" yaml:"claim"` // default "email"
+	MaxAge   Duration `json:"max_age" yaml:"max_age"`       // how long a login counts as fresh
+}
+
+type DNS struct {
+	Upstreams []string          `json:"upstreams,omitempty" yaml:"upstreams"`
+	Split     map[string]string `json:"split,omitempty" yaml:"split"`
+}
+
+// Auditor can read audit events (User) and decrypt session recordings (Recipient).
+type Auditor struct {
+	User      string `json:"user" yaml:"user"`
+	Recipient string `json:"recipient" yaml:"recipient"`
+}
+
+type Resource struct {
+	Name     string             `json:"name" yaml:"name"`
+	Type     string             `json:"type" yaml:"type"` // ssh postgres http mcp tcp
+	Gateway  string             `json:"gateway" yaml:"gateway"`
+	Upstream string             `json:"upstream" yaml:"upstream"`
+	Port     int                `json:"port,omitempty" yaml:"port"`
+	Tags     []string           `json:"tags,omitempty" yaml:"tags"`
+	Secret   string             `json:"secret,omitempty" yaml:"secret"`
+	Logins   []string           `json:"logins,omitempty" yaml:"logins"`
+	HostKey  string             `json:"host_key,omitempty" yaml:"host_key"`
+	Database string             `json:"database,omitempty" yaml:"database"`
+	Profiles map[string]Profile `json:"profiles,omitempty" yaml:"profiles"`
+	TLS      TLS                `json:"tls" yaml:"tls"`
+	Inject   *Inject            `json:"inject,omitempty" yaml:"inject"`
+	Approval Approval           `json:"approval" yaml:"approval"`
+	Limits   Limits             `json:"limits" yaml:"limits"`
+	VIP4     netip.Addr         `json:"vip4" yaml:"-"`
+	VIP6     netip.Addr         `json:"vip6" yaml:"-"`
+}
+
+type Profile struct {
+	Grants []string `json:"grants" yaml:"grants"` // SQL, {{role}} is the ephemeral role
+}
+
+type TLS struct {
+	Mode       string `json:"mode,omitempty" yaml:"mode"` // "verify" or "off" (plaintext upstream)
+	CA         string `json:"ca,omitempty" yaml:"ca"`
+	ServerName string `json:"server_name,omitempty" yaml:"server_name"`
+}
+
+type Inject struct {
+	Header string `json:"header" yaml:"header"`
+	Format string `json:"format" yaml:"format"` // {{secret}} or {{basic}}
+}
+
+type Approval struct {
+	By         []string `json:"by,omitempty" yaml:"by"` // group:x or user
+	Count      int      `json:"count,omitempty" yaml:"count"`
+	NoSponsor  bool     `json:"no_sponsor,omitempty" yaml:"no_sponsor"`
+	MaxWindow  Duration `json:"max_window,omitempty" yaml:"max_window"`
+	PerRequest bool     `json:"per_request,omitempty" yaml:"per_request"` // bind approval to the exact call
+}
+
+type Limits struct {
+	Rows       int64    `json:"rows,omitempty" yaml:"rows"`
+	PerMinute  int      `json:"per_minute,omitempty" yaml:"per_minute"`
+	MaxSession Duration `json:"max_session,omitempty" yaml:"max_session"`
+}
+
+type Secret struct {
+	Name        string   `json:"name" yaml:"name"`
+	Kind        string   `json:"kind" yaml:"kind"` // postgres ssh-ca ssh-key password token
+	Gateway     string   `json:"gateway" yaml:"gateway"`
+	RotateEvery Duration `json:"rotate_every,omitempty" yaml:"rotate_every"`
+	Resource    string   `json:"resource,omitempty" yaml:"resource"` // where rotation is applied
+	Tags        []string `json:"tags,omitempty" yaml:"tags"`
+}
+
+type Route struct {
+	Name string       `json:"name" yaml:"name"`
+	CIDR netip.Prefix `json:"cidr" yaml:"cidr"`
+	Via  string       `json:"via" yaml:"via"` // tag
+	Tags []string     `json:"tags,omitempty" yaml:"tags"`
+}
+
+// Exit reports whether this is a default route, used only by nodes that opt in.
+func (r *Route) Exit() bool { return r.CIDR.Bits() == 0 }
+
+// Test is an assertion that must hold before a policy can be signed.
+type Test struct {
+	As       string         `json:"as" yaml:"as"` // user, agent:name@sponsor or service:name
+	Tags     []string       `json:"tags,omitempty" yaml:"tags"`
+	Action   string         `json:"action" yaml:"action"`
+	Resource string         `json:"resource" yaml:"resource"`
+	With     map[string]any `json:"with,omitempty" yaml:"with"`
+	Expect   string         `json:"expect" yaml:"expect"` // allow deny approval sso task
+}
+
+var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+var tagRE = regexp.MustCompile(`^tag:[a-z0-9][a-z0-9-]*$`)
+
+func ValidName(s string) bool { return nameRE.MatchString(s) }
+func ValidTag(s string) bool  { return tagRE.MatchString(s) }
+
+// ParseYAML reads an authored policy. Unknown keys are errors: a misspelled
+// restriction must never be ignored silently.
+func ParseYAML(b []byte) (*Doc, error) {
+	d := &Doc{}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(d); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+func ParseJSON(b []byte) (*Doc, error) {
+	d := &Doc{}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	return d, dec.Decode(d)
+}
+
+// VIPRange4 is reserved for brokered resources, node addresses never fall in it.
+var VIPRange4 = netip.MustParsePrefix("100.127.0.0/16")
+
+// AssignVIPs keeps addresses stable across epochs and never reuses one that
+// still belongs to another resource.
+func (d *Doc) AssignVIPs(prev *Doc, vip6 func(string) netip.Addr) error {
+	old := map[string]netip.Addr{}
+	used := map[netip.Addr]bool{}
+	if prev != nil {
+		for _, r := range prev.Resources {
+			old[r.Name] = r.VIP4
+			used[r.VIP4] = true
+		}
+	}
+	next := VIPRange4.Addr().Next()
+	for _, r := range d.Resources {
+		r.VIP6 = vip6(r.Name)
+		if a, ok := old[r.Name]; ok {
+			r.VIP4 = a
+			continue
+		}
+		for used[next] {
+			next = next.Next()
+		}
+		if !VIPRange4.Contains(next) {
+			return errors.New("out of resource addresses")
+		}
+		r.VIP4 = next
+		used[next] = true
+	}
+	return nil
+}
+
+func (d *Doc) Resource(name string) *Resource {
+	for _, r := range d.Resources {
+		if r.Name == name {
+			return r
+		}
+	}
+	return nil
+}
+
+func (d *Doc) Secret(name string) *Secret {
+	for _, s := range d.Secrets {
+		if s.Name == name {
+			return s
+		}
+	}
+	return nil
+}
+
+var defaultPorts = map[string]int{"ssh": 22, "postgres": 5432, "http": 80, "mcp": 80}
+
+// Normalize fills defaults and rejects documents that are not safe to enforce.
+func (d *Doc) Normalize() error {
+	seen := map[string]bool{}
+	for g, users := range d.Groups {
+		if !ValidName(g) {
+			return fmt.Errorf("group %q: bad name", g)
+		}
+		for i := range users {
+			users[i] = strings.ToLower(users[i])
+		}
+	}
+	secretKinds := []string{"postgres", "ssh-ca", "ssh-key", "password", "token"}
+	for _, s := range d.Secrets {
+		if !ValidName(s.Name) || seen["s/"+s.Name] {
+			return fmt.Errorf("secret %q: bad or duplicate name", s.Name)
+		}
+		seen["s/"+s.Name] = true
+		if !slices.Contains(secretKinds, s.Kind) {
+			return fmt.Errorf("secret %q: kind must be one of %v", s.Name, secretKinds)
+		}
+		if !ValidTag(s.Gateway) {
+			return fmt.Errorf("secret %q: gateway must be a tag", s.Name)
+		}
+		if s.RotateEvery != 0 {
+			if s.Kind != "postgres" && s.Kind != "ssh-key" {
+				return fmt.Errorf("secret %q: rotation is supported for postgres and ssh-key only", s.Name)
+			}
+			if s.RotateEvery.D() < 10*time.Second {
+				return fmt.Errorf("secret %q: rotate_every is too short", s.Name)
+			}
+		}
+		if (s.Kind == "postgres" || s.Kind == "ssh-key") && s.Resource == "" {
+			return fmt.Errorf("secret %q: resource is required so it can be rotated", s.Name)
+		}
+		if s.Resource != "" {
+			r := d.Resource(s.Resource)
+			if r == nil || r.Secret != s.Name {
+				return fmt.Errorf("secret %q: resource %q does not use it", s.Name, s.Resource)
+			}
+		}
+	}
+	for _, r := range d.Resources {
+		e := func(f string, a ...any) error { return fmt.Errorf("resource %q: "+f, append([]any{r.Name}, a...)...) }
+		if !ValidName(r.Name) || seen["r/"+r.Name] {
+			return e("bad or duplicate name")
+		}
+		seen["r/"+r.Name] = true
+		if !ValidTag(r.Gateway) {
+			return e("gateway must be a tag")
+		}
+		if r.Port == 0 {
+			r.Port = defaultPorts[r.Type]
+		}
+		if r.Port <= 0 || r.Port > 65535 {
+			return e("port is required")
+		}
+		if r.TLS.Mode != "" && r.TLS.Mode != "verify" && r.TLS.Mode != "off" {
+			return e("tls.mode must be verify or off")
+		}
+		if r.Secret != "" {
+			s := d.Secret(r.Secret)
+			if s == nil {
+				return e("secret %q is not declared", r.Secret)
+			}
+			if s.Gateway != r.Gateway {
+				return e("secret %q belongs to another gateway", r.Secret)
+			}
+		}
+		switch r.Type {
+		case "ssh":
+			if r.HostKey == "" {
+				return e("host_key is required, unverified hosts are not allowed")
+			}
+			if len(r.Logins) == 0 || r.Secret == "" {
+				return e("logins and secret are required")
+			}
+		case "postgres":
+			if r.Database == "" || r.Secret == "" || len(r.Profiles) == 0 {
+				return e("database, secret and profiles are required")
+			}
+			if r.TLS.Mode == "" {
+				return e("tls.mode is required (verify or off)")
+			}
+			for p := range r.Profiles {
+				if !ValidName(p) {
+					return e("bad profile name %q", p)
+				}
+			}
+		case "http", "mcp":
+			u, err := url.Parse(r.Upstream)
+			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				return e("upstream must be an http(s) URL")
+			}
+			if u.Scheme == "http" && r.TLS.Mode != "off" {
+				return e("plain http upstream needs an explicit tls.mode: off")
+			}
+			if (r.Inject == nil) != (r.Secret == "") {
+				return e("secret and inject go together")
+			}
+			if r.Inject != nil && (r.Inject.Header == "" || !strings.Contains(r.Inject.Format, "{{")) {
+				return e("inject needs a header and a format with {{secret}} or {{basic}}")
+			}
+		case "tcp":
+			if r.Secret != "" {
+				return e("tcp resources cannot use a secret")
+			}
+		default:
+			return e("unknown type %q", r.Type)
+		}
+		if r.Approval.Count == 0 {
+			r.Approval.Count = 1
+		}
+		if r.Approval.MaxWindow == 0 {
+			r.Approval.MaxWindow = Duration(time.Hour)
+		}
+		if r.Limits.MaxSession == 0 {
+			r.Limits.MaxSession = Duration(8 * time.Hour)
+		}
+		for _, t := range r.Tags {
+			if !ValidTag(t) {
+				return e("bad tag %q", t)
+			}
+		}
+	}
+	for _, r := range d.Routes {
+		if !ValidName(r.Name) || seen["t/"+r.Name] || !r.CIDR.IsValid() || !ValidTag(r.Via) {
+			return fmt.Errorf("route %q: needs a unique name, cidr and via tag", r.Name)
+		}
+		seen["t/"+r.Name] = true
+		r.CIDR = r.CIDR.Masked()
+	}
+	if d.OIDC != nil {
+		if d.OIDC.Claim == "" {
+			d.OIDC.Claim = "email"
+		}
+		if d.OIDC.MaxAge == 0 {
+			d.OIDC.MaxAge = Duration(8 * time.Hour)
+		}
+	}
+	return nil
+}
+
+// InGroup reports whether user is matched by a "group:name" or user entry.
+func (d *Doc) InGroup(user string, list []string) bool {
+	user = strings.ToLower(user)
+	for _, l := range list {
+		if g, ok := strings.CutPrefix(l, "group:"); ok {
+			if slices.Contains(d.Groups[g], user) {
+				return true
+			}
+		} else if strings.EqualFold(l, user) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Doc) IsAuditor(user string) bool {
+	for _, a := range d.Auditors {
+		if user != "" && strings.EqualFold(a.User, user) {
+			return true
+		}
+	}
+	return false
+}
+
+func Digest(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		fmt.Fprintf(h, "%d:%s,", len(p), p)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}

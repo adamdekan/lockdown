@@ -1,0 +1,537 @@
+// Package control is the coordination server and its client. The server is
+// deliberately untrusted: it can delay or drop data, but every statement it
+// hands out is verified by the receiver.
+package control
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/adamdekan/lockdown/internal/store"
+	"github.com/adamdekan/lockdown/internal/trust"
+	"golang.org/x/time/rate"
+)
+
+const maxBody = 4 << 20
+
+type Server struct {
+	Net      string
+	Store    *store.Store
+	Ledger   *trust.Ledger
+	Log      *slog.Logger
+	syncMu   sync.Mutex
+	rev      int64
+	revA     atomic.Int64
+	mu       sync.Mutex
+	changed  chan struct{}
+	nonces   map[string]time.Time
+	fails    map[string]*rate.Limiter
+	Requests atomic.Int64
+	Denied   atomic.Int64
+}
+
+func NewServer(net string, st *store.Store, log *slog.Logger) *Server {
+	return &Server{Net: net, Store: st, Ledger: trust.NewLedger(net), Log: log, changed: make(chan struct{}),
+		nonces: map[string]time.Time{}, fails: map[string]*rate.Limiter{}}
+}
+
+// catchUp folds everything other servers or requests have stored.
+func (s *Server) catchUp(ctx context.Context) error {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	moved := false
+	for {
+		recs, err := s.Store.Since(ctx, s.rev, 500)
+		if err != nil {
+			return err
+		}
+		for _, r := range recs {
+			it := &trust.Item{Kind: r.Kind, ID: r.ID, Rev: r.Rev, Deleted: r.Data == nil}
+			if !it.Deleted {
+				it.Env = &trust.Envelope{}
+				if err := json.Unmarshal(r.Data, it.Env); err != nil {
+					s.Log.Error("corrupt item", "kind", r.Kind, "id", r.ID)
+					s.rev = r.Rev
+					continue
+				}
+			}
+			if err := s.Ledger.Put(it); err != nil {
+				s.Log.Error("stored item rejected", "kind", r.Kind, "id", r.ID, "err", err)
+			}
+			s.rev = r.Rev
+			moved = true
+		}
+		if len(recs) < 500 {
+			break
+		}
+	}
+	if moved {
+		s.revA.Store(s.rev)
+		s.mu.Lock()
+		close(s.changed)
+		s.changed = make(chan struct{})
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+// Run keeps the in-memory view current until ctx ends.
+func (s *Server) Run(ctx context.Context) error {
+	if err := s.catchUp(ctx); err != nil {
+		return err
+	}
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		n := 0
+		for {
+			ch := s.Store.Changed()
+			select {
+			case <-ctx.Done():
+				return
+			case <-ch:
+			case <-t.C:
+				if n++; n%300 == 0 {
+					s.janitor(ctx)
+				}
+			}
+			if err := s.catchUp(ctx); err != nil && ctx.Err() == nil {
+				s.Log.Warn("database", "err", err)
+			}
+		}
+	}()
+	return nil
+}
+
+// janitor drops finished access requests; the audit trail keeps the record.
+func (s *Server) janitor(ctx context.Context) {
+	if ok, err := s.Store.Claim(ctx, "janitor", fmt.Sprintf("%p", s), 4*time.Minute); err != nil || !ok {
+		return
+	}
+	st := s.Ledger.State()
+	for id, r := range st.Requests {
+		if time.Since(r.Created) > 48*time.Hour+r.Window {
+			s.Store.Put(ctx, trust.KRequest, id, nil, false)
+		}
+	}
+	s.mu.Lock()
+	for n, t := range s.nonces {
+		if time.Since(t) > 5*time.Minute {
+			delete(s.nonces, n)
+		}
+	}
+	clear(s.fails)
+	s.mu.Unlock()
+}
+
+// Caller is an authenticated client.
+type Caller struct {
+	Key        string
+	Admin      bool
+	Node       *trust.Node
+	Delegation *trust.Delegation
+}
+
+func (c *Caller) id() string {
+	if c.Node != nil {
+		return c.Node.ID
+	}
+	return c.Key
+}
+
+func (c *Caller) auditor(st *trust.State) bool {
+	return c.Admin || (c.Node != nil && c.Node.Kind == "human" && st.Policy != nil && st.Policy.IsAuditor(c.Node.User))
+}
+
+func authPayload(method, uri string, body []byte, ts, nonce string) []byte {
+	h := sha256.Sum256(body)
+	return []byte(strings.Join([]string{method, uri, hex.EncodeToString(h[:]), ts, nonce}, "\n"))
+}
+
+func (s *Server) authenticate(r *http.Request, body []byte) (*Caller, error) {
+	key, ts, nonce := r.Header.Get("Lockdown-Key"), r.Header.Get("Lockdown-Time"), r.Header.Get("Lockdown-Nonce")
+	sig, err := hex.DecodeString(r.Header.Get("Lockdown-Signature"))
+	t, err2 := strconv.ParseInt(ts, 10, 64)
+	if err != nil || err2 != nil || key == "" || len(nonce) < 16 || len(nonce) > 64 {
+		return nil, errors.New("missing credentials")
+	}
+	if d := time.Since(time.Unix(t, 0)); d > 2*time.Minute || d < -2*time.Minute {
+		return nil, errors.New("clock differs too much")
+	}
+	if !trust.VerifyRaw(key, s.Net, "http", authPayload(r.Method, r.URL.RequestURI(), body, ts, nonce), sig) {
+		return nil, errors.New("bad signature")
+	}
+	st := s.Ledger.State()
+	c := &Caller{Key: key}
+	if st.Authority != nil {
+		for _, k := range st.Authority.Keys() {
+			c.Admin = c.Admin || k == key
+		}
+	}
+	if n := st.LiveNode(trust.NodeID(key)); n != nil {
+		c.Node = n
+	}
+	for _, d := range st.Delegations {
+		if d.Key == key && st.Dead["delegation/"+d.ID] == "" && time.Now().Before(d.NotAfter) {
+			c.Delegation = d
+		}
+	}
+	if !c.Admin && c.Node == nil && c.Delegation == nil {
+		return nil, errors.New("unknown, expired or revoked identity")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, dup := s.nonces[key+nonce]; dup {
+		return nil, errors.New("replayed request")
+	}
+	s.nonces[key+nonce] = time.Now()
+	return c, nil
+}
+
+func (s *Server) allowFail(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.fails[ip]
+	if l == nil {
+		l = rate.NewLimiter(2, 30)
+		s.fails[ip] = l
+	}
+	return l.Tokens() >= 1
+}
+
+func (s *Server) noteFail(ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l := s.fails[ip]; l != nil {
+		l.Allow()
+	}
+}
+
+type handler func(ctx context.Context, c *Caller, r *http.Request, body []byte) (any, int, error)
+
+func (s *Server) wrap(h handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.Requests.Add(1)
+		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+		fail := func(code int, err error) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		}
+		if !s.allowFail(ip) {
+			fail(http.StatusTooManyRequests, errors.New("too many failed requests"))
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+		if err != nil {
+			fail(http.StatusRequestEntityTooLarge, err)
+			return
+		}
+		c, err := s.authenticate(r, body)
+		if err != nil {
+			s.Denied.Add(1)
+			s.noteFail(ip)
+			fail(http.StatusUnauthorized, err)
+			return
+		}
+		v, code, err := h(r.Context(), c, r, body)
+		if err != nil {
+			if code == 0 {
+				code = http.StatusBadRequest
+			}
+			if code == http.StatusInternalServerError {
+				s.Log.Error("request failed", "path", r.URL.Path, "err", err)
+				err = errors.New("internal error")
+			}
+			fail(code, err)
+			return
+		}
+		if b, ok := v.([]byte); ok {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Write(b)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(v)
+	}
+}
+
+func forbidden(msg string) (any, int, error) { return nil, http.StatusForbidden, errors.New(msg) }
+func internal(err error) (any, int, error)   { return nil, http.StatusInternalServerError, err }
+
+func (s *Server) Handler() http.Handler {
+	m := http.NewServeMux()
+	m.HandleFunc("POST /v1/put", s.wrap(s.put))
+	m.HandleFunc("GET /v1/sync", s.wrap(s.sync))
+	m.HandleFunc("POST /v1/claim", s.wrap(s.claim))
+	m.HandleFunc("POST /v1/audit", s.wrap(s.auditPost))
+	m.HandleFunc("GET /v1/audit", s.wrap(s.auditGet))
+	m.HandleFunc("GET /v1/audit/heads", s.wrap(s.auditHeads))
+	m.HandleFunc("PUT /v1/rec/{id}/{n}", s.wrap(s.recPut))
+	m.HandleFunc("GET /v1/rec/{id}/{n}", s.wrap(s.recGet))
+	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok\n") })
+	m.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, c := context.WithTimeout(r.Context(), 2*time.Second)
+		defer c()
+		if err := s.Store.Ping(ctx); err != nil {
+			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(w, "ready\n")
+	})
+	return m
+}
+
+func (s *Server) put(ctx context.Context, c *Caller, r *http.Request, body []byte) (any, int, error) {
+	e := &trust.Envelope{}
+	if err := json.Unmarshal(body, e); err != nil {
+		return nil, 0, err
+	}
+	if err := s.catchUp(ctx); err != nil {
+		return internal(err)
+	}
+	if err := s.Ledger.Check(e); err != nil {
+		return nil, http.StatusConflict, err
+	}
+	id, _ := trust.ItemID(e)
+	create := true
+	if old := s.Ledger.Get(e.Kind, id); old != nil {
+		create = false
+		if old.Env.Hash() == e.Hash() { // more signatures for the same statement
+			m := *old.Env
+			m.Sigs = append([]trust.Sig{}, m.Sigs...)
+			for _, x := range e.Sigs {
+				if !old.Env.SignedBy(s.Net, x.Key) && e.SignedBy(s.Net, x.Key) {
+					m.Sigs = append(m.Sigs, x)
+				}
+			}
+			if len(m.Sigs) == len(old.Env.Sigs) {
+				return map[string]int64{"rev": old.Rev}, 0, nil
+			}
+			e = &m
+		}
+	}
+	b, _ := json.Marshal(e)
+	rev, err := s.Store.Put(ctx, e.Kind, id, b, create)
+	if errors.Is(err, store.ErrConflict) {
+		return nil, http.StatusConflict, err
+	} else if err != nil {
+		return internal(err)
+	}
+	if err := s.catchUp(ctx); err != nil {
+		return internal(err)
+	}
+	if e.Kind != trust.KPresence {
+		s.Log.Info("accepted", "kind", e.Kind, "id", id, "by", c.id())
+	}
+	return map[string]int64{"rev": rev}, 0, nil
+}
+
+// visible limits what a client learns to what it needs.
+func visible(st *trust.State, c *Caller, it *trust.Item) bool {
+	if c.Admin || it.Deleted {
+		return true
+	}
+	n := c.Node
+	switch it.Kind {
+	case trust.KSecret:
+		if n == nil || n.Kind != "gateway" || st.Policy == nil {
+			return false
+		}
+		sec, err := trust.Decode[trust.Secret](it.Env)
+		if err != nil {
+			return false
+		}
+		d := st.Policy.Secret(sec.Name)
+		return d != nil && n.HasTag(d.Gateway)
+	case trust.KRequest, trust.KApproval, trust.KTask, trust.KSSO:
+		if n == nil {
+			return false
+		}
+		if n.Kind == "human" || n.Kind == "gateway" {
+			return it.Kind != trust.KSSO || n.Kind == "gateway" || it.ID == n.ID
+		}
+		switch it.Kind {
+		case trust.KRequest:
+			q, err := trust.Decode[trust.Request](it.Env)
+			return err == nil && q.Node == n.ID
+		case trust.KApproval:
+			q, err := trust.Decode[trust.Approval](it.Env)
+			return err == nil && st.Requests[q.Request] != nil && st.Requests[q.Request].Node == n.ID
+		case trust.KTask:
+			q, err := trust.Decode[trust.Task](it.Env)
+			return err == nil && q.Agent == n.Name
+		}
+		return false
+	}
+	return true
+}
+
+type syncReply struct {
+	Items []*trust.Item `json:"items"`
+	Rev   int64         `json:"rev"`
+	More  bool          `json:"more"`
+}
+
+func (s *Server) sync(ctx context.Context, c *Caller, r *http.Request, _ []byte) (any, int, error) {
+	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+	wait, _ := strconv.Atoi(r.URL.Query().Get("wait"))
+	deadline := time.NewTimer(time.Duration(min(max(wait, 0), 50)) * time.Second)
+	defer deadline.Stop()
+	for {
+		s.mu.Lock()
+		ch := s.changed
+		s.mu.Unlock()
+		if s.revA.Load() > since {
+			recs, err := s.Store.Since(ctx, since, 500)
+			if err != nil {
+				return internal(err)
+			}
+			st := s.Ledger.State()
+			rep := syncReply{Rev: since, More: len(recs) == 500}
+			for _, x := range recs {
+				rep.Rev = x.Rev
+				it := &trust.Item{Kind: x.Kind, ID: x.ID, Rev: x.Rev, Deleted: x.Data == nil}
+				if !it.Deleted {
+					it.Env = &trust.Envelope{}
+					if json.Unmarshal(x.Data, it.Env) != nil {
+						continue
+					}
+				}
+				if visible(st, c, it) {
+					rep.Items = append(rep.Items, it)
+				}
+			}
+			if len(rep.Items) > 0 || rep.More {
+				return rep, 0, nil
+			}
+			since = rep.Rev
+			continue
+		}
+		select {
+		case <-ch:
+		case <-deadline.C:
+			return syncReply{Rev: since}, 0, nil
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+	}
+}
+
+func (s *Server) claim(ctx context.Context, c *Caller, _ *http.Request, body []byte) (any, int, error) {
+	if c.Node == nil || c.Node.Kind != "gateway" {
+		return forbidden("gateways only")
+	}
+	var q struct {
+		Key string        `json:"key"`
+		TTL time.Duration `json:"ttl"`
+	}
+	if err := json.Unmarshal(body, &q); err != nil || q.Key == "" || len(q.Key) > 200 || q.TTL < 0 {
+		return nil, 0, errors.New("bad claim")
+	}
+	ok, err := s.Store.Claim(ctx, "gw/"+q.Key, c.Node.ID, q.TTL)
+	if err != nil {
+		return internal(err)
+	}
+	return map[string]bool{"ok": ok}, 0, nil
+}
+
+func (s *Server) auditPost(ctx context.Context, c *Caller, _ *http.Request, body []byte) (any, int, error) {
+	if c.Node == nil {
+		return forbidden("nodes only")
+	}
+	var envs []*trust.Envelope
+	if err := json.Unmarshal(body, &envs); err != nil || len(envs) > 1000 {
+		return nil, 0, errors.New("bad batch")
+	}
+	recs := make([]store.AuditRec, 0, len(envs))
+	for _, e := range envs {
+		var h struct {
+			Emitter string `json:"emitter"`
+			Seq     int64  `json:"seq"`
+		}
+		if e == nil || json.Unmarshal(e.Payload, &h) != nil || h.Emitter != c.Node.ID || h.Seq < 1 || !e.SignedBy(s.Net, c.Node.SignKey) {
+			return forbidden("event not signed by its emitter")
+		}
+		b, _ := json.Marshal(e)
+		recs = append(recs, store.AuditRec{Emitter: h.Emitter, Seq: h.Seq, Data: b})
+	}
+	if err := s.Store.AppendAudit(ctx, recs); errors.Is(err, store.ErrConflict) {
+		return nil, http.StatusConflict, err
+	} else if err != nil {
+		return internal(err)
+	}
+	return map[string]int{"stored": len(recs)}, 0, nil
+}
+
+func (s *Server) auditGet(ctx context.Context, c *Caller, r *http.Request, _ []byte) (any, int, error) {
+	if !c.auditor(s.Ledger.State()) {
+		return forbidden("auditors only")
+	}
+	q := r.URL.Query()
+	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+	recs, err := s.Store.Audit(ctx, q.Get("emitter"), after, 1000)
+	if err != nil {
+		return internal(err)
+	}
+	out := make([]json.RawMessage, len(recs))
+	for i := range recs {
+		out[i] = recs[i].Data
+	}
+	return out, 0, nil
+}
+
+func (s *Server) auditHeads(ctx context.Context, c *Caller, _ *http.Request, _ []byte) (any, int, error) {
+	if !c.auditor(s.Ledger.State()) {
+		return forbidden("auditors only")
+	}
+	h, err := s.Store.AuditHeads(ctx)
+	if err != nil {
+		return internal(err)
+	}
+	return h, 0, nil
+}
+
+func (s *Server) recPut(ctx context.Context, c *Caller, r *http.Request, body []byte) (any, int, error) {
+	if c.Node == nil || c.Node.Kind != "gateway" {
+		return forbidden("gateways only")
+	}
+	n, err := strconv.ParseInt(r.PathValue("n"), 10, 64)
+	if err != nil || n < 0 || !strings.HasPrefix(r.PathValue("id"), c.Node.ID+"-") {
+		return forbidden("not your recording")
+	}
+	if err := s.Store.PutChunk(ctx, r.PathValue("id"), n, body); errors.Is(err, store.ErrConflict) {
+		return nil, http.StatusConflict, err
+	} else if err != nil {
+		return internal(err)
+	}
+	return map[string]bool{"ok": true}, 0, nil
+}
+
+func (s *Server) recGet(ctx context.Context, c *Caller, r *http.Request, _ []byte) (any, int, error) {
+	if !c.auditor(s.Ledger.State()) {
+		return forbidden("auditors only")
+	}
+	n, _ := strconv.ParseInt(r.PathValue("n"), 10, 64)
+	b, err := s.Store.Chunk(ctx, r.PathValue("id"), n)
+	if err != nil {
+		return internal(err)
+	}
+	if b == nil {
+		return nil, http.StatusNotFound, errors.New("no such chunk")
+	}
+	return b, 0, nil
+}
