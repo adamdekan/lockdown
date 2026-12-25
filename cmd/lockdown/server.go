@@ -264,7 +264,7 @@ func cmdUp(ctx context.Context, args []string) error {
 	dir := f.dir()
 	token := f.String("token", "", "join token (visible in the process list, prefer --token-file)")
 	tokenFile := f.String("token-file", "", "file with the join token")
-	name := f.String("name", "", "node name (default: host name)")
+	name := f.String("name", "", "node name (default: the name in the join token, otherwise the host name)")
 	user := f.Bool("userspace", false, "run without a network interface and without privileges")
 	iface := f.String("interface", "lockdown0", "interface name")
 	port := f.Int("port", 0, "UDP port, 0 picks one")
@@ -276,11 +276,6 @@ func cmdUp(ctx context.Context, args []string) error {
 	debug := f.Bool("debug", false, "verbose log")
 	if err := f.parse(args); err != nil {
 		return err
-	}
-	if *name == "" {
-		h, _ := os.Hostname()
-		h, _, _ = strings.Cut(strings.ToLower(h), ".")
-		*name = h
 	}
 	human := false
 	if t, err := tokenArg(*token, *tokenFile); err == nil {

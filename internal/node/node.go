@@ -97,7 +97,11 @@ func Enroll(ctx context.Context, dir string, tok *Token, name, passphrase string
 		return nil, errors.New("this join token is not signed by the network's admins")
 	}
 	if name == "" {
-		name = d.Name
+		if name = d.Name; name == "" || strings.HasSuffix(name, "*") {
+			h, _ := os.Hostname()
+			h, _, _ = strings.Cut(h, ".")
+			name = strings.TrimSuffix(d.Name, "*") + h
+		}
 	}
 	sk := trust.NewKey()
 	wg, err := ecdh.X25519().GenerateKey(rand.Reader)

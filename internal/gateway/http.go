@@ -234,6 +234,17 @@ func mcpAccess(a *Access, r *http.Request, body []byte) ([]byte, error) {
 	}
 	method, _ := m["method"].(string)
 	params, _ := m["params"].(map[string]any)
+	// Some servers match keys without regard to case, so "Name" next to "name"
+	// could name a second tool.
+	for _, x := range []map[string]any{m, params} {
+		for k := range x {
+			for _, want := range []string{"method", "params", "name", "arguments", "uri", "id", "jsonrpc"} {
+				if k != want && strings.EqualFold(k, want) {
+					return nil, fmt.Errorf("ambiguous key %q", k)
+				}
+			}
+		}
+	}
 	name, _ := params["name"].(string)
 	if h := r.Header.Get("Mcp-Method"); h != "" && h != method {
 		return nil, errors.New("Mcp-Method header does not match the message")

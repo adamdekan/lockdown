@@ -208,7 +208,7 @@ func fetchRecording(ctx context.Context, l *node.Local, st *trust.State, session
 	if len(chunks) == 0 {
 		return nil, "", errors.New("no recording for this session")
 	}
-	evs, _, err := chains(ctx, l, st)
+	evs, bad, err := chains(ctx, l, st)
 	if err != nil {
 		return nil, "", err
 	}
@@ -218,6 +218,9 @@ func fetchRecording(ctx context.Context, l *node.Local, st *trust.State, session
 		if e.Session == session && e.Type == "session.end" {
 			sum, note = e.Detail["recording_sha256"], "complete, matches the signed audit log"
 		}
+	}
+	if e := bad[gw]; e != nil {
+		note = "the audit log of this gateway was tampered with: " + e.Error()
 	}
 	b, err := gateway.OpenRecording(session, chunks, id, sum)
 	return b, note, err

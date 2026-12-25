@@ -6,6 +6,7 @@ usage: run.py [--keep] [--no-up]"""
 import html
 import json
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -15,6 +16,7 @@ import urllib.parse
 import lab
 from lab import BIN, NODES, PASS, RUN, ld, sh, start, status, stop, wait
 
+NODE = shutil.which("node")
 RESULTS = []
 T0 = time.time()
 
@@ -415,6 +417,34 @@ def audit_checks():
     check("SQL statements are in the recording", "select" in r.stdout, out(r))
 
 
+def cli_nodes():
+    return lab.admin("nodes").stdout
+
+
+def console_checks():
+    section("Local web console, driven in a real browser")
+    r = sql("alice", "orders-db", "write", "insert into orders values (6000, 'from the console test')")
+    if not rid(out(r)):
+        cli("alice", "request", "orders-db", "db:write", "--reason", "console test")
+    tok = RUN / "secret/scratch.token"
+    lab.invite("scratch", "--kind", "agent", "--user", "alice@acme.test", "--name", "scratch-bot")
+    start("scratch", "ctl2", [BIN, "up", "--dir", RUN / "node/scratch", "--userspace", "--token-file", tok])
+    wait("scratch agent", lambda: "scratch-bot" in cli_nodes(), 15)
+    shots = RUN / "shots"
+    shots.mkdir(exist_ok=True)
+    env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/opt/node22/bin", HOME="/root", PASSFILE=str(RUN / "secret/pass"), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
+    for who in ("bob", "alice"):
+        p = subprocess.Popen(["ip", "netns", "exec", NODES[who][0], str(BIN), "console", "--dir", str(RUN / "node" / who), "--identity", str(RUN / "secret/auditor.key")], stdout=subprocess.PIPE, text=True)
+        url = p.stdout.readline().strip()
+        host = url.split("/")[2]
+        code = sh(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--noproxy", "*", "-H", "Host: evil.test", f"http://{host}/"], ns=NODES[who][0]).stdout
+        r = sh([NODE, lab.ROOT / "console.mjs", who, url, shots], ns=NODES[who][0], env=env, check=False)
+        p.terminate()
+        for line in r.stdout.splitlines():
+            check(line.removeprefix("pass  "), True)
+        check(f"the console works for {who}, and refuses a foreign host name", r.returncode == 0 and code == "421", r.stderr[-160:])
+
+
 def kill_checks(ag):
     section("Kill switch and revocation")
     p = subprocess.Popen(["ip", "netns", "exec", "alice", str(BIN), "ssh", "--dir", str(RUN / "node/alice"), "lab-deploy@web1", "echo started; sleep 60"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -477,6 +507,9 @@ def main():
         print(f"lab started in {time.time()-T0:.0f}s")
     ag = None
     try:
+        if "--only-console" in sys.argv:
+            console_checks()
+            return
         if "--skip-basics" not in sys.argv:
             network_checks()
             broker_checks()
@@ -488,6 +521,8 @@ def main():
             failure_checks()
             audit_checks()
             attack_checks()
+        if NODE:
+            console_checks()
         kill_checks(ag)
         admin_checks()
     except BaseException as e:  # noqa: BLE001 - report, then fail

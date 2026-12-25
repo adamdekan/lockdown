@@ -165,7 +165,7 @@ func fileRequest(ctx context.Context, l *node.Local, res, action, reason string,
 		ID string `json:"id"`
 	}
 	err := l.Call(ctx, "POST", "/sign/request", map[string]any{"resource": res, "action": action, "reason": reason, "window": window,
-		"summary": "standing access to " + action}, &r)
+		"summary": action + " as often as needed until the approval ends"}, &r)
 	return r.ID, err
 }
 
@@ -356,31 +356,34 @@ func cmdTask(ctx context.Context, args []string) error {
 	if f.arg(0) == "" || *purpose == "" || *res == "" || *dur > 24*time.Hour {
 		return errors.New("usage: lockdown task AGENT --purpose TEXT --resources A,B [--for 1h]")
 	}
-	l := node.NewLocal(*dir)
+	id, err := giveTask(ctx, node.NewLocal(*dir), f.arg(0), *purpose, strings.Split(*res, ","), *dur, func() (*trust.Key, error) { return approveKey(*dir, *pass) })
+	if err == nil {
+		fmt.Println(id)
+	}
+	return err
+}
+
+func giveTask(ctx context.Context, l *node.Local, agent, purpose string, resources []string, dur time.Duration, key func() (*trust.Key, error)) (string, error) {
 	led, self, err := l.Ledger(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	st := led.State()
-	n := st.ByName(f.arg(0))
+	n := st.ByName(agent)
 	if n == nil || n.Kind != "agent" || !strings.EqualFold(n.User, self.User) {
-		return errors.New("you are not the sponsor of a live agent with this name")
+		return "", errors.New("you are not the sponsor of a live agent with this name")
 	}
-	k, err := approveKey(*dir, *pass)
+	k, err := key()
 	if err != nil {
-		return err
+		return "", err
 	}
 	now := time.Now()
-	t := trust.Task{ID: trust.NewID(), Agent: n.Name, Node: self.ID, Purpose: *purpose, Resources: strings.Split(*res, ","), Created: now, NotAfter: now.Add(*dur)}
+	t := trust.Task{ID: trust.NewID(), Agent: n.Name, Node: self.ID, Purpose: purpose, Resources: resources, Created: now, NotAfter: now.Add(dur)}
 	e, err := trust.Sign(st.Net, trust.KTask, t, k)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if err := l.Call(ctx, "POST", "/put", e, nil); err != nil {
-		return err
-	}
-	fmt.Println(t.ID)
-	return nil
+	return t.ID, l.Call(ctx, "POST", "/put", e, nil)
 }
 
 func cmdKill(ctx context.Context, args []string) error {
@@ -395,7 +398,16 @@ func cmdKill(ctx context.Context, args []string) error {
 	if !slices.Contains([]string{"agent", "node", "task", "user"}, kind) || target == "" {
 		return errors.New("usage: lockdown kill agent|node|task|user NAME")
 	}
-	l := node.NewLocal(*dir)
+	if err := revoke(ctx, node.NewLocal(*dir), kind, target, *reason, func() (*trust.Key, error) { return approveKey(*dir, *pass) }); err != nil {
+		return err
+	}
+	fmt.Println("revoked")
+	return nil
+}
+
+// cmdLogin runs the OIDC code flow with PKCE. The nonce commits to this
+// device's key, which is what gateways check.
+func revoke(ctx context.Context, l *node.Local, kind, target, reason string, key func() (*trust.Key, error)) error {
 	led, _, err := l.Ledger(ctx)
 	if err != nil {
 		return err
@@ -406,23 +418,17 @@ func cmdKill(ctx context.Context, args []string) error {
 			target = n.ID
 		}
 	}
-	k, err := approveKey(*dir, *pass)
+	k, err := key()
 	if err != nil {
 		return err
 	}
-	e, err := trust.Sign(st.Net, trust.KRevoke, trust.Revocation{ID: trust.NewID(), Kind: kind, Target: target, Reason: *reason, At: time.Now()}, k)
+	e, err := trust.Sign(st.Net, trust.KRevoke, trust.Revocation{ID: trust.NewID(), Kind: kind, Target: target, Reason: reason, At: time.Now()}, k)
 	if err != nil {
 		return err
 	}
-	if err := l.Call(ctx, "POST", "/put", e, nil); err != nil {
-		return err
-	}
-	fmt.Println("revoked")
-	return nil
+	return l.Call(ctx, "POST", "/put", e, nil)
 }
 
-// cmdLogin runs the OIDC code flow with PKCE. The nonce commits to this
-// device's key, which is what gateways check.
 func cmdLogin(ctx context.Context, args []string) error {
 	f := newFlags("login")
 	dir := f.dir()
