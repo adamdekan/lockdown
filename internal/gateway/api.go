@@ -31,6 +31,17 @@ func (g *Gateway) serveAPI(ctx context.Context) error {
 		}
 		json.NewEncoder(w).Encode(map[string]string{"principal": g.Ledger.State().Principal(n).String(), "node": n.Name, "gateway": g.Self.Name})
 	})
+	// Auditors compare this with what the control server shows them, so a
+	// server that hides the newest events is caught.
+	m.HandleFunc("GET /v1/audit/head", func(w http.ResponseWriter, r *http.Request) {
+		n, st := g.Mesh.WhoIs(httpAddr(r.RemoteAddr)), g.Ledger.State()
+		if n == nil || n.Kind != "human" || st.Policy == nil || !st.Policy.IsAuditor(n.User) {
+			refuse(w, 403, "denied", "auditors only", "")
+			return
+		}
+		seq, hash := g.Audit.Head()
+		json.NewEncoder(w).Encode(map[string]any{"seq": seq, "hash": hash})
+	})
 	for _, a := range []netip.Addr{g.Self.IP6, g.Self.IP4} {
 		ln, err := g.Stack.ListenTCP(netip.AddrPortFrom(a, mesh.GatewayPort))
 		if err != nil {

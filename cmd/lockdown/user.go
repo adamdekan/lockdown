@@ -1,0 +1,772 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/adamdekan/lockdown/internal/gateway"
+	"github.com/adamdekan/lockdown/internal/mesh"
+	"github.com/adamdekan/lockdown/internal/node"
+	"github.com/adamdekan/lockdown/internal/policy"
+	"github.com/adamdekan/lockdown/internal/trust"
+	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
+)
+
+func cmdStatus(ctx context.Context, args []string) error {
+	f := newFlags("status")
+	dir := f.dir()
+	js := f.Bool("json", false, "JSON output")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	l := node.NewLocal(*dir)
+	b, err := l.Raw(ctx, "GET", "/status", nil)
+	if err != nil {
+		return err
+	}
+	if *js {
+		os.Stdout.Write(b)
+		return nil
+	}
+	var s node.StatusReply
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	n := s.Mesh.Self
+	link := "connected"
+	if !s.Link.OK {
+		link = "UNREACHABLE, running on verified local state"
+	}
+	fmt.Printf("%s (%s) %s %s\ncontrol: %s   policy: %d   relay: %s\n", n.Name, n.Kind, n.IP4, n.IP6, link, s.Policy, strings.SplitN(s.Mesh.Home, "#", 2)[0])
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "PEER\tKIND\tPATH\tADDRESS\tRTT\tPOST-QUANTUM\tUSER")
+	for _, p := range s.Mesh.Peers {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%v\t%s\n", p.Name, p.Kind, p.Path, p.Addr, p.RTT, p.PQ, p.User)
+	}
+	w.Flush()
+	for _, p := range s.Problems {
+		fmt.Println("problem:", p)
+	}
+	return nil
+}
+
+// possible lists the actions worth showing for a resource.
+func possible(r *policy.Resource) []string {
+	switch r.Type {
+	case "ssh":
+		return []string{"ssh:shell", "ssh:exec", "ssh:sftp"}
+	case "postgres":
+		var out []string
+		for p := range r.Profiles {
+			out = append(out, "db:"+p)
+		}
+		sort.Strings(out)
+		return out
+	case "http":
+		return []string{"http:read", "http:write"}
+	case "mcp":
+		return []string{"mcp:list", "mcp:call", "mcp:read"}
+	}
+	return []string{"tcp:connect"}
+}
+
+type accessRow struct {
+	Resource string            `json:"resource"`
+	Type     string            `json:"type"`
+	Address  string            `json:"address"`
+	Logins   []string          `json:"logins,omitempty"`
+	Database string            `json:"database,omitempty"`
+	Actions  map[string]string `json:"actions"`
+}
+
+// access evaluates the signed policy locally. Rules that depend on details of a
+// call, such as the command or path, are decided by the gateway at that time.
+func access(st *trust.State, self *trust.Node) []accessRow {
+	var out []accessRow
+	if st.Policy == nil {
+		return out
+	}
+	for _, r := range st.Policy.Resources {
+		row := accessRow{Resource: r.Name, Type: r.Type, Address: fmt.Sprintf("%s.%s:%d", r.Name, mesh.Domain(st), r.Port), Logins: r.Logins, Database: r.Database, Actions: map[string]string{}}
+		any := false
+		for _, a := range possible(r) {
+			fa := policy.Facts{Simple: true}
+			if len(r.Logins) > 0 {
+				fa.Login = r.Logins[0]
+			}
+			if t := st.ActiveTask(self, r.Name, time.Now()); t != nil && self.Kind == "agent" {
+				fa.Task, fa.Purpose = true, t.Purpose
+			}
+			if g := st.Granted(self, r.Name, a, "", time.Now()); g != nil {
+				fa.Approved, fa.Approvals = true, len(g.Approvers)
+			}
+			v := st.Engine.Decide(st.Principal(self), a, st.Engine.TargetFor(r), fa)
+			s := string(v.Outcome)
+			if len(v.Needs) > 0 {
+				s = "needs " + strings.Join(v.Needs, " and ")
+			}
+			row.Actions[a] = s
+			any = any || v.Outcome != policy.Deny
+		}
+		if any {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func cmdLs(ctx context.Context, args []string) error {
+	f := newFlags("ls")
+	dir := f.dir()
+	js := f.Bool("json", false, "JSON output")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	led, self, err := node.NewLocal(*dir).Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	rows := access(led.State(), self)
+	if *js {
+		return json.NewEncoder(os.Stdout).Encode(rows)
+	}
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "RESOURCE\tTYPE\tADDRESS\tACTIONS")
+	for _, r := range rows {
+		var as []string
+		for a, v := range r.Actions {
+			as = append(as, a+" "+v)
+		}
+		sort.Strings(as)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Resource, r.Type, r.Address, strings.Join(as, ", "))
+	}
+	return w.Flush()
+}
+
+func fileRequest(ctx context.Context, l *node.Local, res, action, reason string, window time.Duration) (string, error) {
+	var r struct {
+		ID string `json:"id"`
+	}
+	err := l.Call(ctx, "POST", "/sign/request", map[string]any{"resource": res, "action": action, "reason": reason, "window": window,
+		"summary": "standing access to " + action}, &r)
+	return r.ID, err
+}
+
+func cmdRequest(ctx context.Context, args []string) error {
+	f := newFlags("request")
+	dir := f.dir()
+	reason := f.String("reason", "", "why you need it")
+	window := f.Duration("for", time.Hour, "how long")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	if len(f.pos) != 2 || *reason == "" {
+		return errors.New("usage: lockdown request RESOURCE ACTION --reason TEXT [--for 1h]")
+	}
+	id, err := fileRequest(ctx, node.NewLocal(*dir), f.pos[0], f.pos[1], *reason, *window)
+	if err == nil {
+		fmt.Println(id)
+	}
+	return err
+}
+
+type requestRow struct {
+	ID        string    `json:"id"`
+	Who       string    `json:"who"`
+	User      string    `json:"user"`
+	Resource  string    `json:"resource"`
+	Action    string    `json:"action"`
+	Created   time.Time `json:"created"`
+	Window    string    `json:"window"`
+	State     string    `json:"state"`
+	Exact     bool      `json:"exact"`
+	Summary   string    `json:"summary,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	CanDecide bool      `json:"can_decide"`
+}
+
+func requestRows(ctx context.Context, l *node.Local, st *trust.State, self *trust.Node) []requestRow {
+	var out []requestRow
+	for id, r := range st.Requests {
+		n := st.Nodes[r.Node]
+		row := requestRow{ID: id, Who: st.Principal(n).String(), User: n.User, Resource: r.Resource, Action: r.Action, Created: r.Created,
+			Window: r.Window.String(), State: "waiting", Exact: r.Op != "", CanDecide: st.ApproverOK(r, self) == nil}
+		for _, a := range st.Approvals[id] {
+			if !a.Approve {
+				row.State = "denied"
+				break
+			}
+			row.State = "approved"
+			if st.Granted(n, r.Resource, r.Action, r.Op, time.Now()) == nil {
+				row.State = "approved, expired or incomplete"
+			}
+		}
+		if b, err := l.Raw(ctx, "POST", "/open", r.Sealed); err == nil {
+			var t trust.RequestText
+			if json.Unmarshal(b, &t) == nil {
+				row.Summary, row.Reason = t.Summary, t.Reason
+			}
+		}
+		out = append(out, row)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
+	return out
+}
+
+func cmdRequests(ctx context.Context, args []string) error {
+	f := newFlags("requests")
+	dir := f.dir()
+	js := f.Bool("json", false, "JSON output")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	l := node.NewLocal(*dir)
+	led, self, err := l.Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	rows := requestRows(ctx, l, led.State(), self)
+	if *js {
+		return json.NewEncoder(os.Stdout).Encode(rows)
+	}
+	for _, r := range rows {
+		fmt.Printf("%s  %s  %s wants %s on %s (%s)\n    %s\n", r.ID, r.State, r.Who, r.Action, r.Resource, r.Created.Local().Format("15:04"), strings.ReplaceAll(printable(r.Summary), "\n", "\n    "))
+		if r.Reason != "" {
+			fmt.Printf("    reason: %s\n", printable(r.Reason))
+		}
+	}
+	return nil
+}
+
+// printable removes control characters, so that a requester cannot disguise
+// what an approver sees with terminal escape sequences.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' {
+			return r
+		}
+		if r < 32 || (r >= 0x7f && r < 0xa0) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+			return '\ufffd'
+		}
+		return r
+	}, s)
+}
+
+func approveKey(dir, passFile string) (*trust.Key, error) {
+	pw, err := passphrase(passFile, "Approval passphrase", false)
+	if err != nil {
+		return nil, err
+	}
+	b, err := trust.UnlockFile(filepath.Join(dir, "approve.key"), pw)
+	if err != nil {
+		return nil, err
+	}
+	return trust.KeyFromSeed(b)
+}
+
+func decideRequest(ctx context.Context, l *node.Local, id string, yes bool, comment string, key func() (*trust.Key, error)) error {
+	led, self, err := l.Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	st := led.State()
+	r := st.Requests[id]
+	if r == nil {
+		return errors.New("no such request")
+	}
+	if err := st.ApproverOK(r, self); err != nil {
+		return err
+	}
+	k, err := key()
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	e, err := trust.Sign(st.Net, trust.KApproval, trust.Approval{ID: trust.NewID(), Request: id, RequestHash: st.ReqHash[id], Approve: yes,
+		Node: self.ID, Comment: comment, Created: now, NotAfter: now.Add(r.Window)}, k)
+	if err != nil {
+		return err
+	}
+	return l.Call(ctx, "POST", "/put", e, nil)
+}
+
+func decideCmd(ctx context.Context, name string, yes bool, args []string) error {
+	f := newFlags(name)
+	dir := f.dir()
+	pass := f.String("passphrase-file", "", "file with your approval passphrase")
+	comment := f.String("comment", "", "comment for the log")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	l := node.NewLocal(*dir)
+	led, self, err := l.Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range requestRows(ctx, l, led.State(), self) {
+		if r.ID == f.arg(0) {
+			fmt.Printf("%s (answers to %s) wants %s on %s\n%s\n", r.Who, r.User, r.Action, r.Resource, printable(r.Summary))
+			if r.Reason != "" {
+				fmt.Println("reason:", printable(r.Reason))
+			}
+		}
+	}
+	if err := decideRequest(ctx, l, f.arg(0), yes, *comment, func() (*trust.Key, error) { return approveKey(*dir, *pass) }); err != nil {
+		return err
+	}
+	fmt.Println(map[bool]string{true: "approved", false: "denied"}[yes])
+	return nil
+}
+
+func cmdApprove(ctx context.Context, a []string) error { return decideCmd(ctx, "approve", true, a) }
+func cmdDeny(ctx context.Context, a []string) error    { return decideCmd(ctx, "deny", false, a) }
+
+func cmdTask(ctx context.Context, args []string) error {
+	f := newFlags("task")
+	dir := f.dir()
+	pass := f.String("passphrase-file", "", "file with your approval passphrase")
+	purpose := f.String("purpose", "", "what the agent is supposed to do")
+	res := f.String("resources", "", "comma separated resources")
+	dur := f.Duration("for", time.Hour, "how long, at most 24h")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	if f.arg(0) == "" || *purpose == "" || *res == "" || *dur > 24*time.Hour {
+		return errors.New("usage: lockdown task AGENT --purpose TEXT --resources A,B [--for 1h]")
+	}
+	l := node.NewLocal(*dir)
+	led, self, err := l.Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	st := led.State()
+	n := st.ByName(f.arg(0))
+	if n == nil || n.Kind != "agent" || !strings.EqualFold(n.User, self.User) {
+		return errors.New("you are not the sponsor of a live agent with this name")
+	}
+	k, err := approveKey(*dir, *pass)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	t := trust.Task{ID: trust.NewID(), Agent: n.Name, Node: self.ID, Purpose: *purpose, Resources: strings.Split(*res, ","), Created: now, NotAfter: now.Add(*dur)}
+	e, err := trust.Sign(st.Net, trust.KTask, t, k)
+	if err != nil {
+		return err
+	}
+	if err := l.Call(ctx, "POST", "/put", e, nil); err != nil {
+		return err
+	}
+	fmt.Println(t.ID)
+	return nil
+}
+
+func cmdKill(ctx context.Context, args []string) error {
+	f := newFlags("kill")
+	dir := f.dir()
+	pass := f.String("passphrase-file", "", "file with your approval passphrase")
+	reason := f.String("reason", "", "reason for the log")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	kind, target := f.arg(0), f.arg(1)
+	if !slices.Contains([]string{"agent", "node", "task", "user"}, kind) || target == "" {
+		return errors.New("usage: lockdown kill agent|node|task|user NAME")
+	}
+	l := node.NewLocal(*dir)
+	led, _, err := l.Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	st := led.State()
+	if kind == "node" {
+		if n := st.ByName(target); n != nil {
+			target = n.ID
+		}
+	}
+	k, err := approveKey(*dir, *pass)
+	if err != nil {
+		return err
+	}
+	e, err := trust.Sign(st.Net, trust.KRevoke, trust.Revocation{ID: trust.NewID(), Kind: kind, Target: target, Reason: *reason, At: time.Now()}, k)
+	if err != nil {
+		return err
+	}
+	if err := l.Call(ctx, "POST", "/put", e, nil); err != nil {
+		return err
+	}
+	fmt.Println("revoked")
+	return nil
+}
+
+// cmdLogin runs the OIDC code flow with PKCE. The nonce commits to this
+// device's key, which is what gateways check.
+func cmdLogin(ctx context.Context, args []string) error {
+	f := newFlags("login")
+	dir := f.dir()
+	port := f.Int("port", 0, "local port for the redirect")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	l := node.NewLocal(*dir)
+	led, self, err := l.Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	st := led.State()
+	if st.Policy == nil || st.Policy.OIDC == nil {
+		return errors.New("this network has no single sign-on configured")
+	}
+	o := st.Policy.OIDC
+	hc, err := gateway.OIDCClient(o)
+	if err != nil {
+		return err
+	}
+	octx := oidc.ClientContext(ctx, hc)
+	p, err := oidc.NewProvider(octx, o.Issuer)
+	if err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(*port))
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	cfg := oauth2.Config{ClientID: o.ClientID, Endpoint: p.Endpoint(), Scopes: []string{"openid", "email", "profile"},
+		RedirectURL: fmt.Sprintf("http://127.0.0.1:%d/callback", ln.Addr().(*net.TCPAddr).Port)}
+	b := make([]byte, 24)
+	rand.Read(b)
+	state, ver := base64.RawURLEncoding.EncodeToString(b), oauth2.GenerateVerifier()
+	u := cfg.AuthCodeURL(state, oidc.Nonce(trust.SSONonce(st.Net, self.SignKey)), oauth2.S256ChallengeOption(ver), oauth2.SetAuthURLParam("prompt", "login"))
+	fmt.Println("Open this address to sign in:")
+	fmt.Println(u)
+	done := make(chan error, 1)
+	s := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/callback" || r.URL.Query().Get("state") != state {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		err := func() error {
+			if e := r.URL.Query().Get("error"); e != "" {
+				return errors.New(e)
+			}
+			t, err := cfg.Exchange(octx, r.URL.Query().Get("code"), oauth2.VerifierOption(ver))
+			if err != nil {
+				return err
+			}
+			raw, _ := t.Extra("id_token").(string)
+			if _, err := gateway.VerifySSO(octx, st, self, raw); err != nil {
+				return err
+			}
+			return l.Call(ctx, "POST", "/sign/sso", map[string]string{"id_token": raw}, nil)
+		}()
+		if err != nil {
+			http.Error(w, "sign-in failed, see the terminal", http.StatusForbidden)
+		} else {
+			io.WriteString(w, "Signed in. You can close this window.\n")
+		}
+		select {
+		case done <- err:
+		default:
+		}
+	})}
+	go s.Serve(ln)
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(5 * time.Minute):
+		return errors.New("timed out")
+	}
+	time.Sleep(200 * time.Millisecond)
+	s.Close()
+	if err == nil {
+		fmt.Println("signed in as", self.User)
+	}
+	return err
+}
+
+func self() string {
+	p, err := os.Executable()
+	if err != nil {
+		return "lockdown"
+	}
+	return p
+}
+
+func runChild(c *exec.Cmd) error {
+	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err := c.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return exitCode(ee.ExitCode())
+	}
+	return err
+}
+
+func hostKeys(st *trust.State, r *policy.Resource) []string {
+	var out []string
+	for _, g := range st.Gateways(r.Gateway) {
+		out = append(out, g.SSHHostKey)
+	}
+	return out
+}
+
+func cmdSSH(ctx context.Context, args []string) error {
+	dir := defaultDir("")
+	for len(args) >= 2 && args[0] == "--dir" {
+		dir, args = args[1], args[2:]
+	}
+	var opts []string
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		opts, args = append(opts, args[0]), args[1:]
+	}
+	if len(args) == 0 {
+		return errors.New("usage: lockdown ssh [--dir DIR] [-t] LOGIN@RESOURCE [COMMAND]")
+	}
+	login, res, ok := strings.Cut(args[0], "@")
+	if !ok {
+		login, res = "", args[0]
+	}
+	led, _, err := node.NewLocal(dir).Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	st := led.State()
+	if st.Policy == nil || st.Policy.Resource(res) == nil || st.Policy.Resource(res).Type != "ssh" {
+		return fmt.Errorf("%s is not an SSH resource", res)
+	}
+	r := st.Policy.Resource(res)
+	if login == "" {
+		login = r.Logins[0]
+	}
+	kh, err := os.CreateTemp("", "lockdown-hosts-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(kh.Name())
+	for _, k := range hostKeys(st, r) {
+		fmt.Fprintf(kh, "%s %s\n", res, k)
+	}
+	kh.Close()
+	a := append(opts, "-F", "/dev/null", "-o", "UserKnownHostsFile="+kh.Name(), "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes",
+		"-o", "HostKeyAlias="+res, "-o", "PreferredAuthentications=none", "-o", "LogLevel=ERROR",
+		"-o", fmt.Sprintf("ProxyCommand='%s' nc --dir '%s' %s %d", self(), dir, res, r.Port), login+"@"+res)
+	return runChild(exec.CommandContext(ctx, "ssh", append(a, args[1:]...)...))
+}
+
+func cmdNC(ctx context.Context, args []string) error {
+	f := newFlags("nc")
+	dir := f.dir()
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	if len(f.pos) != 2 {
+		return errors.New("usage: lockdown nc HOST PORT")
+	}
+	c, err := node.NewLocal(*dir).Dial(ctx, net.JoinHostPort(f.pos[0], f.pos[1]))
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	go func() {
+		io.Copy(c, os.Stdin)
+		if w, ok := c.(interface{ CloseWrite() error }); ok {
+			w.CloseWrite()
+		}
+	}()
+	_, err = io.Copy(os.Stdout, c)
+	return err
+}
+
+func forwardTo(ctx context.Context, l *node.Local, ln net.Listener, addr string) {
+	context.AfterFunc(ctx, func() { ln.Close() })
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			up, err := l.Dial(ctx, addr)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "lockdown:", err)
+				c.Close()
+				return
+			}
+			node.Pipe(c, up)
+		}()
+	}
+}
+
+func cmdForward(ctx context.Context, args []string) error {
+	f := newFlags("forward")
+	dir := f.dir()
+	listen := f.String("listen", "127.0.0.1:0", "local address, or unix:PATH")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	var ln net.Listener
+	var err error
+	if p, ok := strings.CutPrefix(*listen, "unix:"); ok {
+		ln, err = net.Listen("unix", p)
+		if err == nil {
+			err = os.Chmod(p, 0o600)
+		}
+	} else {
+		ln, err = net.Listen("tcp", *listen)
+		fmt.Fprintln(os.Stderr, "note: every program on this computer can use a TCP forward with your identity, unix:PATH is private to you")
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println("listening on", ln.Addr())
+	forwardTo(ctx, node.NewLocal(*dir), ln, f.arg(0))
+	return nil
+}
+
+func cmdPsql(ctx context.Context, args []string) error {
+	f := newFlags("psql")
+	dir := f.dir()
+	profile := f.String("profile", "read", "profile to use")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	l := node.NewLocal(*dir)
+	led, _, err := l.Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	st := led.State()
+	if st.Policy == nil || st.Policy.Resource(f.arg(0)) == nil {
+		return errors.New("no such resource")
+	}
+	r := st.Policy.Resource(f.arg(0))
+	tmp, err := os.MkdirTemp("", "lockdown-pg-") // mode 0700
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	ln, err := net.Listen("unix", filepath.Join(tmp, ".s.PGSQL.5432"))
+	if err != nil {
+		return err
+	}
+	fctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go forwardTo(fctx, l, ln, fmt.Sprintf("%s:%d", r.Name, r.Port))
+	a := append([]string{"-X", "-h", tmp, "-U", *profile, "-d", r.Database}, f.pos[1:]...)
+	return runChild(exec.CommandContext(ctx, "psql", a...))
+}
+
+func cmdRun(ctx context.Context, args []string) error {
+	f := newFlags("run")
+	dir := f.dir()
+	addr := f.String("proxy", "127.0.0.1:1080", "address the daemon was started with (--proxy)")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	if len(f.pos) == 0 {
+		return errors.New("usage: lockdown run -- COMMAND")
+	}
+	b, err := os.ReadFile(filepath.Join(*dir, "proxy.cred"))
+	if err != nil {
+		return fmt.Errorf("start the daemon with --proxy first: %w", err)
+	}
+	c := exec.CommandContext(ctx, f.pos[0], f.pos[1:]...)
+	h := "http://lockdown:" + string(b) + "@" + *addr
+	c.Env = append(os.Environ(), "http_proxy="+h, "HTTP_PROXY="+h, "https_proxy="+h, "HTTPS_PROXY="+h, "ALL_PROXY=socks5h://lockdown:"+string(b)+"@"+*addr, "no_proxy=", "NO_PROXY=")
+	return runChild(c)
+}
+
+// gatewayCall uses the vault API of a gateway that serves the secret.
+func gatewayCall(ctx context.Context, l *node.Local, st *trust.State, gw *trust.Node, method, path string, body string) ([]byte, error) {
+	hc := &http.Client{Timeout: 70 * time.Second, Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return l.Dial(ctx, fmt.Sprintf("%s:%d", gw.Name, mesh.GatewayPort))
+	}}}
+	q, err := http.NewRequestWithContext(ctx, method, "http://"+gw.Name+path, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	r, err := hc.Do(q)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode != http.StatusOK {
+		var e struct {
+			Message string `json:"message"`
+		}
+		json.Unmarshal(b, &e)
+		return nil, &refused{e.Message}
+	}
+	return b, nil
+}
+
+type refused struct{ msg string }
+
+func (r *refused) Error() string { return r.msg }
+
+func cmdSecret(ctx context.Context, args []string) error {
+	f := newFlags("secret")
+	dir := f.dir()
+	field := f.String("field", "", "print only this field")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	op, name := f.arg(0), f.arg(1)
+	if (op != "reveal" && op != "rotate") || name == "" {
+		return errors.New("usage: lockdown secret reveal|rotate NAME")
+	}
+	l := node.NewLocal(*dir)
+	led, _, err := l.Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	st := led.State()
+	if st.Policy == nil || st.Policy.Secret(name) == nil {
+		return errors.New("no such secret")
+	}
+	body, _ := json.Marshal(map[string]string{"name": name})
+	err = errors.New("no gateway is available")
+	for _, g := range st.Gateways(st.Policy.Secret(name).Gateway) {
+		c, cancel := context.WithTimeout(ctx, 60*time.Second)
+		var b []byte
+		b, err = gatewayCall(c, l, st, g, "POST", "/v1/secret/"+op, string(body))
+		cancel()
+		var no *refused
+		if errors.As(err, &no) {
+			return err
+		}
+		if err == nil {
+			if *field != "" {
+				var m map[string]string
+				json.Unmarshal(b, &m)
+				fmt.Println(m[*field])
+				return nil
+			}
+			fmt.Println(strings.TrimSpace(string(b)))
+			return nil
+		}
+	}
+	return err
+}

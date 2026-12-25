@@ -1,0 +1,269 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	"filippo.io/age"
+	"github.com/adamdekan/lockdown/internal/audit"
+	"github.com/adamdekan/lockdown/internal/gateway"
+	"github.com/adamdekan/lockdown/internal/node"
+	"github.com/adamdekan/lockdown/internal/trust"
+)
+
+// chains downloads and verifies the logs of all nodes.
+func chains(ctx context.Context, l *node.Local, st *trust.State) (map[string][]audit.Event, map[string]error, error) {
+	var heads map[string]int64
+	if err := l.Call(ctx, "GET", "/control/v1/audit/heads", nil, &heads); err != nil {
+		return nil, nil, err
+	}
+	evs, bad := map[string][]audit.Event{}, map[string]error{}
+	for id := range heads {
+		n := st.Nodes[id]
+		if n == nil {
+			bad[id] = errors.New("events from an unknown node")
+			continue
+		}
+		var all []*trust.Envelope
+		for {
+			var page []*trust.Envelope
+			if err := l.Call(ctx, "GET", fmt.Sprintf("/control/v1/audit?emitter=%s&after=%d", id, len(all)), nil, &page); err != nil {
+				return nil, nil, err
+			}
+			all = append(all, page...)
+			if len(page) < 1000 {
+				break
+			}
+		}
+		ev, err := audit.Verify(st.Net, n, all)
+		evs[id] = ev
+		if err != nil {
+			bad[id] = err
+		}
+	}
+	return evs, bad, nil
+}
+
+func cmdAudit(ctx context.Context, args []string) error {
+	f := newFlags("audit")
+	dir := f.dir()
+	follow := f.Bool("follow", false, "keep running and print new events")
+	hook := f.String("webhook", "", "also POST each event as JSON to this URL (SIEM)")
+	typ := f.String("type", "", "only events of this type")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	l := node.NewLocal(*dir)
+	led, _, err := l.Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	st := led.State()
+	switch f.arg(0) {
+	case "verify":
+		// Ask the gateways first: whatever they report must be stored by the
+		// time we read the server, apart from the last moment.
+		heads := map[string]int64{}
+		for _, n := range st.Nodes {
+			if n.Kind != "gateway" || st.Live(n, time.Now()) != nil {
+				continue
+			}
+			c, cancel := context.WithTimeout(ctx, 5*time.Second)
+			b, err := gatewayCall(c, l, st, n, "GET", "/v1/audit/head", "")
+			cancel()
+			if err != nil {
+				fmt.Printf("%-16s cannot be asked for its newest event: %v\n", n.Name, err)
+				continue
+			}
+			var h struct{ Seq int64 }
+			json.Unmarshal(b, &h)
+			heads[n.ID] = h.Seq
+		}
+		time.Sleep(3 * time.Second)
+		evs, bad, err := chains(ctx, l, st)
+		if err != nil {
+			return err
+		}
+		for id, h := range heads {
+			if int64(len(evs[id])) < h && bad[id] == nil {
+				bad[id] = fmt.Errorf("the control server shows %d events but the gateway has written %d", len(evs[id]), h)
+			}
+		}
+		ids := make([]string, 0, len(st.Nodes))
+		for id := range st.Nodes {
+			if evs[id] != nil || bad[id] != nil {
+				ids = append(ids, id)
+			}
+		}
+		for id := range bad {
+			if st.Nodes[id] == nil {
+				ids = append(ids, id)
+			}
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			name := id
+			if n := st.Nodes[id]; n != nil {
+				name = n.Name
+			}
+			if e := bad[id]; e != nil {
+				fmt.Printf("%-16s TAMPERED: %v\n", name, e)
+			} else {
+				fmt.Printf("%-16s %d events, signatures and chain intact\n", name, len(evs[id]))
+			}
+		}
+		if len(bad) > 0 {
+			return errors.New("the audit log was changed or is incomplete")
+		}
+		return nil
+	case "tail":
+		seen := map[string]int{}
+		enc := json.NewEncoder(os.Stdout)
+		for {
+			evs, bad, err := chains(ctx, l, st)
+			if err != nil && !*follow {
+				return err
+			}
+			var out []audit.Event
+			for id, es := range evs {
+				if len(es) > seen[id] {
+					out = append(out, es[seen[id]:]...)
+					seen[id] = len(es)
+				}
+			}
+			sort.Slice(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
+			for _, e := range out {
+				if *typ != "" && e.Type != *typ {
+					continue
+				}
+				enc.Encode(e)
+				if *hook != "" {
+					if err := post(ctx, *hook, e); err != nil {
+						return err
+					}
+				}
+			}
+			for id, e := range bad {
+				fmt.Fprintf(os.Stderr, "lockdown: log of %s: %v\n", id, e)
+			}
+			if !*follow {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(2 * time.Second):
+			}
+			if led, _, err := l.Ledger(ctx); err == nil {
+				st = led.State()
+			}
+		}
+	}
+	return errors.New("usage: lockdown audit verify|tail")
+}
+
+func post(ctx context.Context, url string, e audit.Event) error {
+	b, _ := json.Marshal(e)
+	var last error
+	for i := range 5 {
+		q, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
+		if err != nil {
+			return err
+		}
+		q.Header.Set("Content-Type", "application/json")
+		r, err := (&http.Client{Timeout: 10 * time.Second}).Do(q)
+		if err == nil {
+			r.Body.Close()
+			if r.StatusCode < 300 {
+				return nil
+			}
+			err = errors.New(r.Status)
+		}
+		last = err
+		time.Sleep(time.Duration(i+1) * time.Second)
+	}
+	return fmt.Errorf("webhook: %w", last)
+}
+
+func fetchRecording(ctx context.Context, l *node.Local, st *trust.State, session string, id age.Identity) ([]byte, string, error) {
+	var chunks [][]byte
+	for i := 0; ; i++ {
+		b, err := l.Raw(ctx, "GET", fmt.Sprintf("/control/v1/rec/%s/%d", session, i), nil)
+		if err != nil {
+			if strings.Contains(err.Error(), "no such chunk") {
+				break
+			}
+			return nil, "", err
+		}
+		chunks = append(chunks, b)
+	}
+	if len(chunks) == 0 {
+		return nil, "", errors.New("no recording for this session")
+	}
+	evs, _, err := chains(ctx, l, st)
+	if err != nil {
+		return nil, "", err
+	}
+	sum, note := "", "the session has no end event yet, completeness is not proven"
+	gw, _, _ := strings.Cut(session, "-")
+	for _, e := range evs[gw] {
+		if e.Session == session && e.Type == "session.end" {
+			sum, note = e.Detail["recording_sha256"], "complete, matches the signed audit log"
+		}
+	}
+	b, err := gateway.OpenRecording(session, chunks, id, sum)
+	return b, note, err
+}
+
+func cmdReplay(ctx context.Context, args []string) error {
+	f := newFlags("replay")
+	dir := f.dir()
+	idf := f.String("identity", "auditor.key", "auditor key file")
+	pass := f.String("passphrase-file", "", "file with the auditor passphrase")
+	raw := f.Bool("raw", false, "print the recording file (asciicast v2 for SSH)")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	pw, err := passphrase(*pass, "Auditor passphrase", false)
+	if err != nil {
+		return err
+	}
+	b, err := trust.UnlockFile(*idf, pw)
+	if err != nil {
+		return err
+	}
+	id, err := age.ParseHybridIdentity(string(b))
+	if err != nil {
+		return err
+	}
+	l := node.NewLocal(*dir)
+	led, _, err := l.Ledger(ctx)
+	if err != nil {
+		return err
+	}
+	rec, note, err := fetchRecording(ctx, l, led.State(), f.arg(0), id)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "recording:", note)
+	if *raw {
+		os.Stdout.Write(rec)
+		return nil
+	}
+	for i, line := range bytes.Split(bytes.TrimSpace(rec), []byte("\n")) {
+		var ev []any
+		if i == 0 || json.Unmarshal(line, &ev) != nil || len(ev) != 3 {
+			continue
+		}
+		fmt.Printf("%8.2fs %s %s\n", ev[0], ev[1], strings.TrimRight(printable(fmt.Sprint(ev[2])), "\n"))
+	}
+	return nil
+}

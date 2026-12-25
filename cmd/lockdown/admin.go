@@ -1,0 +1,614 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"filippo.io/age"
+	"github.com/adamdekan/lockdown/internal/control"
+	"github.com/adamdekan/lockdown/internal/gateway"
+	"github.com/adamdekan/lockdown/internal/netx"
+	"github.com/adamdekan/lockdown/internal/node"
+	"github.com/adamdekan/lockdown/internal/policy"
+	"github.com/adamdekan/lockdown/internal/trust"
+)
+
+type adminFile struct {
+	Net     string   `json:"net"`
+	Control []string `json:"control"`
+	Name    string   `json:"name"`
+}
+
+type adminKey struct {
+	Sign []byte `json:"sign"`
+	Age  string `json:"age"`
+}
+
+const starterPolicy = `# Lockdown policy. Nothing is allowed unless a rule below permits it.
+# Check with:  lockdown admin policy check policy.yaml
+# Apply with:  lockdown admin policy apply policy.yaml
+control:
+  - %[1]s
+relays:
+  - url: %[1]s
+    stun: %[2]s
+groups:
+  admins: [%[3]s]
+auditors: []      # - {user: someone@example.com, recipient: age1pq1...}  from: lockdown keygen
+resources: []
+secrets: []
+cedar: |
+  // Humans may reach machines tagged tag:shared over SSH and HTTPS.
+  @id("shared-machines")
+  permit (principal in Group::"admins", action == Action::"connect", resource in Tag::"tag:shared")
+  when { context.port == 22 || context.port == 443 };
+tests: []
+`
+
+func newAdmin(dir, name, pass string) (*trust.Key, *age.HybridIdentity, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, nil, err
+	}
+	kp := filepath.Join(dir, "admin.key")
+	if _, err := os.Stat(kp); err == nil {
+		return nil, nil, fmt.Errorf("%s already exists", kp)
+	}
+	k := trust.NewKey()
+	a, err := age.GenerateHybridIdentity()
+	if err != nil {
+		return nil, nil, err
+	}
+	b, _ := json.Marshal(adminKey{k.Seed(), a.String()})
+	return k, a, trust.LockFile(kp, pass, b)
+}
+
+func cmdInit(ctx context.Context, args []string) error {
+	f := newFlags("init")
+	dir := f.String("dir", ".", "directory to create admin/ and server/ in")
+	name := f.String("name", "", "network name, also its DNS zone NAME.internal")
+	admin := f.String("admin", "", "email address of the first admin")
+	u := f.String("url", "", "public URL of the control server, https://HOST:PORT")
+	stunPort := f.String("stun-port", "3478", "UDP port for STUN on the same host")
+	passFile := f.String("passphrase-file", "", "file with the admin passphrase")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	if !policy.ValidName(*name) || *u == "" || *admin == "" {
+		return errors.New("--name (lower case letters, digits, dashes), --admin and --url are required")
+	}
+	if _, err := netx.ParseEndpoint(*u); err != nil {
+		return err
+	}
+	pw, err := passphrase(*passFile, "Admin passphrase (12 characters or more)", true)
+	if err != nil {
+		return err
+	}
+	ad, sd := filepath.Join(*dir, "admin"), filepath.Join(*dir, "server")
+	k, a, err := newAdmin(ad, *admin, pw)
+	if err != nil {
+		return err
+	}
+	g, err := trust.Sign("", trust.KGenesis, trust.Authority{Name: *name, Threshold: 1, Created: time.Now().UTC(), Nonce: trust.NewID(),
+		Admins: []trust.Admin{{Name: *admin, Key: k.Public(), Recipient: a.Recipient().String()}}})
+	if err != nil {
+		return err
+	}
+	id := trust.NetID(g)
+	g.AddSig(id, k)
+	if err := os.MkdirAll(sd, 0o700); err != nil {
+		return err
+	}
+	b, _ := json.Marshal(g)
+	if err := trust.WriteFile(filepath.Join(sd, "genesis.json"), b); err != nil {
+		return err
+	}
+	_, pin, err := netx.ServerCert(sd)
+	if err != nil {
+		return err
+	}
+	full := strings.TrimRight(*u, "/") + "#" + pin
+	b, _ = json.MarshalIndent(adminFile{id, []string{full}, *admin}, "", "  ")
+	if err := trust.WriteFile(filepath.Join(ad, "admin.json"), b); err != nil {
+		return err
+	}
+	pu, _ := url.Parse(*u)
+	pf := filepath.Join(*dir, "policy.yaml")
+	if _, err := os.Stat(pf); errors.Is(err, os.ErrNotExist) {
+		stun := pu.Hostname() + ":" + *stunPort
+		if strings.Contains(pu.Hostname(), ":") {
+			stun = "[" + pu.Hostname() + "]:" + *stunPort
+		}
+		if err := os.WriteFile(pf, fmt.Appendf(nil, starterPolicy, full, stun, *admin), 0o600); err != nil {
+			return err
+		}
+	}
+	fmt.Printf(`Network %s created.
+
+  %s  admin key. Keep it offline, back it up. It is the root of all trust.
+  %s  copy to every control server and run: lockdown control --dir server
+  %s  edit, then run: lockdown admin policy apply policy.yaml
+
+Control URL: %s
+`, id, ad, sd, pf, full)
+	return nil
+}
+
+type adminCtx struct {
+	file adminFile
+	key  *trust.Key
+	age  *age.HybridIdentity
+	cl   *control.Client
+	led  *trust.Ledger
+	st   *trust.State
+}
+
+func openAdmin(ctx context.Context, dir, passFile string) (*adminCtx, error) {
+	a := &adminCtx{}
+	b, err := os.ReadFile(filepath.Join(dir, "admin.json"))
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &a.file); err != nil {
+		return nil, err
+	}
+	pw, err := passphrase(passFile, "Admin passphrase", false)
+	if err != nil {
+		return nil, err
+	}
+	b, err = trust.UnlockFile(filepath.Join(dir, "admin.key"), pw)
+	if err != nil {
+		return nil, err
+	}
+	var k adminKey
+	if err := json.Unmarshal(b, &k); err != nil {
+		return nil, err
+	}
+	if a.key, err = trust.KeyFromSeed(k.Sign); err != nil {
+		return nil, err
+	}
+	if a.age, err = age.ParseHybridIdentity(k.Age); err != nil {
+		return nil, err
+	}
+	if a.cl, err = control.NewClient(a.file.Net, a.key, a.file.Control); err != nil {
+		return nil, err
+	}
+	if a.led, err = a.cl.Pull(ctx); err != nil {
+		return nil, err
+	}
+	a.st = a.led.State()
+	return a, nil
+}
+
+func (a *adminCtx) put(ctx context.Context, kind string, v any) error {
+	e, err := trust.Sign(a.st.Net, kind, v, a.key)
+	if err != nil {
+		return err
+	}
+	_, err = a.cl.Put(ctx, e)
+	return err
+}
+
+func cmdAdmin(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: lockdown " + commands["admin"].usage)
+	}
+	sub := args[0]
+	f := newFlags("admin")
+	dir := f.String("admin-dir", "admin", "directory with admin.json and admin.key")
+	pass := f.String("passphrase-file", "", "file with the admin passphrase")
+	kind := f.String("kind", "human", "human, agent, service, gateway or relay")
+	user := f.String("user", "", "email of the person, or of the sponsor of an agent")
+	name := f.String("name", "", "node name, may end in *")
+	tags := f.String("tags", "", "comma separated tags, for example tag:gw")
+	uses := f.Int("uses", 1, "how many nodes may join with the token")
+	valid := f.Duration("valid", 24*time.Hour, "how long the token can be used")
+	ttl := f.Duration("ttl", 0, "lifetime of the node identity (default 180 days, agents 7 days)")
+	reason := f.String("reason", "", "reason, kept in the log")
+	fields := f.String("fields-file", "", "JSON file with the credential fields")
+	username := f.String("username", "", "user name of the credential")
+	valFile := f.String("value-file", "", "file with the password, token or private key (- for standard input)")
+	add := f.String("add", "", "file with the public part of a new admin")
+	remove := f.String("remove", "", "name of the admin to remove")
+	threshold := f.Int("threshold", 0, "how many admins must sign")
+	offline := f.String("backup", "", "ledger file to work on without any server (breakglass)")
+	yes := f.Bool("yes", false, "do not ask")
+	if err := f.parse(args[1:]); err != nil {
+		return err
+	}
+	if sub == "policy" && f.arg(0) == "check" {
+		_, err := loadPolicy(f.arg(1))
+		if err == nil {
+			fmt.Println("policy is valid and all its tests pass")
+		}
+		return err
+	}
+	if sub == "new" { // key for an additional admin, no network needed
+		pw, err := passphrase(*pass, "Admin passphrase (12 characters or more)", true)
+		if err != nil {
+			return err
+		}
+		k, a, err := newAdmin(*dir, *name, pw)
+		if err != nil {
+			return err
+		}
+		b, _ := json.Marshal(trust.Admin{Name: *name, Key: k.Public(), Recipient: a.Recipient().String()})
+		p := filepath.Join(*dir, "admin.pub")
+		fmt.Printf("give %s to an existing admin, and get their admin.json\n", p)
+		return trust.WriteFile(p, b)
+	}
+	if sub == "breakglass" && *offline != "" {
+		return breakglass(*dir, *pass, *offline, f.arg(0))
+	}
+	a, err := openAdmin(ctx, *dir, *pass)
+	if err != nil {
+		return err
+	}
+	st := a.st
+	switch sub {
+	case "policy":
+		if f.arg(0) != "apply" {
+			return errors.New("usage: lockdown admin policy check|apply FILE")
+		}
+		d, err := loadPolicy(f.arg(1))
+		if err != nil {
+			return err
+		}
+		d.Epoch = 1
+		for _, it := range a.led.All(trust.KPolicy) {
+			if p, err := policy.ParseJSON(it.Env.Payload); err == nil && p.Epoch >= d.Epoch {
+				d.Epoch = p.Epoch + 1
+			}
+		}
+		d.Created = time.Now().UTC()
+		if err := d.AssignVIPs(st.Policy, func(s string) netip.Addr { return trust.VIP6(st.Net, s) }); err != nil {
+			return err
+		}
+		if err := a.put(ctx, trust.KPolicy, d); err != nil {
+			return err
+		}
+		if st.Authority.Threshold > 1 {
+			fmt.Printf("policy %d proposed, %d more admin(s) must run: lockdown admin cosign policy %010d\n", d.Epoch, st.Authority.Threshold-1, d.Epoch)
+			return nil
+		}
+		fmt.Printf("policy %d is in force\n", d.Epoch)
+	case "cosign":
+		it := a.led.Get(f.arg(0), f.arg(1))
+		if it == nil {
+			return fmt.Errorf("no %s %s", f.arg(0), f.arg(1))
+		}
+		var v any
+		json.Unmarshal(it.Env.Payload, &v)
+		b, _ := json.MarshalIndent(v, "", "  ")
+		fmt.Printf("%s\n", b)
+		if !*yes {
+			fmt.Print("Sign this? Type yes: ")
+			var s string
+			fmt.Scanln(&s)
+			if s != "yes" {
+				return errors.New("not signed")
+			}
+		}
+		it.Env.AddSig(st.Net, a.key)
+		_, err := a.cl.Put(ctx, it.Env)
+		if err == nil {
+			fmt.Printf("signed, %d of %d\n", it.Env.CountSigners(st.Net, st.Authority.Keys()), st.Authority.Threshold)
+		}
+		return err
+	case "invite":
+		return a.invite(ctx, *kind, *user, *name, *tags, *uses, *valid, *ttl)
+	case "revoke":
+		k, target := f.arg(0), f.arg(1)
+		if k == "node" {
+			if n := st.ByName(target); n != nil {
+				target = n.ID
+			}
+			if st.Nodes[target] == nil {
+				return errors.New("no such node")
+			}
+		} else if !slices.Contains([]string{"user", "agent", "delegation", "task"}, k) || target == "" {
+			return errors.New("usage: lockdown admin revoke node|user|agent|delegation|task NAME")
+		}
+		if err := a.put(ctx, trust.KRevoke, trust.Revocation{ID: trust.NewID(), Kind: k, Target: target, Reason: *reason, At: time.Now()}); err != nil {
+			return err
+		}
+		fmt.Printf("%s %s revoked\n", k, f.arg(1))
+	case "secret":
+		return a.secret(ctx, f, *fields, *username, *valFile)
+	case "nodes":
+		ns := make([]*trust.Node, 0, len(st.Nodes))
+		for _, n := range st.Nodes {
+			ns = append(ns, n)
+		}
+		sort.Slice(ns, func(i, j int) bool { return ns[i].Name < ns[j].Name })
+		for _, n := range ns {
+			s := "live until " + n.NotAfter.Format("2006-01-02")
+			if err := st.Live(n, time.Now()); err != nil {
+				s = err.Error()
+			}
+			fmt.Printf("%-20s %-8s %-28s %s  %s\n", n.Name, n.Kind, n.User, n.ID, s)
+		}
+		for _, p := range st.Problems {
+			fmt.Println("problem:", p)
+		}
+	case "authority":
+		n := *st.Authority
+		n.Epoch, n.Prev, n.Created, n.Nonce = n.Epoch+1, st.AuthHash, time.Now().UTC(), ""
+		n.Admins = slices.Clone(n.Admins)
+		if *add != "" {
+			b, err := os.ReadFile(*add)
+			if err != nil {
+				return err
+			}
+			var x trust.Admin
+			if err := json.Unmarshal(b, &x); err != nil {
+				return err
+			}
+			n.Admins = append(n.Admins, x)
+		}
+		if *remove != "" {
+			n.Admins = slices.DeleteFunc(n.Admins, func(x trust.Admin) bool { return x.Name == *remove })
+		}
+		if *threshold > 0 {
+			n.Threshold = *threshold
+		}
+		if n.Threshold < 1 || n.Threshold > len(n.Admins) {
+			return errors.New("the threshold does not fit the number of admins")
+		}
+		if err := a.put(ctx, trust.KAuthority, n); err != nil {
+			return err
+		}
+		fmt.Printf("authority %d submitted: %d admins, %d must sign\n", n.Epoch, len(n.Admins), n.Threshold)
+		if st.Authority.Threshold > 1 {
+			fmt.Printf("%d more admin(s) must run: lockdown admin cosign authority %010d\n", st.Authority.Threshold-1, n.Epoch)
+		}
+		fmt.Println("statements that a removed admin signed alone stop counting. Run: lockdown admin resign")
+	case "resign":
+		c := 0
+		for _, k := range []string{trust.KDelegation, trust.KPolicy} {
+			for _, it := range a.led.All(k) {
+				if k == trust.KPolicy && it.Env.Hash() != st.PolicyHash {
+					continue
+				}
+				signedByCurrent := it.Env.CountSigners(st.Net, append(slices.Clone(st.EverAdmin), a.key.Public()))
+				if signedByCurrent == 0 || it.Env.SignedBy(st.Net, a.key.Public()) {
+					continue
+				}
+				it.Env.AddSig(st.Net, a.key)
+				if _, err := a.cl.Put(ctx, it.Env); err != nil {
+					return err
+				}
+				c++
+			}
+		}
+		fmt.Printf("%d statements signed\n", c)
+	case "backup":
+		if err := a.led.Save(f.arg(0)); err != nil {
+			return err
+		}
+		fmt.Println("saved. Secrets inside stay encrypted to the gateways and the admins' recovery keys.")
+	case "breakglass":
+		return showSecret(st, a.age, f.arg(0))
+	default:
+		return fmt.Errorf("unknown admin command %q", sub)
+	}
+	return nil
+}
+
+func loadPolicy(path string) (*policy.Doc, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	d, err := policy.ParseYAML(b)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.Normalize(); err != nil {
+		return nil, err
+	}
+	for _, a := range d.Auditors {
+		if _, err := age.ParseHybridRecipient(a.Recipient); err != nil {
+			return nil, fmt.Errorf("auditor %s: recipient must be a post-quantum key from lockdown keygen: %w", a.User, err)
+		}
+	}
+	en, err := policy.Compile(d)
+	if err != nil {
+		return nil, err
+	}
+	return d, en.RunTests()
+}
+
+func (a *adminCtx) invite(ctx context.Context, kind, user, name, tags string, uses int, valid, ttl time.Duration) error {
+	if !slices.Contains([]string{"human", "agent", "service", "gateway", "relay"}, kind) {
+		return errors.New("--kind must be human, agent, service, gateway or relay")
+	}
+	if (kind == "human" || kind == "agent") && !strings.Contains(user, "@") {
+		return errors.New("--user is required: the person, or the human who answers for the agent")
+	}
+	if kind == "agent" && name == "" {
+		return errors.New("--name is required for agents")
+	}
+	if ttl == 0 {
+		ttl = 180 * 24 * time.Hour
+		if kind == "agent" {
+			ttl = 7 * 24 * time.Hour
+		}
+	}
+	var tl []string
+	for _, t := range strings.Split(tags, ",") {
+		if t == "" {
+			continue
+		}
+		if !policy.ValidTag(t) {
+			return fmt.Errorf("bad tag %q", t)
+		}
+		tl = append(tl, t)
+	}
+	k := trust.NewKey()
+	now := time.Now()
+	d := trust.Delegation{ID: kind[:1] + "-" + trust.NewID(), Key: k.Public(), Kind: kind, User: strings.ToLower(user), Name: name, Tags: tl,
+		MaxUses: uses, NodeTTL: ttl, NotBefore: now, NotAfter: now.Add(valid)}
+	if err := a.put(ctx, trust.KDelegation, d); err != nil {
+		return err
+	}
+	ctl := a.file.Control
+	if a.st.Policy != nil && len(a.st.Policy.Control) > 0 {
+		ctl = a.st.Policy.Control
+	}
+	t := node.Token{Net: a.st.Net, Control: ctl, Delegation: d.ID, Seed: k.Seed()}
+	fmt.Println(t.String())
+	if (kind == "gateway" || kind == "relay") && a.st.Authority.Threshold > 1 {
+		fmt.Fprintf(os.Stderr, "%d more admin(s) must run: lockdown admin cosign delegation %s\n", a.st.Authority.Threshold-1, d.ID)
+	}
+	return nil
+}
+
+func readValue(path string) (string, error) {
+	var b []byte
+	var err error
+	if path == "-" {
+		b, err = io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	} else {
+		b, err = os.ReadFile(path)
+	}
+	return string(b), err
+}
+
+func (a *adminCtx) secret(ctx context.Context, f *flags, fields, username, valFile string) error {
+	name := f.arg(1)
+	if f.arg(0) != "put" || name == "" || a.st.Policy == nil {
+		return errors.New("usage: lockdown admin secret put NAME [--username U] --value-file FILE")
+	}
+	d := a.st.Policy.Secret(name)
+	if d == nil {
+		return fmt.Errorf("secret %q is not declared in the policy", name)
+	}
+	if len(a.st.Gateways(d.Gateway)) == 0 {
+		return fmt.Errorf("no gateway with %s has joined yet, nobody could use the secret", d.Gateway)
+	}
+	m := map[string]string{}
+	if fields != "" {
+		s, err := readValue(fields)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(s), &m); err != nil {
+			return err
+		}
+	} else {
+		v, err := readValue(valFile)
+		if err != nil {
+			return err
+		}
+		switch d.Kind {
+		case "ssh-ca", "ssh-key":
+			m["private_key"] = v
+		case "token":
+			m["token"] = strings.TrimSpace(v)
+		default:
+			m["password"] = strings.TrimRight(v, "\r\n")
+		}
+		if username != "" {
+			m["username"] = username
+		}
+	}
+	if d.Kind == "postgres" && (m["username"] == "" || m["password"] == "") {
+		return errors.New("postgres credentials need a user name and a password")
+	}
+	v := int64(1)
+	for _, it := range a.led.All(trust.KSecret) {
+		if s, err := trust.Decode[trust.Secret](it.Env); err == nil && s.Name == name && s.Version >= v {
+			v = s.Version + 1
+		}
+	}
+	e, err := gateway.SealSecret(a.st, d, v, "active", m, a.key.Public(), a.key)
+	if err != nil {
+		return err
+	}
+	if _, err := a.cl.Put(ctx, e); err != nil {
+		return err
+	}
+	fmt.Printf("%s version %d stored, readable by %d gateway(s) and the recovery keys only\n", name, v, len(a.st.Gateways(d.Gateway)))
+	return nil
+}
+
+func showSecret(st *trust.State, id age.Identity, name string) error {
+	s := st.ActiveSecret(name)
+	if s == nil {
+		return fmt.Errorf("no secret %q", name)
+	}
+	b, err := trust.Open(s.Ciphertext, id)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(b))
+	return nil
+}
+
+// breakglass opens a secret from a backup file, with no server and no gateway.
+func breakglass(dir, passFile, file, name string) error {
+	b, err := os.ReadFile(filepath.Join(dir, "admin.json"))
+	if err != nil {
+		return err
+	}
+	var af adminFile
+	if err := json.Unmarshal(b, &af); err != nil {
+		return err
+	}
+	pw, err := passphrase(passFile, "Admin passphrase", false)
+	if err != nil {
+		return err
+	}
+	if b, err = trust.UnlockFile(filepath.Join(dir, "admin.key"), pw); err != nil {
+		return err
+	}
+	var k adminKey
+	if err := json.Unmarshal(b, &k); err != nil {
+		return err
+	}
+	id, err := age.ParseHybridIdentity(k.Age)
+	if err != nil {
+		return err
+	}
+	l := trust.NewLedger(af.Net)
+	if err := l.Load(file); err != nil {
+		return err
+	}
+	return showSecret(l.State(), id, name)
+}
+
+func cmdKeygen(ctx context.Context, args []string) error {
+	f := newFlags("keygen")
+	out := f.String("out", "auditor.key", "file for the locked private key")
+	pass := f.String("passphrase-file", "", "file with the passphrase")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	if _, err := os.Stat(*out); err == nil {
+		return fmt.Errorf("%s already exists", *out)
+	}
+	pw, err := passphrase(*pass, "Passphrase (12 characters or more)", true)
+	if err != nil {
+		return err
+	}
+	a, err := age.GenerateHybridIdentity()
+	if err != nil {
+		return err
+	}
+	if err := trust.LockFile(*out, pw, []byte(a.String())); err != nil {
+		return err
+	}
+	fmt.Println(a.Recipient())
+	return nil
+}
