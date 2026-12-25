@@ -1,0 +1,232 @@
+policy 1 is in force
+lab is up: /tmp/lockdown-lab
+lab started in 15s
+
+== Network: encrypted, direct where possible, relayed where not, closed by default
+  pass  laptop and gateway, each behind its own NAT, connect directly
+        alice-pc to gw1 at 203.0.113.103:58396, 190µs
+  pass  agent behind a symmetric NAT falls back to a relay
+        triage-bot to gw1: relay via https://203.0.113.11:8443
+  pass  every peer has a post-quantum key (ML-KEM-768) in place
+        5 peers
+  pass  a capture on the internet link shows neither content nor credential
+        11540 bytes captured
+  pass  control: the same capture method at the target does see both
+  pass  alice cannot reach the data center subnet directly
+        timeout, packets dropped by policy at the router
+  pass  bob can, through the subnet router (and still lacks the API token)
+        {"error": "bad token"}
+  pass  but only on the port that policy names
+        10.10.0.10:5432 dropped
+  pass  names resolve and ping works between laptops
+        64 bytes from 100.68.115.214: icmp_seq=1 ttl=64 time=2.71 ms
+  pass  an open port that no policy allows stays closed
+        bob-pc:2222 dropped
+  pass  throughput through the mesh
+        1.29 Gbit/s encrypted, 15.5 Gbit/s raw veth, both ends and iperf on this shared 4 core machine
+
+== Brokered access: the credential stays in the gateway
+  pass  alice reads the database under a one-session role
+        ld_2bzjhkilk7duxnyh|1000
+  pass  the read profile cannot write, the database itself refuses
+        ERROR: permission denied for table orders
+  pass  bulk extraction stops at the row limit
+        rminated abnormally before or while processing the request. connection to server was lost
+  pass  session roles are gone afterwards
+  pass  writing needs approval, a request was filed
+        psql: error: connection to server on socket "/tmp/lockdown-pg-3506462064/.s.PGSQL.5432" failed: FATAL: lockdown: approval required, request 5piq7sosloewugnt is waiting fo
+  pass  alice cannot approve herself
+        lockdown: not an approver for this resource
+  pass  a wrong passphrase approves nothing
+        lockdown: unlock /tmp/lockdown-lab/node/bob/approve.key: identity did not match any of the recipients: incorrect identity for recipient block: incorrect passphrase
+  pass  bob approves with the passphrase protected key
+        alice@acme.test (answers to alice@acme.test) wants db:write on orders-db database session on orders with profile write approved
+  pass  now the write goes through
+        approved
+  pass  SSH with a certificate that lives for minutes, exit code intact
+        uid=30033(lab-deploy) gid=30033(lab-deploy) groups=30033(lab-deploy)
+  pass  the server's own log names the human
+        Accepted publickey for lab-deploy from 10.10.0.3 port 49044 ssh2: ED25519-CERT SHA256:nRcJuLwpJMiiTtmD/AX1eUYF0CC+oPE1I+9NhSYCqeA ID alice@acme.test via lockdown session 
+  pass  logins that are not offered are refused
+        lockdown: login mail is not offered on web1
+  pass  API call without holding the token
+        [{"id": 1, "title": "disk almost full"}]
+  pass  an endpoint that echoes the token is redacted, identity headers cannot be forged
+        "*/*", "Accept-Encoding": "identity", "Authorization": "Bearer [redacted by lockdown]", "Lockdown-Principal": "alice@acme.test"}}
+  pass  ambiguous paths are refused
+        {"error":"bad_request","message":"ambiguous path, unsupported method or protocol upgrade"}
+  pass  raw TCP: bob may, alice may not
+        alice: closed, bob: HTTP/1.1 401 Unauthorized
+
+== Everyday tools
+  pass  lockdown run connects an unprivileged program through the local proxy
+        {"error":"task_required","message":"this agent has no active task for tickets, its sponsor must start one"}
+  pass  a local port can be forwarded to a resource
+        SSH-2.0
+  pass  an interactive shell gets a real terminal
+        4hlab-deploy@vm:~$ stty size; echo tty=$(tty) [?2004l 0 0 tty=/dev/pts/1 [?2004hlab-deploy@vm:~$ exit [?2004l logout
+  pass  files go both ways with plain sftp, unchanged
+        200000 bytes
+  pass  audit events reach a SIEM webhook
+        50 events delivered
+
+== Speed (four virtual CPUs shared by all 20 machines of the lab)
+  pass  API call: policy, credential, durable audit and mesh together
+        median 3.2 ms through Lockdown, 0.7 ms without
+  pass  database session with a fresh role, from start to finish
+        64 ms on average
+  pass  SSH command with a fresh certificate, from start to finish
+        117 ms on average
+  pass  memory per process
+        {'ctl1': 29, 'gw1': 33, 'agent': 28} MiB
+
+== Single sign-on: verified by the gateway itself against a real Dex server
+  pass  root login asks for a fresh sign-on
+        lockdown: a fresh single sign-on is required, run: lockdown login
+  pass  signing in as someone else on this device is refused
+        sign-in failed, see the terminal
+  pass  alice signs in
+        signed in as alice@acme.test
+  pass  sign-on alone is not enough for root, approval is next
+        lockdown: approval required, request pz2x3dcmjhhkclsm is waiting for group:leads
+  pass  with both, root access works
+        uid=0(root) gid=0(root) groups=0(root)
+
+== AI agent: own identity, mandate, human in the loop (driven over MCP)
+  pass  the agent sees what it could do and what is missing
+        {'db:read': 'needs task', 'db:write': 'deny'}
+  pass  without a mandate it gets nothing
+        {'error': 'failed to connect to `user=read database=orders`: lockdown:5432 (lockdown): server error: FATAL: lockdown: this agent has no active task for orders-db, its spo
+  pass  only its sponsor can give it one
+        lockdown: you are not the sponsor of a live agent with this name
+  pass  alice signs a 30 minute task
+        iqd7u7nuwiz6l7pv
+  pass  now it can query
+        {'columns': ['id', 'item'], 'result': 'SELECT 2', 'rows': [[1, 'item 1'], [2, 'item 2']], 'truncated': False}
+  pass  never beyond its policy, even with a task
+        {'error': 'failed to connect to `user=write database=orders`: lockdown:5432 (lockdown): server error: FATAL: lockdown: denied by policy: db:write on orders-db (SQLSTATE 2
+  pass  an allowed command runs
+        {'exit': 0, 'stderr': '', 'stdout': 'up 1 hour, 8 minutes\n'}
+  pass  command chaining past the allowed prefix is refused
+        {'error': 'denied by policy: ssh:exec on web1'}
+  pass  a write pauses for a human
+        {"error":"approval_required","message":"approval required, request 27jlczomrnde2wym is waiting for group:sre","request":"27jlczomrnde2wym"}
+  pass  the human sees the exact call
+        waiting agent:triage-bot wants http:write on tickets (23:37) POST /tickets {"title":"from the agent"} reason: triage ticket 1 pz2x3dcmjhhkclsm approved alice@acme.test wa
+  pass  the agent cannot approve itself
+        lockdown: only a human can approve
+  pass  after approval exactly this call works
+        {"title": "from the agent", "id": 2, "by": "agent:triage-bot"}
+  pass  once: repeating it needs a new approval
+        {"error":"approval_required","message":"approval required, request hvghlz3w73li5jen is waiting for group:sre","request":"hvghlz3w73li5jen"}
+  pass  a different body was never covered
+  pass  the agent cannot trick the API into showing the token
+  pass  proxied MCP server: allowed tool runs
+        {'jsonrpc': '2.0', 'id': 1, 'result': {'content': [{'type': 'text', 'text': 'ran search'}]}}
+  pass  proxied MCP server: other tools are refused
+        {'error': 'denied', 'message': 'denied by policy: mcp:call on tickets-mcp'}
+  pass  a duplicate key trick cannot smuggle a tool past policy
+        server saw ["search", "search"]
+  pass  a header that contradicts the body is refused
+        {'error': 'bad_request', 'message': 'Mcp-Name header does not match the message'}
+  pass  agents never see a secret, even where a policy mistake allows it
+        {"error":"denied","message":"denied by policy: reveal on orders-admin"}
+  pass  control: a human with the right can reveal it
+        value matches (not shown)
+  pass  no credential is anywhere in the agent's files
+        94247 bytes searched
+
+== Credential rotation
+  pass  alice may not rotate
+        lockdown: denied by policy: rotate on orders-admin
+  pass  bob rotates the database admin password
+        {"status":"rotated"}
+  pass  the old password is dead
+        psql: error: connection to server at "10.10.0.10", port 5432 failed: FATAL: password authentication failed for user "postgres"
+  pass  the new password never appeared in the database log
+  pass  sessions work with the new one
+        still works
+  pass  SSH key rotated on the server, old key removed, access works
+        {"status":"rotated"} lab-legacy
+
+== Availability: servers are killed with SIGKILL
+  pass  the agent's relay (ctl2) dies, traffic moves to another
+        working again after 0.0s
+  pass  one control server down: nothing changes for users
+        1
+  pass  approvals keep working on the second one
+        3itt5n7ikolzypw2
+  pass  both control servers down: new sessions still work
+        served from verified local state
+  pass  a gateway even restarts without any control server
+        policy 1 from its cache, link ok: False
+  pass  what needs the server fails closed
+        {"error":"approval_required","message":"approval is required but the request could not be filed: no control server reachable: Post \"https://203.0.113.10:8443/v1/put\": d
+  pass  the active gateway (gw2) dies, the other takes over the same addresses
+        working again after 3.7s
+
+== Audit and recordings
+  pass  every agent action names agent, sponsor, task and purpose
+        {'principal': 'agent:triage-bot', 'user': 'alice@acme.test', 'task': 'iqd7u7nuwiz6l7pv', 'purpose': 'triage ticket 1', 'resource': 'orders-db', 'action': 'db:read', 'poli
+  pass  denials are on record too
+        9 denials of 229 events, for example alice@acme.test rotate orders-admin
+  pass  the auditor replays what the agent did, and it matches the signed log
+        0.08s x uptime -p 0.08s o up 1 hour, 8 minutes recording: complete, matches the signed audit log
+  pass  SQL statements are in the recording
+        0.03s q select current_user, count(*) from orders 0.03s r SELECT 1 recording: complete, matches the signed audit log
+
+== A fully compromised control server (attacker can write its database)
+  pass  before: every node's log verifies
+        bob-pc 3 events, signatures and chain intact router 3 events, signatures and chain intact gw2 184 events, signatures and chain intact gw1 41 events, signatures and chain 
+  pass  only auditors can read it
+        gw1 cannot be asked for its newest event: auditors only gw2 cannot be asked for its newest event: auditors only lockdown: auditors only
+  pass  a full database dump holds no credential, command, SQL or request text
+        1561250 bytes searched, control word found, leaks: []
+  pass  a forged allow-everything policy is ignored by every node
+        nodes stay on policy 1
+  pass  a forged approval grants nothing
+        {"error":"approval_required","message":"approval required, request 7bfwdm7hwtb3svmd is waiting for group:sre","request":"7bfwdm7hwtb3svmd"}
+  pass  deleting one audit event is detected
+        ['gw2 TAMPERED: event 5 is missing (found 6)']
+  pass  replacing one is detected
+        ['gw2 TAMPERED: event 7 is missing (found 6)']
+  pass  hiding the newest events is detected
+        ['gw2 TAMPERED: the control server shows 182 events but the gateway has written 185']
+  pass  control: restored, it verifies again
+
+== Local web console, driven in a real browser
+  pass  without the token the page's API refuses
+  pass  a wrong passphrase is refused in the dialog
+  pass  bob approves in the browser
+  pass  bob replays a recording in the browser
+  pass  no errors and no policy violations in the browser
+  pass  the console works for bob, and refuses a foreign host name
+  pass  without the token the page's API refuses
+  pass  alice sees no audit log
+  pass  alice gives her agent a task in the browser
+  pass  alice stops her agent in the browser
+  pass  no errors and no policy violations in the browser
+  pass  the console works for alice, and refuses a foreign host name
+
+== Kill switch and revocation
+  pass  the sponsor kills the agent, it is cut off
+        1.01s after the command returned (upper bound, includes a 1s probe)
+  pass  an admin revokes alice, her running SSH session ends
+        after 0.75s: client_loop: send disconnect: Broken pipe
+  pass  her device has no network any more
+  pass  a used join token admits nobody else
+        lockdown: enrollment refused: join token has been used up
+
+== Administration: exit node, quorum, break glass
+  pass  with an exit node, internet traffic leaves from the data center
+        server saw ['203.0.113.103'], bob's own site is 203.0.113.101
+  pass  break glass: the admin key opens a secret offline from a backup
+        matches the live password (not shown)
+  pass  raising the quorum too early would cut off the gateways, so it is refused
+        lockdown: this change would cut off the network, because these don't carry 2 signature(s) of the new admins yet: gateway gw1, gateway gw2, policy 0000000001, relay relay3
+  pass  with two admins required, one signature changes nothing
+        policy 3 proposed, 1 more admin(s) must run: lockdown admin cosign policy 0000000003
+  pass  the second signature puts it in force
+        signed, 2 of 2
+
+110 passed, 0 failed in 112s

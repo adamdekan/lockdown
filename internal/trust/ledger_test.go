@@ -21,6 +21,7 @@ type world struct {
 	net   string
 	admin *Key
 	rev   int64
+	count int // approvals needed
 }
 
 func newWorld(t *testing.T) *world {
@@ -48,9 +49,9 @@ func (w *world) policy(epoch int64, keys ...*Key) {
 	if keys == nil {
 		keys = []*Key{w.admin}
 	}
-	d := &policy.Doc{Epoch: epoch, Auditors: []policy.Auditor{{User: "a"}}, Cedar: cedarText, Groups: map[string][]string{"sre": {"alice@x.test", "bob@x.test"}},
+	d := &policy.Doc{Epoch: epoch, Auditors: []policy.Auditor{{User: "a"}}, Cedar: cedarText, Groups: map[string][]string{"sre": {"alice@x.test", "bob@x.test", "dora@x.test"}},
 		Resources: []*policy.Resource{{Name: "orders", Type: "postgres", Gateway: "tag:gw", Upstream: "db:5432", Database: "o", Secret: "pg",
-			Profiles: map[string]policy.Profile{"read": {}}, TLS: policy.TLS{Mode: "off"}, Approval: policy.Approval{By: []string{"group:sre"}}}},
+			Profiles: map[string]policy.Profile{"read": {}}, TLS: policy.TLS{Mode: "off"}, Approval: policy.Approval{By: []string{"group:sre"}, Count: w.count}}},
 		Secrets: []*policy.Secret{{Name: "pg", Kind: "postgres", Gateway: "tag:gw", Resource: "orders"}}}
 	d.AssignVIPs(nil, func(s string) netip.Addr { return VIP6(w.net, s) })
 	e, err := Sign(w.net, KPolicy, d, keys...)
@@ -74,6 +75,9 @@ func (w *world) node(kind, name, user string, tags []string, mut func(*Delegatio
 		IP4: PickIP4(id, 0), IP6: NodeIP6(w.net, id), Delegation: d.ID, NotBefore: now, NotAfter: now.Add(time.Hour)}
 	if kind == "human" {
 		n.ApproveKey = ak.Public()
+	}
+	for i := 1; policy.VIPRange4.Contains(n.IP4); i++ { // as enrollment does
+		n.IP4 = PickIP4(id, i)
 	}
 	if mut != nil {
 		mut(d, n)
@@ -221,6 +225,27 @@ func TestApprovals(t *testing.T) {
 	w.approve(r2, bob, bob.approve, false)
 	if granted(bot, "db:write", "op1") {
 		t.Fatal("an explicit denial must win")
+	}
+}
+
+func TestSeveralApprovers(t *testing.T) {
+	w := newWorld(t)
+	w.count = 2
+	w.policy(2)
+	alice := w.node("human", "alice", "alice@x.test", nil, nil)
+	bob := w.node("human", "bob", "bob@x.test", nil, nil)
+	bob2 := w.node("human", "bob-phone", "bob@x.test", nil, nil)
+	dora := w.node("human", "dora", "dora@x.test", nil, nil)
+	r := w.request(alice, "db:write", "")
+	granted := func() bool { return w.l.State().Granted(alice.Node, "orders", "db:write", "", time.Now()) != nil }
+	w.approve(r, bob, bob.approve, true)
+	w.approve(r, bob2, bob2.approve, true)
+	if granted() {
+		t.Fatal("one person with two devices counted twice")
+	}
+	w.approve(r, dora, dora.approve, true)
+	if !granted() {
+		t.Fatal("two people approved")
 	}
 }
 

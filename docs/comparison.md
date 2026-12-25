@@ -1,0 +1,62 @@
+# Compared with Tailscale and KeeperPAM
+
+Based on the public documentation of both products as of December 2026
+([Tailscale](https://tailscale.com/docs), [Keeper](https://docs.keeper.io/)).
+"Proven" means that `e2e/run.py` or a unit test checks it. "Built" means that the
+code is there but no test covers it.
+
+## Not a full replacement yet
+
+| Missing | Who has it | How much it matters |
+|---|---|---|
+| RDP, VNC, remote browser isolation | Keeper, RDP and VNC also in Tailscale PAM | High for Windows estates |
+| MySQL, SQL Server, MongoDB, Oracle, Snowflake | Both, varying lists | High where used. Raw TCP works, without credential handling or recording |
+| Kubernetes API access and operator | Both | High for cluster teams |
+| Phone apps, desktop apps, installers | Both | High for a wide rollout |
+| Kernel mode on macOS and Windows | Tailscale | There it runs in user space with a local proxy, and only the build is checked |
+| SCIM and directory sync | Both | Medium, users are listed in policy |
+| Device posture | Tailscale | Medium |
+| Discovery of accounts and machines | Keeper | Medium |
+| Password manager, sharing, browser extension | Keeper | High if you use Keeper for this |
+| Endpoint privilege management | Keeper | Medium |
+| Check-in and check-out with exclusive use | Keeper | Low to medium |
+| AI analysis of sessions | Keeper | Low, events can go to a SIEM |
+| LLM gateway with cost control | Tailscale (Aperture) | Medium for agent platforms |
+| Hardware keys (FIDO2), keys sealed in a TPM | Keeper, Tailscale | High for regulated use |
+| Rotation for Active Directory, cloud IAM and more | Keeper | High where used. Here: PostgreSQL and SSH keys |
+| Funnel, file sharing, sharing between networks, HTTPS certificates | Tailscale | Low to medium |
+| SDKs and integrations | Both | Medium. There is a CLI with JSON output and an MCP server |
+
+## Covered
+
+| Function | State |
+|---|---|
+| Encrypted mesh, direct through NAT, relay as fallback | Proven, one symmetric NAT included |
+| Names, subnet routers, exit nodes | Proven on IPv4. IPv6 inside the mesh proven between user space nodes only |
+| Default deny between machines, by user, group, tag and port | Proven |
+| Runs without privileges, for containers and agents | Proven |
+| Signed membership | Proven. Tailnet Lock signs node keys, here policy, approvals, revocations and secrets are signed too |
+| SSH: certificates, keys, recording, SFTP, exec, terminal | Proven |
+| SSH with password | Built |
+| PostgreSQL: a role per session, read-only, row limit, statement log | Proven |
+| HTTP APIs: credential added, answers cleaned | Proven |
+| MCP servers: rules per tool | Proven |
+| Raw TCP | Proven |
+| Vault that the server can't read, rotation without the server learning it | Proven for PostgreSQL and SSH keys |
+| Scheduled rotation | Built |
+| Approvals with time window, for one exact call | Proven |
+| Several approvers for one request | Unit tested |
+| Single sign-on with OIDC, checked by the gateway | Proven with Dex |
+| Tamper-evident log, encrypted recordings, SIEM webhook | Proven |
+| Two control servers, two gateways, several relays | Proven, killed with SIGKILL |
+| Work goes on without any control server | Proven |
+| Several admins must sign | Proven |
+| SQLite for small setups, PostgreSQL for several servers | Proven |
+
+## Where it goes further, as far as the public documents show
+
+1. An approval is bound to the exact bytes of an agent's call and works once.
+2. A captured control server can't grant itself access. This holds for approvals
+   and policy as well, not only for node keys or vault contents.
+3. An agent needs a signed, expiring mandate from a person for every piece of work.
+4. The mesh uses a post-quantum key exchange for every connection.
