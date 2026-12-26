@@ -59,7 +59,7 @@ func init() {
 		"forward":    {"forward RESOURCE:PORT --listen ADDR", "forward a local port", cmdForward},
 		"nc":         {"nc HOST PORT", "connect stdin and stdout to a mesh address", cmdNC},
 		"run":        {"run -- COMMAND", "run a program with mesh access through the local proxy", cmdRun},
-		"agent":      {"agent run [--project DIR] -- COMMAND", "run an AI agent so that it can use only its own access", cmdAgent},
+		"agent":      {"agent run [--project DIR] -- COMMAND | agent serve --config FILE", "run an AI agent so that it can use only its own access, or serve an address for hosted assistants", cmdAgent},
 		"secret":     {"secret reveal|rotate NAME", "use the vault", cmdSecret},
 		"mcp":        {"mcp", "serve agent tools over MCP on stdio", cmdMCP},
 		"audit":      {"audit verify|tail|forward", "check and read the audit log, or hand it to a SIEM", cmdAudit},

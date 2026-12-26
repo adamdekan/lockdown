@@ -39,8 +39,11 @@ func (l *list) Set(s string) error { *l = append(*l, s); return nil }
 var passed = []string{"TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "NO_COLOR", "COLUMNS", "LINES"}
 
 func cmdAgent(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "serve" {
+		return cmdAgentServe(ctx, args[1:])
+	}
 	if len(args) == 0 || args[0] != "run" {
-		return errors.New("usage: lockdown agent run [--project DIR] -- COMMAND")
+		return errors.New("usage: lockdown " + commands["agent"].usage)
 	}
 	f := newFlags("agent")
 	dir := f.String("dir", defaultDir("-agent"), "state directory of the agent's own node, not of yours")

@@ -29,7 +29,11 @@ func cmdMCP(ctx context.Context, args []string) error {
 	if err := f.parse(args); err != nil {
 		return err
 	}
-	l := node.NewLocal(*dir)
+	return agentTools(node.NewLocal(*dir)).Run(ctx, &mcp.StdioTransport{})
+}
+
+// agentTools offers what the agent behind l may do.
+func agentTools(l *node.Local) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "lockdown", Version: mesh.Version}, &mcp.ServerOptions{Instructions: "Access to private systems through Lockdown. " +
 		"Call list_access first. You never need passwords or keys, the gateway adds them. If a call answers that approval is required, tell the user " +
 		"the request id, wait for a human to approve it, then repeat exactly the same call. Never try to work around a denial. " +
@@ -149,7 +153,7 @@ func cmdMCP(ctx context.Context, args []string) error {
 			b, err := io.ReadAll(io.LimitReader(r.Body, maxOutput))
 			return nil, httpOut{r.StatusCode, string(b)}, err
 		})
-	return s.Run(ctx, &mcp.StdioTransport{})
+	return s
 }
 
 type dbResult struct {

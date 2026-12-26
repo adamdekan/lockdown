@@ -30,7 +30,6 @@ import (
 	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/adamdekan/lockdown/internal/trust"
-	"golang.org/x/time/rate"
 )
 
 //go:embed all:web
@@ -62,7 +61,7 @@ type Server struct {
 
 	csp      string
 	index    []byte
-	limit    map[string]*rate.Limiter // per address
+	limit    netx.Rates // attempts
 	mu       sync.Mutex
 	sessions map[string]*session
 	nonces   map[string]time.Time // open sign-ins, by challenge
@@ -144,7 +143,7 @@ func (s *Server) handler() (http.Handler, error) {
 		}
 	}
 	s.csp = "default-src 'none'; script-src 'self'" + src + "; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-	s.limit = map[string]*rate.Limiter{}
+	s.limit = netx.Rates{Every: 5, Burst: perAddress}
 	s.sessions, s.nonces, s.joins = map[string]*session{}, map[string]time.Time{}, map[string]*join{}
 	if s.push, err = newPusher(s); err != nil {
 		return nil, err
@@ -260,7 +259,7 @@ func (s *Server) routes(m *http.ServeMux) {
 	// Whoever calls these is unknown.
 	public := func(pattern string, f func(w http.ResponseWriter, r *http.Request, q *call) (any, error)) {
 		open(pattern, func(w http.ResponseWriter, r *http.Request, q *call) (any, error) {
-			if !s.allow(netx.Network(r.RemoteAddr)) {
+			if !s.limit.Allow(netx.Network(r.RemoteAddr)) {
 				return nil, &failure{http.StatusTooManyRequests, "too many attempts, wait a moment"}
 			}
 			return f(w, r, q)
@@ -293,28 +292,6 @@ func (s *Server) routes(m *http.ServeMux) {
 	private("POST /api/stop", s.stop)
 	private("POST /api/sign", s.sign)
 	private("POST /api/push", s.subscribe)
-}
-
-// allow limits attempts per address, so that a stranger can't lock others out.
-func (s *Server) allow(ip string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	l := s.limit[ip]
-	if l == nil {
-		if len(s.limit) >= 10000 {
-			for k, x := range s.limit {
-				if x.Tokens() >= perAddress {
-					delete(s.limit, k)
-				}
-			}
-			if len(s.limit) >= 10000 {
-				return false
-			}
-		}
-		l = rate.NewLimiter(5, perAddress)
-		s.limit[ip] = l
-	}
-	return l.Allow()
 }
 
 // who resolves the session. The key and its owner are checked again on every
