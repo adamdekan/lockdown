@@ -1,8 +1,8 @@
 # Installers
 
 ```sh
-scripts/release.sh v0.1.0      # programs for all systems, in dist/
-scripts/installers.sh v0.1.0   # deb, rpm, MSI, macOS app and SHA256SUMS
+scripts/release.sh v0.1.1      # programs for all systems, in dist/
+scripts/installers.sh v0.1.1   # deb, rpm, MSI, macOS app and SHA256SUMS
 e2e/packages_test.sh           # installs, updates and removes the Linux packages
 ```
 

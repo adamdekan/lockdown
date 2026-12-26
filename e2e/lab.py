@@ -331,10 +331,8 @@ def desk_password(name):
 def session(ns, display):
     """A small desktop with a window to type into."""
     e = {"DISPLAY": display, "HOME": str(RUN / ns), "XAUTHORITY": str(RUN / ns / "xauth")}
-    sock = pathlib.Path(f"/tmp/.X11-unix/X{display[1:]}")
-    wait(f"display {display}", sock.exists)
-    time.sleep(0.3)
-    sh(["xsetroot", "-solid", "#24425f"], ns=ns, env={**os.environ, **e})
+    # A killed server leaves its socket behind, so only an answer counts.
+    wait(f"display {display}", lambda: sh(["xsetroot", "-solid", "#24425f"], ns=ns, env={**os.environ, **e}, check=False).returncode == 0)
     start(ns + "-wm", ns, ["icewm"], env=e)
     start(ns + "-term", ns, ["xterm", "-geometry", "84x18+70+70", "-fa", "DejaVu Sans Mono", "-fs", "11", "-bg", "#10141b", "-fg", "#dfe6ee", "-title", "Console", "-e", "env", "-i", "TERM=xterm", f"HOME={RUN}/{ns}", "PS1=desk$ ", "sh"], env=e)
 
@@ -369,6 +367,13 @@ def xrdp(name, ip, pw):
     desktop for each user, with clipboard and drives."""
     d = RUN / "xrdp"
     d.mkdir()
+    if pathlib.Path("/dev/fuse").exists():
+        os.chmod("/dev/fuse", 0o666)  # the usual mode, a machine without udev lacks it; for shared folders
+    live = pathlib.Path("/proc/net/unix").read_text()
+    for n in range(40, 46):  # what killed desktops of an earlier lab left behind uses up the numbers
+        for f in (pathlib.Path(f"/tmp/.X11-unix/X{n}"), pathlib.Path(f"/tmp/.X{n}-lock"), *pathlib.Path("/run/xrdp/sockdir").glob(f"xrdp*_{n}")):
+            if f"{f}\n" not in live:
+                f.unlink(missing_ok=True)
     c = RUN / "secret" / name
     sh("useradd -m -s /bin/sh lab-desk")
     sh("chpasswd", input=f"lab-desk:{pw}")
@@ -783,7 +788,7 @@ def up():
 def down():
     for n in list(pids()):
         stop(n)
-    sh("docker rm -f lockdown-lab-control-plane", check=False)
+    sh("docker rm -f -v lockdown-lab-control-plane", check=False)
     time.sleep(0.2)
     for n in ["inet"] + list(INET) + list(SITES) + [h for s in SITES.values() for h in s[2]]:
         sh(f"ip netns del {n}", check=False)

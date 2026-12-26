@@ -321,8 +321,8 @@ class Client:
         self.who, self.d = who, {"alice": ":81", "bob": ":82"}[who]
         if who + "-screen" not in lab.pids():
             start(who + "-screen", who, ["Xvfb", self.d, "-screen", "0", "1300x900x24", "-noreset", "-nolisten", "tcp"])
-            wait("screen", pathlib.Path(f"/tmp/.X11-unix/X{self.d[1:]}").exists)
-        self.name = f"{who}-{typ}"
+            wait("screen", lambda: self.x("xsetroot", "-solid", "black").returncode == 0)
+        self.name, self.res = f"{who}-{typ}", res
         self.log = RUN / "log" / f"{self.name}.log"
         self.log.unlink(missing_ok=True)
         start(self.name, who, [lab.BIN, typ, "--dir", RUN / "node" / who, res, *args], env={"DISPLAY": self.d, "HOME": str(RUN / who)})
@@ -336,7 +336,10 @@ class Client:
         return len({r[i:i + 3] for i in range(0, len(r), 200)})
 
     def ready(self):
-        wait(f"picture of {self.name}", lambda: self.colours() > 5, 12)
+        wait(f"picture of {self.name}", lambda: self.colours() > 5, 20)
+        if "old-pc" in self.res:  # it starts a desktop for each session, the terminal comes last
+            wait("its terminal", lambda: sh("pgrep -u lab-desk xterm", check=False).returncode == 0, 20)
+            time.sleep(1)
         return self
 
     def type(self, text):
@@ -409,18 +412,18 @@ def desktop_checks(ag):
     c = Client("bob", "rdp", "old-pc", "--", f"/drive:mine,{RUN}/bob", "+clipboard").ready()
     (RUN / "bob/from-bob.txt").write_text("a synthetic file")
     c.x("sh", "-c", "printf clip-from-bob | xclip -selection clipboard -i >/dev/null 2>&1")
-    c.type("cd; id -un > who; xclip -selection clipboard -o > clip; cat thinclient_drives/mine/from-bob.txt > file")
+    c.type("cd; id -un > who; xclip -selection clipboard -o > clip; for i in 1 2 3 4 5 6 7 8; do cat thinclient_drives/mine/from-bob.txt > file && break; sleep 1; done")
     check("the older sign-in after TLS: the gateway puts the account in, PAM accepts it", wait("who", lambda: (old / "who").read_text().strip() == "lab-desk", 8))
     check("bob may use the clipboard", wait("clipboard", lambda: (old / "clip").read_text() == "clip-from-bob", 5))
-    check("bob may share a folder", wait("drive", lambda: (old / "file").read_text() == "a synthetic file", 5))
+    check("bob may share a folder", wait("drive", lambda: (old / "file").read_text() == "a synthetic file", 12))
     c.close()
     for f in ("clip", "file", "who"):
         (old / f).unlink(missing_ok=True)
     (RUN / "alice/secret-plan.txt").write_text("a synthetic file")
     c = Client("alice", "rdp", "old-pc", "--", f"/drive:mine,{RUN}/alice", "+clipboard").ready()
     c.x("sh", "-c", "printf clip-from-alice | xclip -selection clipboard -i >/dev/null 2>&1")
-    c.type("cd; timeout 2 xclip -selection clipboard -o > clip; ls thinclient_drives > file; id -un > who")
-    wait("who", (old / "who").exists, 8)
+    c.type("cd; timeout 2 xclip -selection clipboard -o > clip; sleep 4; ls thinclient_drives > file; id -un > who")
+    wait("who", (old / "who").exists, 14)
     check("alice may not: neither clipboard nor folder reach the server", "alice" not in (old / "clip").read_text() and "mine" not in (old / "file").read_text(), (old / "clip").read_text())
     c.close()
 
@@ -749,6 +752,10 @@ def console_checks():
            page("/", "-H", "Host: evil.test"), page("/api/admin/publish", *post)]
     check("the phone page gives strangers nothing: no session, a made-up one, another site, another name, console calls", got == ["401", "401", "403", "401", "421", "405"], got)
     env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/node22/bin", HOME="/root", LAB=str(RUN), BIN=str(BIN), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
+    if app := os.environ.get("LOCKDOWN_PHONE"):
+        env["LOCKDOWN_PHONE"] = app
+    else:
+        print("  skip  the iPhone app's own code: LOCKDOWN_PHONE isn't set, see ios/README.md")
     p = subprocess.Popen([NODE, str(lab.ROOT / "console.mjs"), urls["bob"], urls["alice"], str(shots)], env=env, stdout=subprocess.PIPE, text=True)
     n = 0
     for line in p.stdout:
@@ -756,7 +763,7 @@ def console_checks():
         if ok in ("pass", "FAIL"):
             n += 1
             check(rest.partition("\t")[0], ok == "pass", rest.partition("\t")[2])
-    check("the browser run came to its end", p.wait() == 0 or n > 35, f"{n} steps")
+    check("the browser run came to its end", p.wait() == 0, f"{n} steps")
     for p in ps:
         p.terminate()
 
