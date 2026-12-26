@@ -233,22 +233,22 @@ func dbQuery(ctx context.Context, l *node.Local, res, profile, sql string, maxRo
 	return out, nil
 }
 
-func sshExec(ctx context.Context, l *node.Local, res, login, cmd string) (string, string, int, error) {
+// sshClient opens SSH to a resource and checks the gateway's signed host key.
+func sshClient(ctx context.Context, l *node.Local, res, login string) (*ssh.Client, error) {
 	led, _, err := l.Ledger(ctx)
 	if err != nil {
-		return "", "", 0, err
+		return nil, err
 	}
 	st := led.State()
 	if st.Policy == nil || st.Policy.Resource(res) == nil {
-		return "", "", 0, errors.New("no such resource")
+		return nil, errors.New("no such resource")
 	}
 	r := st.Policy.Resource(res)
 	keys := hostKeys(st, r)
 	c, err := l.Dial(ctx, fmt.Sprintf("%s:%d", r.Name, r.Port))
 	if err != nil {
-		return "", "", 0, err
+		return nil, err
 	}
-	defer c.Close()
 	cc, ch, rq, err := ssh.NewClientConn(c, res, &ssh.ClientConfig{User: login, HostKeyAlgorithms: []string{ssh.KeyAlgoED25519}, Timeout: 20 * time.Second,
 		HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error {
 			for _, h := range keys {
@@ -259,9 +259,17 @@ func sshExec(ctx context.Context, l *node.Local, res, login, cmd string) (string
 			return errors.New("the gateway's host key is not signed by this network")
 		}})
 	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	return ssh.NewClient(cc, ch, rq), nil
+}
+
+func sshExec(ctx context.Context, l *node.Local, res, login, cmd string) (string, string, int, error) {
+	cl, err := sshClient(ctx, l, res, login)
+	if err != nil {
 		return "", "", 0, err
 	}
-	cl := ssh.NewClient(cc, ch, rq)
 	defer cl.Close()
 	s, err := cl.NewSession()
 	if err != nil {

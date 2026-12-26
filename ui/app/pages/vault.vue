@@ -1,0 +1,78 @@
+<script setup lang="ts">
+import type { SecretDecl, SecretInfo } from '~/utils/types'
+
+const { net, now } = useNet()
+const { doc, edit } = useDraft()
+const api = useApi()
+const unlock = useUnlock()
+const toast = useToast()
+const kinds: Record<string, string> = { postgres: 'Database account', 'ssh-ca': 'SSH certificate authority', 'ssh-key': 'SSH key', password: 'Password', token: 'API token' }
+const rows = computed(() => (doc.value.secrets || []).map(d => ({ d, i: net.value.secrets.find(s => s.name === d.name), used: (doc.value.resources || []).filter(r => r.secret === d.name).map(r => r.name) })))
+const can = (d: SecretDecl) => ['postgres', 'ssh-key'].includes(d.kind)
+const store = ref<SecretDecl>(), f = reactive({ username: '', value: '' }), error = ref(''), busy = ref('')
+const shown = ref<{ name: string, fields: Record<string, string>, until: number }>(), bare = ref(false)
+watch(now, (t) => { if (shown.value && t > shown.value.until) shown.value = undefined })
+async function put() {
+  busy.value = 'put'
+  error.value = ''
+  const d = store.value!
+  const fields: Record<string, string> = d.kind === 'token' ? { token: f.value.trim() } : d.kind.startsWith('ssh') ? { private_key: f.value.trimEnd() + '\n' } : { password: f.value, ...(f.username ? { username: f.username } : {}) }
+  try {
+    const r = await api.post<{ version: number, gateways: number }>('admin/secret', { name: d.name, fields })
+    toast.add({ title: `${d.name} stored, version ${r.version}`, description: `${plural(r.gateways, 'gateway')} can open it.`, color: 'success', icon: 'i-lucide-check' })
+    store.value = undefined
+  } catch (e) { error.value = (e as Error).message } finally { busy.value = ''; f.value = '' }
+}
+async function reveal(s: SecretInfo) {
+  busy.value = s.name
+  try { shown.value = { name: s.name, fields: await api.post('secret/reveal', { name: s.name }), until: now.value + 30000 }; bare.value = false } catch (e) { toast.add({ title: 'Not shown', description: (e as Error).message, color: 'error' }) } finally { busy.value = '' }
+}
+async function rotate(s: SecretInfo) {
+  busy.value = s.name
+  try { await api.post('secret/rotate', { name: s.name }); toast.add({ title: s.name + ' was rotated', description: 'The old value no longer works on the target.', color: 'success', icon: 'i-lucide-refresh-cw' }) } catch (e) { toast.add({ title: 'Not rotated', description: (e as Error).message, color: 'error' }) } finally { busy.value = '' }
+}
+const every = (d: SecretDecl) => (d.rotate_every || '').replace(/(\D)0[ms]/g, '$1').replace(/(\D)0[ms]/g, '$1') || 'off'
+const steps = ['off', '1h', '24h', '168h', '720h'], names: Record<string, string> = { off: 'Off', '1h': 'Every hour', '24h': 'Every day', '168h': 'Every week', '720h': 'Every 30 days' }
+const setEvery = (n: string, v: string) => edit((d) => { const s = d.secrets!.find(x => x.name === n)!; if (v === 'off') delete s.rotate_every; else s.rotate_every = v })
+</script>
+
+<template>
+  <div>
+    <PageHead title="Vault" text="Credentials are encrypted for the gateways that use them. No server and no agent can read them.">
+      <UButton v-if="net.admin.present && !net.admin.until" color="neutral" variant="subtle" icon="i-lucide-lock-open" @click="unlock.ask('admin')">Unlock to see versions</UButton>
+    </PageHead>
+    <div class="grid md:grid-cols-2 gap-4">
+      <article v-for="{ d, i, used } in rows" :key="d.name" class="rounded-lg bg-default ring ring-default p-4 lg:p-5" :aria-label="d.name">
+        <div class="flex items-start gap-3"><span class="size-9 rounded-lg bg-elevated grid place-items-center shrink-0"><UIcon :name="d.kind.startsWith('ssh') ? 'i-lucide-key-round' : d.kind === 'postgres' ? 'i-lucide-database' : 'i-lucide-lock-keyhole'" class="size-5" /></span>
+          <div class="flex-1 min-w-0"><h2 class="font-semibold truncate">{{ d.name }}</h2><p class="text-xs text-muted">{{ kinds[d.kind] }}, used by {{ used.join(', ') || 'nothing yet' }}</p></div>
+          <UBadge v-if="!i" variant="subtle">Draft</UBadge>
+          <UBadge v-else-if="net.admin.until" :color="i.versions.length ? 'success' : 'error'" variant="subtle">{{ i.versions.length ? 'Version ' + i.versions[0]!.version : 'No value' }}</UBadge>
+        </div>
+        <dl class="text-sm mt-4 space-y-2">
+          <div class="flex justify-between gap-3"><dt class="text-muted">Gateways that can open it</dt><dd>{{ (net.services[d.gateway] || []).join(', ') || 'none' }}</dd></div>
+          <div v-if="i?.versions.length" class="flex justify-between gap-3"><dt class="text-muted">Last change</dt><dd>{{ ago(i.versions[0]!.created, now) }} by {{ i.versions[0]!.by }}</dd></div>
+          <div v-if="can(d)" class="flex justify-between gap-3 items-center"><dt class="text-muted">Automatic rotation</dt><dd><USelect size="sm" class="w-36" :model-value="every(d)" :items="[...new Set([...steps, every(d)])].map(v => ({ label: names[v] || 'Every ' + v, value: v }))" :aria-label="'Rotation of ' + d.name" @update:model-value="v => setEvery(d.name, String(v))" /></dd></div>
+        </dl>
+        <div v-if="i" class="flex flex-wrap gap-2 mt-4">
+          <UButton v-if="net.admin.present" size="sm" variant="subtle" icon="i-lucide-upload" @click="store = d; f.username = ''; f.value = ''; error = ''">Store value</UButton>
+          <UButton v-if="can(d) && i.rotate !== 'deny'" size="sm" color="neutral" variant="subtle" icon="i-lucide-refresh-cw" :loading="busy === d.name" @click="rotate(i)">Rotate now</UButton>
+          <UButton v-if="i.reveal !== 'deny'" size="sm" color="neutral" variant="ghost" icon="i-lucide-eye" :disabled="!!busy" @click="reveal(i)">Reveal</UButton>
+        </div>
+      </article>
+    </div>
+    <Panel v-if="!rows.length"><Nothing icon="i-lucide-vault" title="No credentials yet" text="Add a resource first. Its credential appears here, ready to take a value." /></Panel>
+
+    <UModal :open="!!store" :title="'Store a value for ' + store?.name" description="It is encrypted on this device before it leaves it." @update:open="v => { if (!v) store = undefined }">
+      <template #body><form v-if="store" id="put" class="space-y-4" autocomplete="off" @submit.prevent="put">
+        <UFormField v-if="['postgres', 'password'].includes(store.kind)" label="User name" name="un" :required="store.kind === 'postgres'"><UInput v-model="f.username" :required="store.kind === 'postgres'" autocomplete="off" /></UFormField>
+        <UFormField v-if="store.kind.startsWith('ssh')" label="Private key" name="val" required description="OpenSSH or PEM format"><UTextarea v-model="f.value" required :rows="6" class="mono" autocomplete="off" /></UFormField>
+        <UFormField v-else :label="store.kind === 'token' ? 'Token' : 'Password'" name="val" required><UInput v-model="f.value" type="password" required autocomplete="new-password" /></UFormField>
+        <p v-if="error" role="alert" class="text-sm text-error">{{ error }}</p>
+      </form></template>
+      <template #footer><UButton color="neutral" variant="ghost" @click="store = undefined">Cancel</UButton><UButton type="submit" form="put" :loading="busy === 'put'">Encrypt and store</UButton></template>
+    </UModal>
+    <UModal :open="!!shown" :title="shown?.name" description="This view is in the audit log. It closes by itself after 30 seconds." @update:open="v => { if (!v) shown = undefined }">
+      <template #body><div v-if="shown" class="space-y-3"><CopyBox v-for="(v, k) in shown.fields" :key="k" :label="String(k).replace('_', ' ')" :text="bare || k === 'username' ? v : '•'.repeat(16)" wrap /><USwitch v-model="bare" label="Show in clear" /><p class="text-sm text-muted num">Closes in {{ Math.max(0, Math.ceil((shown.until - now) / 1000)) }} s. Consider rotating it afterwards.</p></div></template>
+    </UModal>
+  </div>
+</template>

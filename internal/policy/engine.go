@@ -77,6 +77,7 @@ type Verdict struct {
 type Engine struct {
 	Doc *Doc
 	ps  *cedar.PolicySet
+	survey
 }
 
 func Compile(d *Doc) (*Engine, error) {
@@ -247,56 +248,61 @@ func (e *Engine) TargetFor(r *Resource) Target {
 func (e *Engine) RunTests() error {
 	var errs []error
 	for i, t := range e.Doc.Tests {
-		p := Principal{Kind: "human", User: t.As, Tags: t.Tags}
-		if s, ok := strings.CutPrefix(t.As, "agent:"); ok {
-			name, sponsor, ok := strings.Cut(s, "@")
-			if !ok {
-				errs = append(errs, fmt.Errorf("test %d: use agent:name@sponsor", i+1))
-				continue
-			}
-			p = Principal{Kind: "agent", Name: name, User: sponsor, Tags: t.Tags}
-		} else if s, ok := strings.CutPrefix(t.As, "service:"); ok {
-			p = Principal{Kind: "service", Name: s, Tags: t.Tags}
-		}
-		var tgt Target
-		if r := e.Doc.Resource(t.Resource); r != nil {
-			tgt = e.TargetFor(r)
-		} else if s := e.Doc.Secret(t.Resource); s != nil {
-			tgt = Target{Type: "Secret", Name: s.Name, Kind: s.Kind, Tags: s.Tags}
-		} else {
-			errs = append(errs, fmt.Errorf("test %d: unknown resource %q", i+1, t.Resource))
-			continue
-		}
-		f := Facts{Now: time.Now()}
-		for k, v := range t.With {
-			s, _ := v.(string)
-			b, _ := v.(bool)
-			switch k {
-			case "approved":
-				f.Approved = b
-			case "sso":
-				f.SSO = b
-			case "task":
-				f.Task = b
-			case "simple":
-				f.Simple = b
-			case "login":
-				f.Login = s
-			case "command":
-				f.Command = s
-			case "method":
-				f.Method = s
-			case "path":
-				f.Path = s
-			case "tool":
-				f.Tool = s
-			default:
-				errs = append(errs, fmt.Errorf("test %d: unknown fact %q", i+1, k))
-			}
-		}
-		if got := e.Decide(p, t.Action, tgt, f); string(got.Outcome) != t.Expect {
+		if got, err := e.Try(t); err != nil {
+			errs = append(errs, fmt.Errorf("test %d: %w", i+1, err))
+		} else if string(got.Outcome) != t.Expect {
 			errs = append(errs, fmt.Errorf("test %d: %s %s on %s: want %s, got %s %v", i+1, t.As, t.Action, t.Resource, t.Expect, got.Outcome, got.Errors))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// Try decides the case a test describes.
+func (e *Engine) Try(t Test) (Verdict, error) {
+	p := Principal{Kind: "human", User: t.As, Tags: t.Tags}
+	if s, ok := strings.CutPrefix(t.As, "agent:"); ok {
+		name, sponsor, ok := strings.Cut(s, "@")
+		if !ok {
+			return Verdict{}, errors.New("use agent:name@sponsor")
+		}
+		p = Principal{Kind: "agent", Name: name, User: sponsor, Tags: t.Tags}
+	} else if s, ok := strings.CutPrefix(t.As, "service:"); ok {
+		p = Principal{Kind: "service", Name: s, Tags: t.Tags}
+	}
+	var tgt Target
+	if r := e.Doc.Resource(t.Resource); r != nil {
+		tgt = e.TargetFor(r)
+	} else if s := e.Doc.Secret(t.Resource); s != nil {
+		tgt = Target{Type: "Secret", Name: s.Name, Kind: s.Kind, Tags: s.Tags}
+	} else {
+		return Verdict{}, fmt.Errorf("unknown resource %q", t.Resource)
+	}
+	f := Facts{Now: time.Now()}
+	for k, v := range t.With {
+		s, _ := v.(string)
+		b, _ := v.(bool)
+		switch k {
+		case "approved":
+			f.Approved = b
+		case "sso":
+			f.SSO = b
+		case "task":
+			f.Task = b
+		case "simple":
+			f.Simple = b
+		case "login":
+			f.Login = s
+		case "command":
+			f.Command = s
+		case "method":
+			f.Method = s
+		case "path":
+			f.Path = s
+		case "tool":
+			f.Tool = s
+		default:
+			return Verdict{}, fmt.Errorf("unknown fact %q", k)
+		}
+	}
+	return e.Decide(p, t.Action, tgt, f), nil
 }

@@ -7,3 +7,9 @@
 .env*
 __pycache__/
 /quickstart/
+ui/node_modules/
+ui/.nuxt/
+ui/.output/
+ui/dist
+/cmd/lockdown/web/*
+!/cmd/lockdown/web/.keep

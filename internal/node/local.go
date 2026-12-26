@@ -148,6 +148,10 @@ func (n *Node) serveLocal(ctx context.Context) error {
 		}
 		w.Write(b)
 	})
+	m.HandleFunc("GET /seen", func(w http.ResponseWriter, r *http.Request) {
+		v, err := n.Ctl.Seen(r.Context())
+		reply(w, v, err)
+	})
 	m.HandleFunc("GET /control/", func(w http.ResponseWriter, r *http.Request) { // audit and recordings
 		uri := strings.TrimPrefix(r.URL.RequestURI(), "/control")
 		if !strings.HasPrefix(uri, "/v1/audit") && !strings.HasPrefix(uri, "/v1/rec/") {

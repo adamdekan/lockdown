@@ -318,22 +318,27 @@ func (l *Log) compact(sent int64) {
 
 // Verify checks an emitter's complete chain and returns the decoded events.
 func Verify(net string, n *trust.Node, envs []*trust.Envelope) ([]Event, error) {
-	prev := ""
+	return VerifyFrom(net, n, 0, "", envs)
+}
+
+// VerifyFrom continues after event number seq, whose envelope hash is prev.
+func VerifyFrom(net string, n *trust.Node, seq int64, prev string, envs []*trust.Envelope) ([]Event, error) {
 	out := make([]Event, 0, len(envs))
 	for i, e := range envs {
+		at := seq + int64(i) + 1
 		var ev Event
 		if e == nil || e.Kind != Kind || json.Unmarshal(e.Payload, &ev) != nil {
-			return out, fmt.Errorf("event %d is unreadable", i+1)
+			return out, fmt.Errorf("event %d is unreadable", at)
 		}
 		switch {
 		case !e.SignedBy(net, n.SignKey):
-			return out, fmt.Errorf("event %d: signature invalid", i+1)
+			return out, fmt.Errorf("event %d: signature invalid", at)
 		case ev.Emitter != n.ID:
-			return out, fmt.Errorf("event %d: wrong emitter", i+1)
-		case ev.Seq != int64(i+1):
-			return out, fmt.Errorf("event %d is missing (found %d)", i+1, ev.Seq)
+			return out, fmt.Errorf("event %d: wrong emitter", at)
+		case ev.Seq != at:
+			return out, fmt.Errorf("event %d is missing (found %d)", at, ev.Seq)
 		case ev.Prev != prev:
-			return out, fmt.Errorf("event %d: chain broken", i+1)
+			return out, fmt.Errorf("event %d: chain broken", at)
 		}
 		prev = e.Hash()
 		out = append(out, ev)

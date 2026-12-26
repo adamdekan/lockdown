@@ -583,4 +583,5 @@ def main():
     sys.exit(bool(f))
 
 
-main()
+if __name__ == "__main__":
+    main()

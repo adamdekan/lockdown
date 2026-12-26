@@ -286,6 +286,7 @@ cedar: |
   @id("sre-tickets") permit (principal in Group::"sre", action in Action::"http", resource == Resource::"tickets");
   @id("sre-mcp") permit (principal in Group::"sre", action in Action::"mcp", resource == Resource::"tickets-mcp");
   @id("leads-vault") permit (principal in Group::"leads", action in [Action::"reveal", Action::"rotate"], resource is Secret);
+  @id("leads-end-sessions") permit (principal in Group::"leads", action == Action::"session:end", resource is Resource);
   @id("leads-raw") permit (principal in Group::"leads", action == Action::"tcp:connect", resource == Resource::"api-raw");
   @id("ping") permit (principal is User, action == Action::"connect", resource is Host) when {{ context.proto == "icmp" }};
   @id("alice-iperf") permit (principal == User::"alice@acme.test", action == Action::"connect", resource == Host::"bob-pc")

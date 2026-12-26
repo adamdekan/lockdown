@@ -96,8 +96,9 @@ type accessRow struct {
 	Actions  map[string]string `json:"actions"`
 }
 
-// access evaluates the signed policy locally. Rules that depend on details of a
-// call, such as the command or path, are decided by the gateway at that time.
+// access evaluates the signed policy locally. Where rules look at the call
+// itself, such as its command or path, it says "with limits", and the gateway
+// decides at that time.
 func access(st *trust.State, self *trust.Node) []accessRow {
 	var out []accessRow
 	if st.Policy == nil {
@@ -117,13 +118,9 @@ func access(st *trust.State, self *trust.Node) []accessRow {
 			if g := st.Granted(self, r.Name, a, "", time.Now()); g != nil {
 				fa.Approved, fa.Approvals = true, len(g.Approvers)
 			}
-			v := st.Engine.Decide(st.Principal(self), a, st.Engine.TargetFor(r), fa)
-			s := string(v.Outcome)
-			if len(v.Needs) > 0 {
-				s = "needs " + strings.Join(v.Needs, " and ")
-			}
-			row.Actions[a] = s
-			any = any || v.Outcome != policy.Deny
+			x := survey(st.Engine, st.Principal(self), r.Name, a, fa.Login, st.Engine.TargetFor(r), fa)
+			row.Actions[a] = x.text()
+			any = any || x.Outcome != string(policy.Deny)
 		}
 		if any {
 			out = append(out, row)
@@ -196,6 +193,10 @@ type requestRow struct {
 	Created   time.Time `json:"created"`
 	Window    string    `json:"window"`
 	State     string    `json:"state"`
+	Have      int       `json:"have"`
+	Need      int       `json:"need"`
+	By        []string  `json:"by,omitempty"`
+	Until     time.Time `json:"until,omitzero"`
 	Exact     bool      `json:"exact"`
 	Summary   string    `json:"summary,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
@@ -208,14 +209,23 @@ func requestRows(ctx context.Context, l *node.Local, st *trust.State, self *trus
 		n := st.Nodes[r.Node]
 		row := requestRow{ID: id, Who: st.Principal(n).String(), User: n.User, Resource: r.Resource, Action: r.Action, Created: r.Created,
 			Window: r.Window.String(), State: "waiting", Exact: r.Op != "", CanDecide: st.ApproverOK(r, self) == nil}
+		if res := st.Policy.Resource(r.Resource); res != nil {
+			row.Need = res.Approval.Count
+		}
 		for _, a := range st.Approvals[id] {
+			if ap := st.Nodes[a.Node]; ap != nil {
+				row.By = append(row.By, ap.User)
+			}
 			if !a.Approve {
 				row.State = "denied"
 				break
 			}
+			row.Have++
 			row.State = "approved"
-			if st.Granted(n, r.Resource, r.Action, r.Op, time.Now()) == nil {
+			if g := st.Granted(n, r.Resource, r.Action, r.Op, time.Now()); g == nil {
 				row.State = "approved, expired or incomplete"
+			} else {
+				row.Until = g.Until
 			}
 		}
 		if b, err := l.Raw(ctx, "POST", "/open", r.Sealed); err == nil {
@@ -405,8 +415,6 @@ func cmdKill(ctx context.Context, args []string) error {
 	return nil
 }
 
-// cmdLogin runs the OIDC code flow with PKCE. The nonce commits to this
-// device's key, which is what gateways check.
 func revoke(ctx context.Context, l *node.Local, kind, target, reason string, key func() (*trust.Key, error)) error {
 	led, _, err := l.Ledger(ctx)
 	if err != nil {
@@ -436,38 +444,50 @@ func cmdLogin(ctx context.Context, args []string) error {
 	if err := f.parse(args); err != nil {
 		return err
 	}
-	l := node.NewLocal(*dir)
-	led, self, err := l.Ledger(ctx)
+	u, wait, err := startLogin(ctx, node.NewLocal(*dir), *port)
 	if err != nil {
 		return err
 	}
+	fmt.Println("Open this address to sign in:")
+	fmt.Println(u)
+	user, err := wait()
+	if err == nil {
+		fmt.Println("signed in as", user)
+	}
+	return err
+}
+
+// startLogin begins the OIDC code flow with PKCE and returns the address to
+// open. The nonce commits to this device's key, which is what gateways check.
+func startLogin(ctx context.Context, l *node.Local, port int) (string, func() (string, error), error) {
+	led, self, err := l.Ledger(ctx)
+	if err != nil {
+		return "", nil, err
+	}
 	st := led.State()
 	if st.Policy == nil || st.Policy.OIDC == nil {
-		return errors.New("this network has no single sign-on configured")
+		return "", nil, errors.New("this network has no single sign-on configured")
 	}
 	o := st.Policy.OIDC
 	hc, err := gateway.OIDCClient(o)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	octx := oidc.ClientContext(ctx, hc)
 	p, err := oidc.NewProvider(octx, o.Issuer)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(*port))
+	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
 	if err != nil {
-		return err
+		return "", nil, err
 	}
-	defer ln.Close()
 	cfg := oauth2.Config{ClientID: o.ClientID, Endpoint: p.Endpoint(), Scopes: []string{"openid", "email", "profile"},
 		RedirectURL: fmt.Sprintf("http://127.0.0.1:%d/callback", ln.Addr().(*net.TCPAddr).Port)}
 	b := make([]byte, 24)
 	rand.Read(b)
 	state, ver := base64.RawURLEncoding.EncodeToString(b), oauth2.GenerateVerifier()
 	u := cfg.AuthCodeURL(state, oidc.Nonce(trust.SSONonce(st.Net, self.SignKey)), oauth2.S256ChallengeOption(ver), oauth2.SetAuthURLParam("prompt", "login"))
-	fmt.Println("Open this address to sign in:")
-	fmt.Println(u)
 	done := make(chan error, 1)
 	s := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/callback" || r.URL.Query().Get("state") != state {
@@ -489,7 +509,7 @@ func cmdLogin(ctx context.Context, args []string) error {
 			return l.Call(ctx, "POST", "/sign/sso", map[string]string{"id_token": raw}, nil)
 		}()
 		if err != nil {
-			http.Error(w, "sign-in failed, see the terminal", http.StatusForbidden)
+			http.Error(w, "sign-in failed, it was not accepted", http.StatusForbidden)
 		} else {
 			io.WriteString(w, "Signed in. You can close this window.\n")
 		}
@@ -499,19 +519,18 @@ func cmdLogin(ctx context.Context, args []string) error {
 		}
 	})}
 	go s.Serve(ln)
-	select {
-	case err = <-done:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(5 * time.Minute):
-		return errors.New("timed out")
-	}
-	time.Sleep(200 * time.Millisecond)
-	s.Close()
-	if err == nil {
-		fmt.Println("signed in as", self.User)
-	}
-	return err
+	return u, func() (string, error) {
+		defer s.Close()
+		select {
+		case err := <-done:
+			time.Sleep(200 * time.Millisecond) // lets the browser get its answer
+			return self.User, err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(5 * time.Minute):
+			return "", errors.New("timed out")
+		}
+	}, nil
 }
 
 func self() string {
@@ -758,26 +777,16 @@ func cmdSecret(ctx context.Context, args []string) error {
 		return errors.New("no such secret")
 	}
 	body, _ := json.Marshal(map[string]string{"name": name})
-	err = errors.New("no gateway is available")
-	for _, g := range st.Gateways(st.Policy.Secret(name).Gateway) {
-		c, cancel := context.WithTimeout(ctx, 60*time.Second)
-		var b []byte
-		b, err = gatewayCall(c, l, st, g, "POST", "/v1/secret/"+op, string(body))
-		cancel()
-		var no *refused
-		if errors.As(err, &no) {
-			return err
-		}
-		if err == nil {
-			if *field != "" {
-				var m map[string]string
-				json.Unmarshal(b, &m)
-				fmt.Println(m[*field])
-				return nil
-			}
-			fmt.Println(strings.TrimSpace(string(b)))
-			return nil
-		}
+	b, err := anyGateway(ctx, l, st, st.Policy.Secret(name).Gateway, "/v1/secret/"+op, string(body))
+	if err != nil {
+		return err
 	}
-	return err
+	if *field != "" {
+		var m map[string]string
+		json.Unmarshal(b, &m)
+		fmt.Println(m[*field])
+		return nil
+	}
+	fmt.Println(strings.TrimSpace(string(b)))
+	return nil
 }

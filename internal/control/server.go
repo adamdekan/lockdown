@@ -39,13 +39,14 @@ type Server struct {
 	changed  chan struct{}
 	nonces   map[string]time.Time
 	fails    map[string]*rate.Limiter
+	seen     map[string]time.Time // last request of each node
 	Requests atomic.Int64
 	Denied   atomic.Int64
 }
 
 func NewServer(net string, st *store.Store, log *slog.Logger) *Server {
 	return &Server{Net: net, Store: st, Ledger: trust.NewLedger(net), Log: log, changed: make(chan struct{}),
-		nonces: map[string]time.Time{}, fails: map[string]*rate.Limiter{}}
+		nonces: map[string]time.Time{}, fails: map[string]*rate.Limiter{}, seen: map[string]time.Time{}}
 }
 
 // catchUp folds everything other servers or requests have stored.
@@ -198,6 +199,9 @@ func (s *Server) authenticate(r *http.Request, body []byte) (*Caller, error) {
 		return nil, errors.New("replayed request")
 	}
 	s.nonces[key+nonce] = time.Now()
+	if c.Node != nil {
+		s.seen[c.Node.ID] = time.Now()
+	}
 	return c, nil
 }
 
@@ -279,6 +283,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /v1/claim", s.wrap(s.claim))
 	m.HandleFunc("POST /v1/audit", s.wrap(s.auditPost))
 	m.HandleFunc("GET /v1/audit", s.wrap(s.auditGet))
+	m.HandleFunc("GET /v1/seen", s.wrap(s.seenGet))
 	m.HandleFunc("GET /v1/audit/heads", s.wrap(s.auditHeads))
 	m.HandleFunc("PUT /v1/rec/{id}/{n}", s.wrap(s.recPut))
 	m.HandleFunc("GET /v1/rec/{id}/{n}", s.wrap(s.recGet))
@@ -490,6 +495,26 @@ func (s *Server) auditGet(ctx context.Context, c *Caller, r *http.Request, _ []b
 	out := make([]json.RawMessage, len(recs))
 	for i := range recs {
 		out[i] = recs[i].Data
+	}
+	return out, 0, nil
+}
+
+// seenGet tells people and admins how many seconds ago each node last talked to
+// this server. It is a hint for screens. Nothing is decided on it.
+func (s *Server) seenGet(_ context.Context, c *Caller, _ *http.Request, _ []byte) (any, int, error) {
+	if !c.Admin && (c.Node == nil || c.Node.Kind != "human") {
+		return forbidden("people and admins only")
+	}
+	out := map[string]int64{}
+	st := s.Ledger.State()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, t := range s.seen {
+		if st.LiveNode(id) == nil {
+			delete(s.seen, id)
+			continue
+		}
+		out[id] = int64(time.Since(t).Seconds())
 	}
 	return out, 0, nil
 }

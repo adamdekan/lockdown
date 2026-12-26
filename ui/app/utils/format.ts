@@ -1,0 +1,93 @@
+export function ago(t?: string, now = Date.now()) {
+  if (!t) return ''
+  const s = Math.round((now - Date.parse(t)) / 1000)
+  if (s < 0) return left(t, now)
+  if (s < 45) return 'just now'
+  if (s < 3600) return Math.max(1, Math.round(s / 60)) + ' min ago'
+  if (s < 86400) return Math.round(s / 3600) + ' h ago'
+  if (s < 86400 * 14) return Math.round(s / 86400) + ' d ago'
+  return day(t)
+}
+export function left(t?: string, now = Date.now()) {
+  if (!t) return ''
+  const s = Math.round((Date.parse(t) - now) / 1000)
+  if (s <= 0) return 'ended'
+  if (s < 60) return s + ' s left'
+  if (s < 3600) return Math.floor(s / 60) + ' min left'
+  if (s < 86400) return Math.floor(s / 3600) + ' h ' + Math.floor(s % 3600 / 60) + ' min left'
+  return Math.floor(s / 86400) + ' days left'
+}
+export const day = (t: string) => new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+export const stamp = (t: string) => new Date(t).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+export const clock = (t: string) => new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+export function span(a: string, b?: string, now = Date.now()) {
+  const s = Math.max(0, ((b ? Date.parse(b) : now) - Date.parse(a)) / 1000)
+  if (s < 1) return Math.round(s * 1000) + ' ms'
+  if (s < 60) return (s < 10 ? s.toFixed(1) : Math.round(s)) + ' s'
+  if (s < 3600) return Math.floor(s / 60) + ' min ' + Math.round(s % 60) + ' s'
+  return Math.floor(s / 3600) + ' h ' + Math.floor(s % 3600 / 60) + ' min'
+}
+export function bytes(n = 0) {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']
+  let i = 0
+  while (n >= 1000 && i < 4) { n /= 1000; i++ }
+  return (i && n < 10 ? n.toFixed(1) : Math.round(n)) + ' ' + u[i]
+}
+export const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`
+
+export const kindIcon: Record<string, string> = {
+  human: 'i-lucide-laptop', agent: 'i-lucide-bot', gateway: 'i-lucide-shield', service: 'i-lucide-server', relay: 'i-lucide-radio-tower',
+  ssh: 'i-lucide-square-terminal', postgres: 'i-lucide-database', http: 'i-lucide-globe', mcp: 'i-lucide-plug', tcp: 'i-lucide-cable'
+}
+export const kindName: Record<string, string> = {
+  human: 'Person', agent: 'AI agent', gateway: 'Gateway', service: 'Service', relay: 'Relay',
+  ssh: 'SSH', postgres: 'PostgreSQL', http: 'HTTP API', mcp: 'MCP server', tcp: 'TCP'
+}
+const actions: Record<string, string> = {
+  'ssh:shell': 'Shell', 'ssh:exec': 'Run commands', 'ssh:sftp': 'File transfer', 'http:read': 'Read', 'http:write': 'Write',
+  'mcp:list': 'List tools', 'mcp:call': 'Call tools', 'mcp:read': 'Read resources', 'tcp:connect': 'Connect', 'session:end': 'End sessions',
+  reveal: 'Reveal secret', rotate: 'Rotate secret', connect: 'Connect'
+}
+export const actionName = (a: string) => actions[a] || (a.startsWith('db:') ? 'Database: ' + a.slice(3) : a)
+export const actionsOf = (r: { type: string, profiles?: Record<string, unknown> }): string[] => ({
+  ssh: ['ssh:shell', 'ssh:exec', 'ssh:sftp'], postgres: Object.keys(r.profiles || {}).sort().map(p => 'db:' + p),
+  http: ['http:read', 'http:write'], mcp: ['mcp:list', 'mcp:call', 'mcp:read'], tcp: ['tcp:connect']
+}[r.type] || [])
+
+type Color = 'success' | 'warning' | 'error' | 'neutral' | 'primary' | 'info'
+export const outcomeColor = (o = ''): Color => o.startsWith('allow') || o === 'allow' || o === 'ok' ? 'success' : o === 'deny' || o === 'error' ? 'error' : o ? 'warning' : 'neutral'
+export const outcomeText = (o = ''): string => o.endsWith(', with limits') ? outcomeText(o.slice(0, -13)) + ', with limits' : ({ allow: 'Allowed', deny: 'Denied', approval: 'Needs approval', sso: 'Needs sign-on', task: 'Needs a task', ok: 'Done', error: 'Failed' }[o] ||
+  o.replace('needs ', 'Needs ').replace('sso', 'sign-on').replace('task', 'a task'))
+
+export async function copy(text: string) {
+  try { await navigator.clipboard.writeText(text) } catch {
+    const t = document.createElement('textarea')
+    t.value = text
+    document.body.append(t)
+    t.select()
+    document.execCommand('copy')
+    t.remove()
+  }
+}
+export function download(name: string, body: BlobPart, type = 'application/octet-stream') {
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(new Blob([body], { type }))
+  a.download = name
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000)
+}
+
+const events: Record<string, string> = {
+  'session.request': 'Asked for', 'session.start': 'Session opened', 'session.end': 'Session closed', 'session.terminate': 'Session cut', 'http.request': 'API call', 'http.response': 'API answer',
+  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', flow: 'Connection'
+}
+export function eventText(e: { type: string, action?: string, resource?: string }) {
+  const on = e.resource ? ' ' + (e.type === 'flow' ? 'to ' : e.type.startsWith('secret') ? '' : 'on ') + e.resource : ''
+  if (e.type === 'session.request') return actionName(e.action || '') + on
+  if (e.type === 'flow') return `Connection ${e.action || ''}${on}`
+  if (e.type === 'http.request') return actionName(e.action || '') + ' call' + on
+  return (events[e.type] || e.type) + on
+}
+export const eventName = (t: string) => events[t] || t
+// Go prints 30 minutes as 30m0s and 8 hours as 8h0m0s.
+export const dur = (d: string) => d.replace(/(?<=[hm])0s$/, '').replace(/(?<=h)0m$/, '')

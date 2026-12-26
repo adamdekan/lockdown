@@ -197,6 +197,36 @@ func (c *Client) AuditHeads(ctx context.Context) (out map[string]int64, err erro
 	return out, c.call(ctx, "GET", "/v1/audit/heads", nil, &out)
 }
 
+// Seen asks every control server when it last heard from each node, and keeps
+// the most recent answer.
+func (c *Client) Seen(ctx context.Context) (map[string]time.Time, error) {
+	out := map[string]time.Time{}
+	var last error
+	ok := false
+	for i := range c.URLs() {
+		u, hc := c.pick(i)
+		b, err := c.once(ctx, hc, u, "GET", "/v1/seen", nil)
+		var m map[string]int64
+		if err == nil {
+			err = json.Unmarshal(b, &m)
+		}
+		if err != nil {
+			last = err
+			continue
+		}
+		ok = true
+		for id, ago := range m {
+			if t := time.Now().Add(-time.Duration(ago) * time.Second); t.After(out[id]) {
+				out[id] = t
+			}
+		}
+	}
+	if !ok {
+		return nil, last
+	}
+	return out, nil
+}
+
 func (c *Client) PutChunk(ctx context.Context, id string, n int64, b []byte) error {
 	_, err := c.Do(ctx, "PUT", fmt.Sprintf("/v1/rec/%s/%d", id, n), b)
 	return err

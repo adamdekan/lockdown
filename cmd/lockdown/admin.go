@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/netip"
 	"net/url"
 	"os"
@@ -151,19 +152,24 @@ type adminCtx struct {
 	cl   *control.Client
 	led  *trust.Ledger
 	st   *trust.State
+	rev  int64
 }
 
 func openAdmin(ctx context.Context, dir, passFile string) (*adminCtx, error) {
+	pw, err := passphrase(passFile, "Admin passphrase", false)
+	if err != nil {
+		return nil, err
+	}
+	return unlockAdmin(ctx, dir, pw)
+}
+
+func unlockAdmin(ctx context.Context, dir, pw string) (*adminCtx, error) {
 	a := &adminCtx{}
 	b, err := os.ReadFile(filepath.Join(dir, "admin.json"))
 	if err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(b, &a.file); err != nil {
-		return nil, err
-	}
-	pw, err := passphrase(passFile, "Admin passphrase", false)
-	if err != nil {
 		return nil, err
 	}
 	b, err = trust.UnlockFile(filepath.Join(dir, "admin.key"), pw)
@@ -183,11 +189,21 @@ func openAdmin(ctx context.Context, dir, passFile string) (*adminCtx, error) {
 	if a.cl, err = control.NewClient(a.file.Net, a.key, a.file.Control); err != nil {
 		return nil, err
 	}
-	if a.led, err = a.cl.Pull(ctx); err != nil {
-		return nil, err
+	a.led = trust.NewLedger(a.file.Net)
+	return a, a.refresh(ctx)
+}
+
+// refresh fetches what is new since the last call.
+func (a *adminCtx) refresh(ctx context.Context) error {
+	rev, _, err := a.cl.SyncOnce(ctx, a.led, a.rev, 0, slog.New(slog.DiscardHandler))
+	if err != nil {
+		return err
 	}
-	a.st = a.led.State()
-	return a, nil
+	a.rev, a.st = rev, a.led.State()
+	if a.st.Authority == nil {
+		return errors.New("the server did not return a valid genesis for this network")
+	}
+	return nil
 }
 
 func (a *adminCtx) put(ctx context.Context, kind string, v any) error {
@@ -265,21 +281,12 @@ func cmdAdmin(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		d.Epoch = 1
-		for _, it := range a.led.All(trust.KPolicy) {
-			if p, err := policy.ParseJSON(it.Env.Payload); err == nil && p.Epoch >= d.Epoch {
-				d.Epoch = p.Epoch + 1
-			}
-		}
-		d.Created = time.Now().UTC()
-		if err := d.AssignVIPs(st.Policy, func(s string) netip.Addr { return trust.VIP6(st.Net, s) }); err != nil {
+		need, err := a.applyPolicy(ctx, d)
+		if err != nil {
 			return err
 		}
-		if err := a.put(ctx, trust.KPolicy, d); err != nil {
-			return err
-		}
-		if st.Authority.Threshold > 1 {
-			fmt.Printf("policy %d proposed, %d more admin(s) must run: lockdown admin cosign policy %010d\n", d.Epoch, st.Authority.Threshold-1, d.Epoch)
+		if need > 0 {
+			fmt.Printf("policy %d proposed, %d more admin(s) must run: lockdown admin cosign policy %010d\n", d.Epoch, need, d.Epoch)
 			return nil
 		}
 		fmt.Printf("policy %d is in force\n", d.Epoch)
@@ -300,30 +307,25 @@ func cmdAdmin(ctx context.Context, args []string) error {
 				return errors.New("not signed")
 			}
 		}
-		it.Env.AddSig(st.Net, a.key)
-		_, err := a.cl.Put(ctx, it.Env)
+		n, err := a.cosign(ctx, it)
 		if err == nil {
-			fmt.Printf("signed, %d of %d\n", it.Env.CountSigners(st.Net, st.Authority.Keys()), st.Authority.Threshold)
+			fmt.Printf("signed, %d of %d\n", n, st.Authority.Threshold)
 		}
 		return err
 	case "invite":
-		return a.invite(ctx, *kind, *user, *name, *tags, *uses, *valid, *ttl)
-	case "revoke":
-		k, target := f.arg(0), f.arg(1)
-		if k == "node" {
-			if n := st.ByName(target); n != nil {
-				target = n.ID
-			}
-			if st.Nodes[target] == nil {
-				return errors.New("no such node")
-			}
-		} else if !slices.Contains([]string{"user", "agent", "delegation", "task"}, k) || target == "" {
-			return errors.New("usage: lockdown admin revoke node|user|agent|delegation|task NAME")
-		}
-		if err := a.put(ctx, trust.KRevoke, trust.Revocation{ID: trust.NewID(), Kind: k, Target: target, Reason: *reason, At: time.Now()}); err != nil {
+		t, id, err := a.invite(ctx, *kind, *user, *name, strings.Split(*tags, ","), *uses, *valid, *ttl)
+		if err != nil {
 			return err
 		}
-		fmt.Printf("%s %s revoked\n", k, f.arg(1))
+		fmt.Println(t)
+		if (*kind == "gateway" || *kind == "relay") && st.Authority.Threshold > 1 {
+			fmt.Fprintf(os.Stderr, "%d more admin(s) must run: lockdown admin cosign delegation %s\n", st.Authority.Threshold-1, id)
+		}
+	case "revoke":
+		if err := a.revoke(ctx, f.arg(0), f.arg(1), *reason); err != nil {
+			return err
+		}
+		fmt.Printf("%s %s revoked\n", f.arg(0), f.arg(1))
 	case "secret":
 		return a.secret(ctx, f, *fields, *username, *valFile)
 	case "nodes":
@@ -343,34 +345,19 @@ func cmdAdmin(ctx context.Context, args []string) error {
 			fmt.Println("problem:", p)
 		}
 	case "authority":
-		n := *st.Authority
-		n.Epoch, n.Prev, n.Created, n.Nonce = n.Epoch+1, st.AuthHash, time.Now().UTC(), ""
-		n.Admins = slices.Clone(n.Admins)
+		var x *trust.Admin
 		if *add != "" {
 			b, err := os.ReadFile(*add)
 			if err != nil {
 				return err
 			}
-			var x trust.Admin
-			if err := json.Unmarshal(b, &x); err != nil {
+			x = &trust.Admin{}
+			if err := json.Unmarshal(b, x); err != nil {
 				return err
 			}
-			n.Admins = append(n.Admins, x)
 		}
-		if *remove != "" {
-			n.Admins = slices.DeleteFunc(n.Admins, func(x trust.Admin) bool { return x.Name == *remove })
-		}
-		if *threshold > 0 {
-			n.Threshold = *threshold
-		}
-		if n.Threshold < 1 || n.Threshold > len(n.Admins) {
-			return errors.New("the threshold does not fit the number of admins")
-		}
-		if weak := underSigned(a.led, st, &n); len(weak) > 0 && !*force {
-			return fmt.Errorf("this change would cut off the network, because these don't carry %d signature(s) of the new admins yet: %s\nadd the admin first, let every admin run: lockdown admin resign, then change the threshold or remove an admin (--force overrides)",
-				n.Threshold, strings.Join(weak, ", "))
-		}
-		if err := a.put(ctx, trust.KAuthority, n); err != nil {
+		n, err := a.changeAuthority(ctx, x, *remove, *threshold, *force)
+		if err != nil {
 			return err
 		}
 		fmt.Printf("authority %d submitted: %d admins, %d must sign\n", n.Epoch, len(n.Admins), n.Threshold)
@@ -378,25 +365,14 @@ func cmdAdmin(ctx context.Context, args []string) error {
 			fmt.Printf("%d more admin(s) must run: lockdown admin cosign authority %010d\n", st.Authority.Threshold-1, n.Epoch)
 		}
 	case "resign":
-		c := 0
-		for _, k := range []string{trust.KDelegation, trust.KPolicy} {
-			for _, it := range a.led.All(k) {
-				if k == trust.KPolicy && it.Env.Hash() != st.PolicyHash {
-					continue
-				}
-				signedByCurrent := it.Env.CountSigners(st.Net, append(slices.Clone(st.EverAdmin), a.key.Public()))
-				if signedByCurrent == 0 || it.Env.SignedBy(st.Net, a.key.Public()) {
-					continue
-				}
-				it.Env.AddSig(st.Net, a.key)
-				if _, err := a.cl.Put(ctx, it.Env); err != nil {
-					return err
-				}
-				fmt.Printf("signed %s %s\n", k, it.ID)
-				c++
-			}
+		done, err := a.resign(ctx)
+		for _, x := range done {
+			fmt.Println("signed", x)
 		}
-		fmt.Printf("%d statements signed\n", c)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%d statements signed\n", len(done))
 	case "backup":
 		if err := a.led.Save(f.arg(0)); err != nil {
 			return err
@@ -408,6 +384,91 @@ func cmdAdmin(ctx context.Context, args []string) error {
 		return fmt.Errorf("unknown admin command %q", sub)
 	}
 	return nil
+}
+
+// applyPolicy signs d as the next epoch and returns how many more admins must
+// sign before it is in force.
+func (a *adminCtx) applyPolicy(ctx context.Context, d *policy.Doc) (int, error) {
+	d.Epoch = 1
+	for _, it := range a.led.All(trust.KPolicy) {
+		if p, err := policy.ParseJSON(it.Env.Payload); err == nil && p.Epoch >= d.Epoch {
+			d.Epoch = p.Epoch + 1
+		}
+	}
+	d.Created = time.Now().UTC()
+	if err := d.AssignVIPs(a.st.Policy, func(s string) netip.Addr { return trust.VIP6(a.st.Net, s) }); err != nil {
+		return 0, err
+	}
+	return a.st.Authority.Threshold - 1, a.put(ctx, trust.KPolicy, d)
+}
+
+// cosign adds this admin's signature and returns how many there are now.
+func (a *adminCtx) cosign(ctx context.Context, it *trust.Item) (int, error) {
+	it.Env.AddSig(a.st.Net, a.key)
+	_, err := a.cl.Put(ctx, it.Env)
+	return it.Env.CountSigners(a.st.Net, a.st.Authority.Keys()), err
+}
+
+func (a *adminCtx) revoke(ctx context.Context, kind, target, reason string) error {
+	if kind == "node" {
+		if n := a.st.ByName(target); n != nil {
+			target = n.ID
+		}
+		if a.st.Nodes[target] == nil {
+			return errors.New("no such node")
+		}
+	} else if !slices.Contains([]string{"user", "agent", "delegation", "task"}, kind) || target == "" {
+		return errors.New("usage: lockdown admin revoke node|user|agent|delegation|task NAME")
+	}
+	return a.put(ctx, trust.KRevoke, trust.Revocation{ID: trust.NewID(), Kind: kind, Target: target, Reason: reason, At: time.Now()})
+}
+
+func (a *adminCtx) changeAuthority(ctx context.Context, add *trust.Admin, remove string, threshold int, force bool) (*trust.Authority, error) {
+	n := *a.st.Authority
+	n.Epoch, n.Prev, n.Created, n.Nonce = n.Epoch+1, a.st.AuthHash, time.Now().UTC(), ""
+	n.Admins = slices.Clone(n.Admins)
+	if add != nil {
+		if _, err := age.ParseHybridRecipient(add.Recipient); err != nil || add.Name == "" {
+			return nil, errors.New("this is not the admin.pub file of a new admin")
+		}
+		n.Admins = append(n.Admins, *add)
+	}
+	if remove != "" {
+		n.Admins = slices.DeleteFunc(n.Admins, func(x trust.Admin) bool { return x.Name == remove })
+	}
+	if threshold > 0 {
+		n.Threshold = threshold
+	}
+	if n.Threshold < 1 || n.Threshold > len(n.Admins) {
+		return nil, errors.New("the threshold does not fit the number of admins")
+	}
+	if weak := underSigned(a.led, a.st, &n); len(weak) > 0 && !force {
+		return nil, fmt.Errorf("this change would cut off the network, because these don't carry %d signature(s) of the new admins yet: %s\nadd the admin first, let every admin run: lockdown admin resign, then change the threshold or remove an admin (--force overrides)",
+			n.Threshold, strings.Join(weak, ", "))
+	}
+	return &n, a.put(ctx, trust.KAuthority, n)
+}
+
+// resign adds this admin's signature to everything the current admins rely on.
+func (a *adminCtx) resign(ctx context.Context) (done []string, err error) {
+	st := a.st
+	for _, k := range []string{trust.KDelegation, trust.KPolicy} {
+		for _, it := range a.led.All(k) {
+			if k == trust.KPolicy && it.Env.Hash() != st.PolicyHash {
+				continue
+			}
+			signedByCurrent := it.Env.CountSigners(st.Net, append(slices.Clone(st.EverAdmin), a.key.Public()))
+			if signedByCurrent == 0 || it.Env.SignedBy(st.Net, a.key.Public()) {
+				continue
+			}
+			it.Env.AddSig(st.Net, a.key)
+			if _, err := a.cl.Put(ctx, it.Env); err != nil {
+				return done, err
+			}
+			done = append(done, k+" "+it.ID)
+		}
+	}
+	return done, nil
 }
 
 // underSigned lists what would lose its quorum under a new authority.
@@ -443,6 +504,13 @@ func loadPolicy(path string) (*policy.Doc, error) {
 	if err != nil {
 		return nil, err
 	}
+	_, err = checkPolicy(d)
+	return d, err
+}
+
+// checkPolicy fills defaults and runs every check a policy must pass before it
+// can be signed. The engine is returned as soon as the rules compile.
+func checkPolicy(d *policy.Doc) (*policy.Engine, error) {
 	if err := d.Normalize(); err != nil {
 		return nil, err
 	}
@@ -455,18 +523,18 @@ func loadPolicy(path string) (*policy.Doc, error) {
 	if err != nil {
 		return nil, err
 	}
-	return d, en.RunTests()
+	return en, en.RunTests()
 }
 
-func (a *adminCtx) invite(ctx context.Context, kind, user, name, tags string, uses int, valid, ttl time.Duration) error {
+func (a *adminCtx) invite(ctx context.Context, kind, user, name string, tags []string, uses int, valid, ttl time.Duration) (token, id string, err error) {
 	if !slices.Contains([]string{"human", "agent", "service", "gateway", "relay"}, kind) {
-		return errors.New("--kind must be human, agent, service, gateway or relay")
+		return "", "", errors.New("--kind must be human, agent, service, gateway or relay")
 	}
 	if (kind == "human" || kind == "agent") && !strings.Contains(user, "@") {
-		return errors.New("--user is required: the person, or the human who answers for the agent")
+		return "", "", errors.New("--user is required: the person, or the human who answers for the agent")
 	}
 	if kind == "agent" && name == "" {
-		return errors.New("--name is required for agents")
+		return "", "", errors.New("--name is required for agents")
 	}
 	if ttl == 0 {
 		ttl = 180 * 24 * time.Hour
@@ -475,12 +543,12 @@ func (a *adminCtx) invite(ctx context.Context, kind, user, name, tags string, us
 		}
 	}
 	var tl []string
-	for _, t := range strings.Split(tags, ",") {
+	for _, t := range tags {
 		if t == "" {
 			continue
 		}
 		if !policy.ValidTag(t) {
-			return fmt.Errorf("bad tag %q", t)
+			return "", "", fmt.Errorf("bad tag %q", t)
 		}
 		tl = append(tl, t)
 	}
@@ -489,18 +557,14 @@ func (a *adminCtx) invite(ctx context.Context, kind, user, name, tags string, us
 	d := trust.Delegation{ID: kind[:1] + "-" + trust.NewID(), Key: k.Public(), Kind: kind, User: strings.ToLower(user), Name: name, Tags: tl,
 		MaxUses: uses, NodeTTL: ttl, NotBefore: now, NotAfter: now.Add(valid)}
 	if err := a.put(ctx, trust.KDelegation, d); err != nil {
-		return err
+		return "", "", err
 	}
 	ctl := a.file.Control
 	if a.st.Policy != nil && len(a.st.Policy.Control) > 0 {
 		ctl = a.st.Policy.Control
 	}
 	t := node.Token{Net: a.st.Net, Control: ctl, Delegation: d.ID, Seed: k.Seed()}
-	fmt.Println(t.String())
-	if (kind == "gateway" || kind == "relay") && a.st.Authority.Threshold > 1 {
-		fmt.Fprintf(os.Stderr, "%d more admin(s) must run: lockdown admin cosign delegation %s\n", a.st.Authority.Threshold-1, d.ID)
-	}
-	return nil
+	return t.String(), d.ID, nil
 }
 
 func readValue(path string) (string, error) {
@@ -522,9 +586,6 @@ func (a *adminCtx) secret(ctx context.Context, f *flags, fields, username, valFi
 	d := a.st.Policy.Secret(name)
 	if d == nil {
 		return fmt.Errorf("secret %q is not declared in the policy", name)
-	}
-	if len(a.st.Gateways(d.Gateway)) == 0 {
-		return fmt.Errorf("no gateway with %s has joined yet, nobody could use the secret", d.Gateway)
 	}
 	m := map[string]string{}
 	if fields != "" {
@@ -552,24 +613,36 @@ func (a *adminCtx) secret(ctx context.Context, f *flags, fields, username, valFi
 			m["username"] = username
 		}
 	}
+	v, n, err := a.putSecret(ctx, d, m)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s version %d stored, readable by %d gateway(s) and the recovery keys only\n", name, v, n)
+	return nil
+}
+
+// putSecret stores a new version and returns its number and how many gateways
+// can read it.
+func (a *adminCtx) putSecret(ctx context.Context, d *policy.Secret, m map[string]string) (int64, int, error) {
+	gws := len(a.st.Gateways(d.Gateway))
+	if gws == 0 {
+		return 0, 0, fmt.Errorf("no gateway with %s has joined yet, nobody could use the secret", d.Gateway)
+	}
 	if d.Kind == "postgres" && (m["username"] == "" || m["password"] == "") {
-		return errors.New("postgres credentials need a user name and a password")
+		return 0, 0, errors.New("postgres credentials need a user name and a password")
 	}
 	v := int64(1)
 	for _, it := range a.led.All(trust.KSecret) {
-		if s, err := trust.Decode[trust.Secret](it.Env); err == nil && s.Name == name && s.Version >= v {
+		if s, err := trust.Decode[trust.Secret](it.Env); err == nil && s.Name == d.Name && s.Version >= v {
 			v = s.Version + 1
 		}
 	}
 	e, err := gateway.SealSecret(a.st, d, v, "active", m, a.key.Public(), a.key)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
-	if _, err := a.cl.Put(ctx, e); err != nil {
-		return err
-	}
-	fmt.Printf("%s version %d stored, readable by %d gateway(s) and the recovery keys only\n", name, v, len(a.st.Gateways(d.Gateway)))
-	return nil
+	_, err = a.cl.Put(ctx, e)
+	return v, gws, err
 }
 
 func showSecret(st *trust.State, id age.Identity, name string) error {

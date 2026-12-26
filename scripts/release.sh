@@ -5,6 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 v=${1:-$(git describe --tags --always)}
 mkdir -p dist
+(cd ui && npm ci --no-audit --no-fund && npm run build)
 for t in linux/amd64 linux/arm64 linux/arm darwin/arm64 darwin/amd64 windows/amd64 freebsd/amd64; do
   o=dist/lockdown-$(echo "$t" | tr / -)
   [ "${t%/*}" != windows ] || o=$o.exe
