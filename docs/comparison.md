@@ -59,6 +59,9 @@ code is there but no test covers it.
 | Vault that the server can't read, rotation without the server learning it | Proven for PostgreSQL, MySQL and SSH keys |
 | Scheduled rotation | Built |
 | Approvals with time window, for one exact call | Proven |
+| Approval of one exact SQL statement, PostgreSQL, MySQL and MariaDB | Proven |
+| One approval for a plan of exact calls over several resources, in order | Proven with 20 steps |
+| Limits for a task: calls, rows read, rows changed, over all gateways | Proven |
 | Several approvers for one request | Unit tested |
 | Single sign-on with OIDC and groups from the provider, checked by the gateway | Proven with Dex |
 | Leavers over SCIM: devices, agents and open sessions end | Proven with messages in the form of Entra ID and Okta, not with the products themselves |

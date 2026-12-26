@@ -44,6 +44,7 @@ func init() {
 		"ls":         {"ls", "list resources and what you may do", cmdLs},
 		"login":      {"login", "single sign-on for this device", cmdLogin},
 		"request":    {"request RESOURCE ACTION --reason TEXT", "ask for access", cmdRequest},
+		"plan":       {"plan FILE", "ask for one approval of several exact calls", cmdPlan},
 		"requests":   {"requests", "list access requests", cmdRequests},
 		"approve":    {"approve REQUEST", "approve a request (needs your passphrase)", cmdApprove},
 		"deny":       {"deny REQUEST", "refuse a request (needs your passphrase)", cmdDeny},

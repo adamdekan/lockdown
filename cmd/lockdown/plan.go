@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/adamdekan/lockdown/internal/gateway"
 	"github.com/adamdekan/lockdown/internal/node"
 	"github.com/adamdekan/lockdown/internal/trust"
+	"go.yaml.in/yaml/v3"
 )
 
 type plannedStep struct {
@@ -130,4 +133,48 @@ func planState(st *trust.State, self *trust.Node, id string) (string, bool) {
 		return all, true
 	}
 	return "", false
+}
+
+// cmdPlan announces the calls in a file, for people and for agents without MCP.
+func cmdPlan(ctx context.Context, args []string) error {
+	f := newFlags("plan")
+	dir := f.dir()
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	if len(f.pos) != 1 {
+		return errors.New("usage: lockdown plan FILE, see deploy/plan.example.yaml")
+	}
+	b, err := os.ReadFile(f.pos[0])
+	if err != nil {
+		return err
+	}
+	var v any
+	if err := yaml.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	var p struct {
+		Title string         `json:"title"`
+		Steps []gateway.Call `json:"steps"`
+	}
+	b, err = json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&p); err != nil {
+		return fmt.Errorf("%s: %w", f.pos[0], err)
+	}
+	id, steps, err := proposePlan(ctx, node.NewLocal(*dir), p.Title, p.Steps)
+	if err != nil {
+		return err
+	}
+	for _, s := range steps {
+		fmt.Printf("step %d needs %s %s\n", s.Step, s.Needs, s.Request)
+	}
+	if id != "" {
+		fmt.Printf("plan %s waits for an approval. Then make the same calls in this order.\n", id)
+	}
+	return nil
 }

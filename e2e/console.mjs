@@ -310,6 +310,63 @@ await check("the agent's exact call is shown to bob, he denies it, nothing was w
   must(!agent("http://tickets/tickets").includes("wipe everything"), "it was written");
 });
 
+const lockdown = (who, cmd, ...a) => ns(who, BIN, cmd, "--dir", `${RUN}/node/${who}`, ...a);
+const plan = (title, ...bodies) => {
+  writeFileSync(`${shots}/plan.yaml`, JSON.stringify({ title, steps: bodies.map(b => ({ resource: "tickets", method: "POST", path: "/tickets", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: JSON.stringify({ title: b }) })) }));
+  return lockdown("agent", "plan", `${shots}/plan.yaml`);
+};
+await check("a plan of three calls is one card, bob reads every step and signs once", async () => {
+  const said = plan("Close the old tickets", "close 11", "close 12", "close 13");
+  must(said.includes("waits for an approval"), said);
+  await bob.go("/requests", "Approvals");
+  const c = bob.locator("article", { hasText: "Close the old tickets" });
+  await c.getByText("close 13").waitFor();
+  must(await c.count() === 1 && await c.getByRole("listitem").count() === 3, "not one card with three steps");
+  await bob.screenshot({ path: `${shots}/plan.png` });
+  await btn(c, "Approve").click();
+  await dialog(bob).getByText("close 12").waitFor();
+  await sign(bob, "Approve", {});
+  await toast(bob, "Approved");
+  const post = (t) => agent("http://tickets/tickets", "-X", "POST", "-d", JSON.stringify({ title: t }));
+  await until("first step", () => !post("close 11").includes("approval"));
+  const late = post("close 13");
+  must(late.includes("later step"), late);
+  must(!post("close 12").includes("error") && !post("close 13").includes("error"), "the plan didn't go on");
+  return late;
+});
+await check("a task with limits says so on the page, and ends at them", async () => {
+  await alice.go("/agents", "AI agents");
+  const card = alice.locator("article", { hasText: "triage-bot" });
+  const give = card.getByRole("button", { name: "Give a task" }), end = card.getByRole("button", { name: "End task" });
+  await give.or(end).first().waitFor();
+  if (await end.count()) {
+    await end.click();
+    await sign(alice, "End task", {});
+    await give.waitFor();
+  }
+  await give.click();
+  const d = dialog(alice);
+  await d.getByLabel("Purpose").fill("Have a short look");
+  await d.getByRole("checkbox", { name: /^tickets\b(?!-)/ }).first().check();
+  await pick(alice, d.getByLabel("Ends after"), "24 hours");
+  await d.getByLabel("Calls").fill("3");
+  await d.getByLabel("Approval passphrase").fill(pass);
+  await alice.screenshot({ path: `${shots}/task-limits.png` });
+  await btn(d, "Sign and start").click();
+  await toast(alice, "triage-bot may start");
+  await alice.go("/agents/triage-bot");
+  await alice.getByText("At most 3 calls").waitFor();
+  const r = await until("the limit", () => { const r = agent("http://tickets/tickets"); return r.includes("limit of 3 calls") && r; });
+  await btn(alice, "End").first().click();
+  await sign(alice, "End task", {});
+  return r;
+});
+await check("bob sees how fast people approve", async () => {
+  await bob.go("/review", "Access review");
+  await bob.getByText("How fast people approve").waitFor();
+  await bob.getByText(/typically \d+ (s|min)/).first().waitFor();
+});
+
 await check("the admin key is asked for, a wrong passphrase is refused", async () => {
   await bob.go("/", "Overview");
   if (await btn(bob, "Unlock admin").count() === 0) { await bob.getByRole("button", { name: /key open/ }).click(); await btn(bob, "Lock now").click(); await bob.keyboard.press("Escape"); }
@@ -391,7 +448,6 @@ await check("alice has no way to see a value, not in the page and not past it", 
 const usb = await bob.context().newCDPSession(bob);
 await usb.send("WebAuthn.enable");
 let blue;
-const lockdown = (who, cmd, ...a) => ns(who, BIN, cmd, "--dir", `${RUN}/node/${who}`, ...a);
 const written = () => lockdown("alice", "psql", "orders-db", "--profile", "write", "--", "-Atc", "update orders set item = item where id = 3").includes("UPDATE 1");
 await check("bob registers a security key, an admin compares the code and accepts it", async () => {
   blue = (await usb.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "usb", hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } })).authenticatorId;
@@ -568,6 +624,21 @@ await check("a refusal from the phone counts as well", async () => {
   await btn(phone, "Deny").click();
   await phone.getByText("Denied").first().waitFor();
   must(!bot("http://tickets/tickets").includes("backups"), "it ran");
+});
+await check("a plan is approved on the phone with one look, and runs in its order", async () => {
+  const said = plan("Tidy up twice", "tidy 1", "tidy 2");
+  must(said.includes("waits"), said);
+  await waits("Tidy up twice").click();
+  const steps = phone.getByRole("list", { name: "Steps of the plan" }).getByRole("listitem");
+  await steps.nth(1).getByText("tidy 2").waitFor();
+  await settle(phone);
+  await phone.screenshot({ path: `${shots}/phone-plan.png` });
+  await btn(phone, "Approve").click();
+  await phone.getByText("Approved").first().waitFor();
+  const early = file("tidy 2");
+  must(/later step|approval/.test(early), early);
+  await until("first", () => !file("tidy 1").includes("error"));
+  must(!file("tidy 2").includes("error"), "the second step didn't run");
 });
 await check("the phone pages have no accessibility violation, light and dark", async () => {
   await phone.waitForTimeout(3500); // the note about the last decision goes away

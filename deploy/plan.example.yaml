@@ -1,0 +1,7 @@
+# Exact calls that somebody approves with one signature: lockdown plan FILE
+# Afterwards make the same calls, in this order. One that differs stops the plan.
+title: Move order 4711 to the new customer number
+steps:
+  - {resource: orders-db, profile: write, sql: "update orders set customer = 88 where id = 4711"}
+  - {resource: tickets, method: POST, path: /tickets, body: '{"title":"order 4711 moved"}'}
+  - {resource: web1, login: deploy, command: "systemctl reload shop"}

@@ -104,7 +104,7 @@ kubectl -n lockdown get secret gateway -o jsonpath='{.data.token}' | base64 -d" 
           <legend class="text-sm font-medium px-1">Approval, for rules that ask for it</legend>
           <UFormField label="Who may approve" name="by"><USelectMenu v-model="f.approval.by" multiple :items="people" placeholder="Nobody" /></UFormField>
           <div class="grid grid-cols-2 gap-4"><UFormField label="How many must agree" name="cnt"><UInput v-model.number="f.approval.count" type="number" min="1" max="9" /></UFormField><UFormField label="Longest time window" name="mw"><USelect v-model="f.approval.max_window" :items="[...new Set(['15m', '30m', '1h', '4h', '8h', '24h', f.approval.max_window || '1h'])]" /></UFormField></div>
-          <USwitch v-model="f.approval.per_request" label="Approve every single call" description="The approval covers one exact command or request and nothing else" />
+          <USwitch v-model="f.approval.per_request" label="Approve every single call" description="The approval covers one exact command, request or SQL statement and nothing else" />
           <USwitch v-model="f.approval.no_sponsor" label="A sponsor can't approve their own agent" />
           <USwitch v-model="f.approval.security_key" label="Only with a security key" description="Approvals from people without a FIDO2 key don't count" />
         </fieldset>

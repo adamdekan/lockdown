@@ -1,18 +1,18 @@
 package main
 
 import (
-	"text/tabwriter"
-	"slices"
-	"maps"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"filippo.io/age"

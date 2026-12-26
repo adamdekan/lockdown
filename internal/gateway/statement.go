@@ -272,6 +272,7 @@ func (g *Gateway) myOne(ctx context.Context, cl *myConn, n *trust.Node, res *pol
 	s.Rec.Add("q", q)
 	s.Note("statements", "1")
 	defer func() { s.Note("rows", fmt.Sprint(r.rows)) }()
+	up.seq = 0
 	if err = up.send(append([]byte{3}, q...)); err == nil {
 		if err = r.answer(3, q); err == nil {
 			return r.flush()

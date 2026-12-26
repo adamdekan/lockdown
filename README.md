@@ -56,6 +56,7 @@ Installers for Linux, Windows and macOS, and an icon that needs no terminal: [pa
 | Do all of this in the browser | `lockdown console` |
 | Node and console in one, without a terminal | `lockdown app` |
 | Approve in the terminal | `lockdown approve ID` |
+| One approval for several exact calls | `lockdown plan FILE`, see [below](#exact-approvals-plans-and-limits) |
 | Give an agent a mandate | `lockdown task triage-bot --purpose "..." --resources orders-db --for 30m` |
 | Cut an agent off | `lockdown kill agent triage-bot` |
 | Start an AI agent so that it can't use your own access | `lockdown agent run -- COMMAND`, see [below](#run-an-agent-confined) |
@@ -227,6 +228,19 @@ Enter `https://HOST:8443/scim/v2` and the token at the provider. What it does wi
 The provider decides how fast it reports. Entra ID sends changes about every 40 minutes, so in an
 emergency press Offboard in the interface or run `lockdown admin revoke user NAME`.
 Tested with Dex and with messages in the form Entra ID and Okta send, not yet with these products themselves.
+
+### Exact approvals, plans and limits
+
+- **Exact calls.** With `approval: {per_request: true}` an approval covers one call and works once. For HTTP, MCP, SSH and
+  Kubernetes that is the request or command. For PostgreSQL and MySQL it is one statement: each approved
+  statement runs on a connection and role of its own, and a changed one needs a new approval.
+- **Plans.** A change with 20 steps needs one signature, not 20. The agent announces its calls with `lockdown plan FILE`
+  ([example](deploy/plan.example.yaml)) or the MCP tool `propose_plan`. The approver sees every step. The calls then work
+  once each and only in that order. If one differs, it is refused, and so is everything after it.
+- **Limits for a task.** `--max-calls`, `--max-rows` and `--max-changes` count over all gateways and sessions of the task.
+  When a limit is reached, the task can do nothing more:
+  `lockdown task triage-bot --purpose "..." --resources orders-db --for 30m --max-rows 500 --max-changes 20`
+- **Rubber stamps.** `lockdown audit approvals` and the page Access review show how long people take before they approve.
 
 ### Approvals with a hardware key
 

@@ -62,6 +62,19 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   that come from a page of another origin. Two web apps behind Lockdown therefore can't call each other from the browser.
 - **Approving an exact call** isn't possible when the call is longer than the approver can be shown (16 KB).
   Blanks are shortened and named, and so are headers that change the meaning.
+  - Databases that are approved statement by statement take no prepared statements, and no COPY from the client. Each approved statement
+    commits on its own. A transaction works only when it is sent, and approved, as one text.
+- **Plans.** The gateway that takes a step asks the control server if the step before it was taken at another gateway.
+  A captured control server can wrongly confirm that, so steps could run out of order. It can't change, add or repeat one.
+  - A step counts as taken when its approval is used, also when the target then answers with an error. Later steps can still
+    run. The agent must stop itself there.
+- **Limits of a task** depend on the control server, which adds up what the gateways used.
+  - The statement that crosses `max-changes` has already happened. Then everything stops. To prevent a single large change,
+    require an approval for it.
+  - Rows count as changed when the database reports them. Changes inside a function that a SELECT calls aren't seen.
+  - Gateways take parts of a limit in advance. A gateway that restarts loses its part, so a task can end early, never late.
+- **The report on approval speed** shows how named people work. In Austria and Germany that can need the consent of the
+  works council. Only auditors can read it.
 - **MCP servers** are reachable only at the address in the policy. Name the full path in `upstream`.
 - **Storage.** Recordings end a session at 4 GiB and are kept until the policy's `recordings` says they may go. Watch the disk of
   the database and set `max_session`. People's devices and agents may store 64 KiB/s each.

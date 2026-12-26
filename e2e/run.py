@@ -1525,7 +1525,7 @@ def approval_checks(ag):
     section("Approvals: one exact statement, one signature for a plan, and limits for a task")
     text = (RUN / "policy.yaml").read_text()
     text = text.replace('approval: {by: ["group:leads"], max_window: 30m}\n    limits: {rows: 500}', 'approval: {by: ["group:leads"], max_window: 30m, per_request: true}\n    limits: {rows: 500}')
-    check("the test changes two databases", text.count("30m, per_request: true}") == 2)
+    check("the test changes three databases", text.count("30m, per_request: true}") == 3)
     text = text.replace("cedar: |\n", """cedar: |
   @id("bot-db-write") permit (principal == Agent::"triage-bot", action == Action::"db:write", resource) when { context.task && context.approved };
 """, 1).replace('{as: "agent:triage-bot@alice@acme.test", action: "db:write", resource: orders-db, with: {task: true, approved: true}, expect: deny}', '{as: "agent:triage-bot@alice@acme.test", action: "db:write", resource: orders-db, with: {task: true}, expect: approval}')
@@ -1580,13 +1580,18 @@ def approval_checks(ag):
     r = make(steps[2])
     check("a later step can't come first", "later step" in r, r)
     rs = [make(s) for s in steps[:13]]
-    check("13 steps run in order, over two gateways, two databases and an API", not any(rs) and "plan 13" in item(113), [x for x in rs if x] or item(113))
+    check("13 steps run in order, over two databases and an API", not any(rs) and "plan 13" in item(113), [x for x in rs if x] or item(113))
+    for g in ("gw1", "gw2"):  # a gateway that has just started has to ask what was done already
+        stop(g)
+        lab.node(g)
+        wait(g, lambda: status(g)["Link"]["ok"], 20)
+    wait("the way to a gateway", lambda: "rows" in ag.tool("db_query", resource="orders-db", profile="read", sql="select 1"), 20)
     r = make(dict(steps[13], sql=steps[13]["sql"].replace("id = 114", "id >= 114")))
     check("a changed step 14 is refused", "approval required" in r and "plan 14" not in item(114) + item(115), r)
     r = make(steps[14])
     check("and the plan stops there", "later step" in r, r)
     rs = [make(s) for s in steps[13:]]
-    check("with the step as it was approved, the rest runs", not any(rs) and "plan 19" in item(119), [x for x in rs if x] or item(119))
+    check("with the step as it was approved, the rest runs, although both gateways were restarted", not any(rs) and "plan 19" in item(119), [x for x in rs if x] or item(119))
     r = make(steps[3])
     check("no step runs twice", "approval required" in r, r)
     r = ag.tool("propose_plan", title="A plan that can't work", steps=[steps[0], dict(resource="orders-db", profile="read", sql=""), steps[1]])
@@ -1604,6 +1609,15 @@ def approval_checks(ag):
     time.sleep(1.5)
     rs = [read(20) for _ in range(4)]
     check("50 rows in total, over all calls", sum(len(x["rows"]) for x in rs if "rows" in x) == 40 and "limit of 50 rows" in rs[2].get("error", "") + rs[3].get("error", ""), [x.get("error", "ok") for x in rs])
+
+    cli("alice", "task", "triage-bot", "--purpose", "changes", "--resources", "orders-db,tickets", "--for", "4h", "--max-changes", "2", *p)
+    time.sleep(1.5)
+    posts = [step(i) for i in (25, 30, 35)]
+    plan = ag.tool("propose_plan", title="Three tickets", steps=posts)["plan"]
+    cli("bob", "approve", plan, *p)
+    wait("the approval", lambda: ag.tool("request_status", request=plan).get("state") == "approved", 8)
+    rs = [make(x) for x in posts]
+    check("2 changes and no third, although it was approved", rs[:2] == ["", ""] and "limit of 2 changes" in rs[2], rs)
 
     rows = json.loads(cli("bob", "audit", "approvals", "--json").stdout)
     b = next(x for x in rows if x["who"] == "bob@acme.test")
