@@ -768,7 +768,7 @@ def admin_checks():
     ld("admin", "resign", *a2)
     lab.admin("authority", "--threshold", "2")
     ep = status("gw1")["Policy"]
-    r = lab.lab.admin("policy", "apply", RUN / "policy.yaml")
+    r = lab.admin("policy", "apply", RUN / "policy.yaml")
     new = int(re.search(r"policy (\d+) proposed", r.stdout).group(1))
     time.sleep(1.5)
     check("with two admins required, one signature changes nothing", status("gw1")["Policy"] != new, r.stdout)

@@ -25,7 +25,7 @@ const facts = computed<[string, string][]>(() => {
   const x = r.value
   if (!x) return []
   return ([['Target', x.upstream], ['Mesh name', live.value ? `${x.name}.${net.value.domain}` : ''], ['Mesh address', x.vip4], ['Gateways', (net.value.services[x.gateway] || []).join(', ') || 'none online'], ['Database', x.database], ['Logins', x.logins?.join(', ')], ['Credential', x.secret], ['Encryption', x.type === 'ssh' ? 'SSH, host key pinned' : x.tls.mode === 'verify' ? 'TLS, certificate checked' : x.tls.mode === 'off' ? 'None on the last hop' : ''],
-    ['Approvers', x.approval.by?.map(b => b.replace('group:', 'group ')).join(', ')], ['Approval covers', x.approval.by?.length ? x.approval.per_request ? 'one exact call' : 'up to ' + dur(x.approval.max_window || '1h') : ''], ['Rows per session', x.limits.rows ? String(x.limits.rows) : ''], ['Calls per minute', x.limits.per_minute ? String(x.limits.per_minute) : ''], ['Session limit', dur(x.limits.max_session || '')]] as [string, string | undefined][]).filter((y): y is [string, string] => !!y[1])
+    ['Approvers', x.approval.by?.map(b => b.replace('group:', 'group ')).join(', ')], ['Approval covers', x.approval.by?.length ? x.approval.per_request ? 'one exact call' : 'up to ' + dur(x.approval.max_window || '1h') : ''], ['Security key', x.approval.security_key ? 'required to approve' : ''], ['Rows per session', x.limits.rows ? String(x.limits.rows) : ''], ['Calls per minute', x.limits.per_minute ? String(x.limits.per_minute) : ''], ['Session limit', dur(x.limits.max_session || '')]] as [string, string | undefined][]).filter((y): y is [string, string] => !!y[1])
 })
 </script>
 

@@ -14,7 +14,7 @@ export interface Resource {
   profiles?: Record<string, { grants: string[] }>
   tls: { mode?: string, ca?: string, server_name?: string }
   inject?: { header: string, format: string }
-  approval: { by?: string[], count?: number, no_sponsor?: boolean, max_window?: string, per_request?: boolean }
+  approval: { by?: string[], count?: number, no_sponsor?: boolean, max_window?: string, per_request?: boolean, security_key?: boolean }
   limits: { rows?: number, per_minute?: number, max_session?: string }
   vip4?: string
   vip6?: string
@@ -22,6 +22,8 @@ export interface Resource {
 export interface SecretDecl { name: string, kind: string, gateway: string, rotate_every?: string, resource?: string, tags?: string[] }
 export interface Route { name: string, cidr: string, via: string, tags?: string[] }
 export interface PolicyTest { as: string, tags?: string[], action: string, resource: string, with?: Record<string, unknown>, expect: string }
+export interface SecurityKey { user: string, name: string, id: string, key: string }
+export interface KeyOffer { id: string, node: string, key: SecurityKey, created: string }
 export interface Doc {
   epoch: number
   created: string
@@ -34,6 +36,7 @@ export interface Doc {
   resources?: Resource[]
   secrets?: SecretDecl[]
   routes?: Route[]
+  security_keys?: SecurityKey[]
   cedar: string
   tests?: PolicyTest[]
   offline_max: string
@@ -60,7 +63,7 @@ export interface NetState {
   is_auditor: boolean, admin: KeyState, auditor: KeyState
   authority: { epoch: number, threshold: number, admins: { name: string, key: string }[] }
   policy: Doc | null
-  access: Access[], requests: Request[], nodes: NetNode[], tasks: Task[], secrets: SecretInfo[], pending: Pending[], tokens: Token[]
+  access: Access[], requests: Request[], nodes: NetNode[], tasks: Task[], secrets: SecretInfo[], pending: Pending[], key_offers: KeyOffer[], tokens: Token[]
   findings: Finding[], problems: string[], forwards: Forward[], login_error?: string, services: Record<string, string[]>
 }
 export interface Live { rtt: Record<string, string>, tx: Record<string, number>, rx: Record<string, number>, direct: number, relayed: number, link_at: string, seen: Record<string, number> }

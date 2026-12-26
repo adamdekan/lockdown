@@ -27,6 +27,7 @@ async function go() {
         <pre v-if="ask.code" class="mono text-xs rounded-lg bg-muted p-3 max-h-52 overflow-auto whitespace-pre-wrap break-words">{{ ask.code }}</pre>
         <UFormField v-if="ask.field" :label="ask.field.label" name="reason" :required="ask.field.required"><UInput v-model="reason" @input="error = ''" :placeholder="ask.field.placeholder" :required="ask.field.required" autocomplete="off" autofocus /></UFormField>
         <UFormField v-if="ask.passphrase" label="Approval passphrase" name="passphrase" description="Opens your signing key on this device for this one signature."><UInput v-model="passphrase" type="password" required autocomplete="off" @input="error = ''" :autofocus="!ask.field" /></UFormField>
+        <TouchHint />
         <p v-if="error" role="alert" class="text-sm text-error flex gap-2"><UIcon name="i-lucide-circle-alert" class="size-4 mt-0.5 shrink-0" />{{ error }}</p>
       </form>
     </template>

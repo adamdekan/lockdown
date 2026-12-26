@@ -14,12 +14,14 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/adamdekan/lockdown/internal/store"
 	"github.com/adamdekan/lockdown/internal/trust"
 	"golang.org/x/time/rate"
@@ -126,6 +128,11 @@ func (s *Server) janitor(ctx context.Context) {
 	for id, r := range st.Requests {
 		if time.Since(r.Created) > 48*time.Hour+r.Window {
 			s.Store.Put(ctx, trust.KRequest, id, nil, false)
+		}
+	}
+	for _, o := range st.KeyOffers {
+		if time.Since(o.Created) > 30*24*time.Hour || st.Policy != nil && slices.ContainsFunc(st.Policy.SecurityKeys, func(k policy.SecurityKey) bool { return k.ID == o.Key.ID }) {
+			s.Store.Put(ctx, trust.KKeyOffer, o.ID, nil, false)
 		}
 	}
 	s.mu.Lock()
@@ -362,6 +369,8 @@ func visible(st *trust.State, c *Caller, it *trust.Item) bool {
 		}
 		d := st.Policy.Secret(sec.Name)
 		return d != nil && n.HasTag(d.Gateway)
+	case trust.KKeyOffer:
+		return n != nil && n.Kind == "human"
 	case trust.KRequest, trust.KApproval, trust.KTask, trust.KSSO:
 		if n == nil {
 			return false

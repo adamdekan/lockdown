@@ -84,7 +84,7 @@ func (n *Node) serveLocal(ctx context.Context) error {
 	m.HandleFunc("GET /ledger", func(w http.ResponseWriter, r *http.Request) {
 		var all []*trust.Item
 		for _, k := range []string{trust.KGenesis, trust.KAuthority, trust.KPolicy, trust.KDelegation, trust.KNode, trust.KRevoke,
-			trust.KRequest, trust.KApproval, trust.KTask, trust.KPresence, trust.KSSO} {
+			trust.KRequest, trust.KApproval, trust.KTask, trust.KPresence, trust.KSSO, trust.KKeyOffer} {
 			all = append(all, n.Ledger.All(k)...)
 		}
 		reply(w, all, nil)

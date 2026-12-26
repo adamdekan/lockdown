@@ -16,6 +16,7 @@ const keys = computed(() => [
       <div v-if="net.policy?.oidc" class="py-2.5 grid grid-cols-[9rem_1fr] gap-3 items-center"><dt class="text-muted">Single sign-on</dt><dd class="flex items-center gap-3"><span v-if="net.self.sso">{{ ago(net.self.sso_at, now) }}</span><SignOn /></dd></div></dl></Panel>
     <div class="space-y-4">
       <Panel title="Keys" text="No key leaves this device, and no web server has one"><ul class="divide-y divide-default -my-3"><li v-for="k in keys" :key="k.t" class="py-3 text-sm flex gap-3"><UIcon name="i-lucide-key-round" class="size-5 text-muted mt-0.5" /><div><p class="font-medium">{{ k.t }}</p><p class="text-muted">{{ k.d }}</p><p class="mt-0.5">{{ k.s }}</p></div></li></ul></Panel>
+      <SecurityKeys v-if="!net.self.no_node" />
       <Panel title="Appearance"><div class="flex gap-2"><UButton v-for="m in [['system', 'As the device', 'i-lucide-monitor'], ['light', 'Light', 'i-lucide-sun'], ['dark', 'Dark', 'i-lucide-moon']]" :key="m[0]" :icon="m[2]" :color="color.preference === m[0] ? 'primary' : 'neutral'" variant="subtle" :aria-pressed="color.preference === m[0]" @click="color.preference = m[0]!">{{ m[1] }}</UButton></div></Panel>
     </div>
   </div>

@@ -35,6 +35,7 @@ async function go() {
         </fieldset>
         <UFormField label="Ends after" name="for"><USelect v-model="f.minutes" :items="[{ label: '15 minutes', value: 15 }, { label: '1 hour', value: 60 }, { label: '4 hours', value: 240 }, { label: '8 hours', value: 480 }, { label: '24 hours', value: 1440 }]" /></UFormField>
         <UFormField label="Approval passphrase" name="passphrase" description="The task is signed with your key on this device."><UInput v-model="f.passphrase" type="password" required autocomplete="off" /></UFormField>
+        <TouchHint />
         <p v-if="error" role="alert" class="text-sm text-error">{{ error }}</p>
       </form>
     </template>

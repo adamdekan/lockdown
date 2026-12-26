@@ -22,6 +22,8 @@ type world struct {
 	admin *Key
 	rev   int64
 	count int // approvals needed
+	keys  []policy.SecurityKey
+	hw    bool // approvals need a security key
 }
 
 func newWorld(t *testing.T) *world {
@@ -49,9 +51,9 @@ func (w *world) policy(epoch int64, keys ...*Key) {
 	if keys == nil {
 		keys = []*Key{w.admin}
 	}
-	d := &policy.Doc{Epoch: epoch, Auditors: []policy.Auditor{{User: "a"}}, Cedar: cedarText, Groups: map[string][]string{"sre": {"alice@x.test", "bob@x.test", "dora@x.test"}},
+	d := &policy.Doc{Epoch: epoch, SecurityKeys: w.keys, Auditors: []policy.Auditor{{User: "a"}}, Cedar: cedarText, Groups: map[string][]string{"sre": {"alice@x.test", "bob@x.test", "dora@x.test"}},
 		Resources: []*policy.Resource{{Name: "orders", Type: "postgres", Gateway: "tag:gw", Upstream: "db:5432", Database: "o", Secret: "pg",
-			Profiles: map[string]policy.Profile{"read": {}}, TLS: policy.TLS{Mode: "off"}, Approval: policy.Approval{By: []string{"group:sre"}, Count: w.count}}},
+			Profiles: map[string]policy.Profile{"read": {}}, TLS: policy.TLS{Mode: "off"}, Approval: policy.Approval{By: []string{"group:sre"}, Count: w.count, SecurityKey: w.hw}}},
 		Secrets: []*policy.Secret{{Name: "pg", Kind: "postgres", Gateway: "tag:gw", Resource: "orders"}}}
 	d.AssignVIPs(nil, func(s string) netip.Addr { return VIP6(w.net, s) })
 	e, err := Sign(w.net, KPolicy, d, keys...)

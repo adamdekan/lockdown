@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"filippo.io/age"
@@ -54,11 +55,24 @@ func cmdConsole(ctx context.Context, args []string) error {
 		ln.Close()
 		return errors.New("the console only listens on a loopback address")
 	}
+	// The page's address says localhost, because browsers use security keys only
+	// with a name. That name can lead to either loopback address, so nobody else
+	// may answer on the other one.
+	port := ln.Addr().(*net.TCPAddr).Port
+	other := "[::1]"
+	if ln.Addr().(*net.TCPAddr).IP.To4() == nil {
+		other = "127.0.0.1"
+	}
+	ln2, err := net.Listen("tcp", fmt.Sprintf("%s:%d", other, port))
+	if errors.Is(err, syscall.EADDRINUSE) {
+		ln.Close()
+		return fmt.Errorf("port %d is in use on %s, choose another one with --listen", port, other)
+	}
 	b := make([]byte, 24)
 	rand.Read(b)
-	c := &console{ctx: ctx, l: node.NewLocal(*dir), dir: *dir, identity: *idf, adminDir: *ad, host: ln.Addr().String(), token: base64.RawURLEncoding.EncodeToString(b),
+	c := &console{ctx: ctx, l: node.NewLocal(*dir), dir: *dir, identity: *idf, adminDir: *ad, host: fmt.Sprintf("localhost:%d", port), token: base64.RawURLEncoding.EncodeToString(b),
 		logs: map[string]*chain{}, forwards: map[string]*forward{},
-		deskWhy: map[string]string{}, films: map[string]*film{}, players: map[string]*deskPlayer{}}
+		deskWhy: map[string]string{}, films: map[string]*film{}, players: map[string]*deskPlayer{}, touch: map[string]waiting{}}
 	if c.identity == "" {
 		c.identity = filepath.Join(*dir, "auditor.key")
 	}
@@ -74,7 +88,10 @@ func cmdConsole(ctx context.Context, args []string) error {
 	go c.autoLock()
 	go c.watchSeen()
 	// The token is in the fragment, which browsers don't send or log.
-	fmt.Printf("http://%s/#%s\n", ln.Addr(), c.token)
+	fmt.Printf("http://%s/#%s\n", c.host, c.token)
+	if ln2 != nil {
+		go s.Serve(ln2)
+	}
 	if err := s.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
@@ -109,6 +126,9 @@ type console struct {
 	deskWhy map[string]string      // why a desktop didn't open, by the page's own number
 	films   map[string]*film       // decrypted desktop recordings, dropped with the key
 	players map[string]*deskPlayer // replays that run now
+
+	touchMu sync.Mutex
+	touch   map[string]waiting // statements that wait for a security key, by challenge
 
 	seenMu sync.Mutex
 	seen   map[string]time.Time
@@ -215,7 +235,11 @@ func (c *console) routes(m *http.ServeMux) {
 			}
 			out, err := f(r.Context(), &q)
 			var locked *lockedError
+			var touch *touchError
 			switch {
+			case errors.As(err, &touch):
+				w.WriteHeader(http.StatusPreconditionRequired)
+				out = map[string]any{"error": err.Error(), "touch": touch}
 			case errors.As(err, &locked):
 				w.WriteHeader(http.StatusLocked)
 				out = map[string]string{"error": err.Error(), "locked": locked.kind}
@@ -270,15 +294,16 @@ func (c *console) routes(m *http.ServeMux) {
 	// Signed with the person's approval key. It is asked for each time and
 	// never kept, because these decisions give access.
 	api("POST /api/decide", func(ctx context.Context, q *consoleCall) (any, error) {
-		return nil, decideRequest(ctx, c.l, q.ID, q.Approve, q.Reason, c.key(q))
+		return nil, decideRequest(c.withTouch(ctx, q), c.l, q.ID, q.Approve, q.Reason, c.key(q))
 	})
 	api("POST /api/task", func(ctx context.Context, q *consoleCall) (any, error) {
 		if strings.TrimSpace(q.Reason) == "" || len(q.Resources) == 0 || q.Minutes < 1 || q.Minutes > 24*60 {
 			return nil, errors.New("a task needs a purpose, at least one resource and a duration of up to 24 hours")
 		}
-		id, err := giveTask(ctx, c.l, q.Agent, q.Reason, q.Resources, time.Duration(q.Minutes)*time.Minute, c.key(q))
+		id, err := giveTask(c.withTouch(ctx, q), c.l, q.Agent, q.Reason, q.Resources, time.Duration(q.Minutes)*time.Minute, c.key(q))
 		return map[string]string{"id": id}, err
 	})
+	api("POST /api/securitykey", c.offerKey)
 	api("POST /api/revoke", func(ctx context.Context, q *consoleCall) (any, error) {
 		return nil, revoke(ctx, c.l, q.Kind, q.Name, q.Reason, c.key(q))
 	})
@@ -311,6 +336,7 @@ type consoleCall struct {
 	YAML       string            `json:"yaml"`
 	Passphrase string            `json:"passphrase"`
 	Admin      string            `json:"admin"`
+	Touch      *touchAnswer      `json:"touch"`
 	Doc        json.RawMessage   `json:"doc"`
 	With       map[string]any    `json:"with"`
 	Fields     map[string]string `json:"fields"`

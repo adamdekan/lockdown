@@ -24,6 +24,7 @@ const (
 	KTask       = "task"
 	KPresence   = "presence"
 	KSSO        = "sso"
+	KKeyOffer   = "keyoffer"
 )
 
 type Admin struct {
@@ -236,7 +237,7 @@ func ItemID(e *Envelope) (string, error) {
 	switch e.Kind {
 	case KGenesis:
 		return "0", nil
-	case KNode, KDelegation, KRevoke, KRequest, KApproval, KTask, KPresence, KSSO, KSecret, KAuthority, KPolicy:
+	case KNode, KDelegation, KRevoke, KRequest, KApproval, KTask, KPresence, KSSO, KKeyOffer, KSecret, KAuthority, KPolicy:
 	default:
 		return "", fmt.Errorf("unknown statement kind %q", e.Kind)
 	}

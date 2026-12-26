@@ -13,7 +13,7 @@ func TestContentPolicy(t *testing.T) {
 		t.Errorf("exactly the one inline script must be allowed: %s", p)
 	}
 	script, _, _ := strings.Cut(p[strings.Index(p, "script-src"):], ";")
-	if strings.Contains(script, "unsafe") {
+	if strings.Contains(strings.ReplaceAll(script, "'wasm-unsafe-eval'", ""), "unsafe") { // WebAssembly draws remote desktops and runs no JavaScript
 		t.Errorf("scripts are not limited: %s", script)
 	}
 }

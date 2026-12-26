@@ -116,6 +116,7 @@ type uiState struct {
 	Tasks     []*trust.Task       `json:"tasks"`
 	Secrets   []uiSecret          `json:"secrets"`
 	Pending   []uiPending         `json:"pending"`
+	KeyOffers []*trust.KeyOffer   `json:"key_offers"` // security keys that no admin has accepted yet
 	Tokens    []uiToken           `json:"tokens"`
 	Findings  []uiFinding         `json:"findings"`
 	Problems  []string            `json:"problems"`
@@ -259,7 +260,7 @@ func (c *console) build(ctx context.Context) (*uiState, *uiLive, error) {
 	}
 	out := &uiState{Net: st.Authority.Name, NetID: st.Net, Domain: mesh.Domain(st), Version: mesh.Version, Online: self == nil || s.Link.OK, LinkError: s.Link.Error,
 		Policy: st.Policy, Problems: append([]string{}, st.Problems...), Access: []uiAccess{}, Requests: []requestRow{}, Nodes: []uiNode{}, Tasks: []*trust.Task{}, Secrets: []uiSecret{},
-		Pending: []uiPending{}, Tokens: []uiToken{}, Forwards: c.forwardList(), Services: map[string][]string{},
+		Pending: []uiPending{}, KeyOffers: []*trust.KeyOffer{}, Tokens: []uiToken{}, Forwards: c.forwardList(), Services: map[string][]string{},
 		Authority: uiAuthority{Epoch: st.Authority.Epoch, Threshold: st.Authority.Threshold}}
 	live := &uiLive{RTT: map[string]string{}, Tx: map[string]int64{}, Rx: map[string]int64{}, Direct: s.Mesh.DirectTx, Relayed: s.Mesh.RelayTx, LastSeen: s.Link.At, Seen: c.seenAgo()}
 	for _, a := range st.Authority.Admins {
@@ -381,6 +382,11 @@ func (c *console) build(ctx context.Context) (*uiState, *uiLive, error) {
 	led := c.led
 	c.ledMu.Unlock()
 	out.Pending = pending(led, st, mine)
+	for _, o := range st.KeyOffers {
+		if st.Policy == nil || !slices.ContainsFunc(st.Policy.SecurityKeys, func(k policy.SecurityKey) bool { return k.ID == o.Key.ID }) {
+			out.KeyOffers = append(out.KeyOffers, o)
+		}
+	}
 	out.Findings = findings(st, ast, now)
 	return out, live, nil
 }
@@ -527,6 +533,20 @@ func findings(st, admin *trust.State, now time.Time) []uiFinding {
 	}
 	if len(plain) > 0 {
 		add("medium", "The last hop is not encrypted", "From the gateway to "+strings.Join(plain, ", ")+". Turn on TLS checking in the resource.", "/resources/"+plain[0], "ISO 27001 A.8.24")
+	}
+	bare := map[string]bool{}
+	for _, n := range st.Nodes {
+		if n.Kind != "human" || n.ApproveKey == "" || st.Live(n, now) != nil || len(d.KeysOf(n.User)) > 0 {
+			continue
+		}
+		for _, r := range d.Resources {
+			if d.InGroup(n.User, r.Approval.By) {
+				bare[n.User] = true
+			}
+		}
+	}
+	if len(bare) > 0 {
+		add("medium", "Approvers without a security key", strings.Join(slices.Sorted(maps.Keys(bare)), ", ")+" can approve with a passphrase alone. A security key keeps a stolen laptop from approving.", "/people", "ISO 27001 A.8.5, NIS2 Art. 21(2)(j)")
 	}
 	if len(still) > 0 {
 		add("low", "Credentials without automatic rotation", strings.Join(still, ", ")+" can be rotated on a schedule.", "/vault", "ISO 27001 A.5.17")

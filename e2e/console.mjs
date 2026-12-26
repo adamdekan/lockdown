@@ -379,6 +379,86 @@ await check("alice has no way to see a value, not in the page and not past it", 
   return r;
 });
 
+// A security key made of software, plugged into bob's browser. Chromium speaks
+// CTAP2 to it like to a real one.
+const usb = await bob.context().newCDPSession(bob);
+await usb.send("WebAuthn.enable");
+let blue;
+const lockdown = (who, cmd, ...a) => ns(who, BIN, cmd, "--dir", `${RUN}/node/${who}`, ...a);
+const written = () => lockdown("alice", "psql", "orders-db", "--profile", "write", "--", "-Atc", "update orders set item = item where id = 3").includes("UPDATE 1");
+await check("bob registers a security key, an admin compares the code and accepts it", async () => {
+  blue = (await usb.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "usb", hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } })).authenticatorId;
+  await bob.go("/settings", "Settings");
+  await btn(bob, "Add security key").click();
+  const d = dialog(bob);
+  await d.getByLabel("Name").fill("Blue key");
+  await d.getByLabel("Approval passphrase").fill("wrong");
+  await btn(d, "Continue").click();
+  const no = await d.getByRole("alert").textContent();
+  await d.getByLabel("Approval passphrase").fill(pass);
+  await btn(d, "Continue").click();
+  const row = bob.locator("li", { hasText: "Blue key" });
+  await row.getByText("Waiting").waitFor();
+  const code = await row.locator("code").textContent();
+  await bob.screenshot({ path: `${shots}/security-key.png` });
+  await bob.go("/people", "People");
+  const offer = bob.locator("li", { hasText: "Blue key" });
+  must(await offer.locator("code").textContent() === code && /^([0-9a-f]{4} ){2}[0-9a-f]{4}$/.test(code), "the codes differ");
+  await bob.screenshot({ path: `${shots}/security-key-accept.png` });
+  await btn(offer, "Add to draft").click();
+  await bob.go("/resources/orders-db");
+  await btn(bob, "Edit").click();
+  await dialog(bob).getByRole("switch", { name: "Only with a security key" }).click();
+  await btn(dialog(bob), "Add to draft").click();
+  await publish(bob);
+  await toast(bob, "is in force");
+  await bob.go("/settings", "Settings");
+  await bob.locator("li", { hasText: "Blue key" }).getByText("In force").waitFor();
+  return `${no.trim()}; code ${code}`;
+});
+const third = bob.locator("article", { hasText: "Check the third order" });
+await check("the passphrase alone approves nothing any more, not on the page and not past it", async () => {
+  must(!written(), "an approval from before still counts");
+  const ask = lockdown("alice", "request", "--reason", "Check the third order", "orders-db", "db:write").match(/\b[a-z2-7]{16}\b/)[0];
+  const past = lockdown("bob", "approve", "--passphrase-file", `${RUN}/secret/pass`, ask);
+  must(past.includes("security key"), past);
+  await bob.go("/requests", "Approvals");
+  await btn(third, "Approve").click();
+  await usb.send("WebAuthn.setUserVerified", { authenticatorId: blue, isUserVerified: false });
+  await sign(bob, "Approve", { reason: "Agreed" });
+  const pin = await dialog(bob).getByRole("alert").textContent();
+  await usb.send("WebAuthn.setUserVerified", { authenticatorId: blue, isUserVerified: true });
+  // Something between the page and the program changes the answer of the key.
+  await bob.route("**/api/decide", async (r) => {
+    const b = r.request().postDataJSON();
+    if (b.touch) b.touch.sig = b.touch.sig.slice(0, 20) + (b.touch.sig[20] === "A" ? "B" : "A") + b.touch.sig.slice(21);
+    await r.continue({ postData: JSON.stringify(b) });
+  });
+  await sign(bob, "Approve", {});
+  await dialog(bob).getByText(/not valid/).waitFor();
+  await bob.unroute("**/api/decide");
+  must(!written(), "written without a valid touch");
+  return `${past.trim()}; without PIN: ${pin.trim()}`;
+});
+await check("with a touch of the key the approval counts and alice's write runs", async () => {
+  await sign(bob, "Approve", {});
+  await toast(bob, "Approved");
+  await until("write", written);
+});
+await check("a task for bob's agent needs the touch as well", async () => {
+  const past = lockdown("bob", "task", "--passphrase-file", `${RUN}/secret/pass`, "--purpose", "x", "--resources", "tickets", "deploy-bot");
+  must(past.includes("security key"), past);
+  await bob.go("/agents", "AI agents");
+  await bob.locator("article", { hasText: "deploy-bot" }).getByRole("button", { name: "Give a task" }).click();
+  const d = dialog(bob);
+  await d.getByLabel("Purpose").fill("Roll out version 7");
+  await d.getByRole("checkbox", { name: /^tickets\b(?!-)/ }).first().check();
+  await d.getByLabel("Approval passphrase").fill(pass);
+  await btn(d, "Sign and start").click();
+  await toast(bob, "deploy-bot may start");
+  await until("task", () => lockdown("bob", "status", "--json").includes("Roll out") || bob.getByText("Roll out version 7").count());
+});
+
 await check("adding a person to a group shows what they gain, then takes effect", async () => {
   await bob.go("/people", "People");
   await btn(bob, "Add person").click();

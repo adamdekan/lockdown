@@ -1,3 +1,5 @@
+import type { Touch } from './useKeys'
+
 // Every call goes to the lockdown program on this device. The token comes in
 // the address fragment, stays in this tab and is removed from the address bar.
 const token = (() => {
@@ -10,7 +12,7 @@ const token = (() => {
 })()
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly locked?: 'admin' | 'auditor') { super(message) }
+  constructor(message: string, readonly status: number, readonly locked?: 'admin' | 'auditor', readonly touch?: Touch) { super(message) }
 }
 
 async function send(path: string, body?: unknown, signal?: AbortSignal) {
@@ -23,17 +25,20 @@ async function send(path: string, body?: unknown, signal?: AbortSignal) {
   }
   if (!r.ok) {
     const j = await r.json().catch(() => ({ error: r.statusText }))
-    throw new ApiError(j.error, r.status, j.locked)
+    throw new ApiError(j.error, r.status, j.locked, j.touch)
   }
   return r
 }
 
 export function useApi() {
   const unlock = useUnlock()
-  // A call that needs an unlocked key asks for the passphrase and tries again.
+  const { touch } = useKeys()
+  // A call that needs an unlocked key or a security key asks for it and tries again.
   async function raw(path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
     try { return await send(path, body, signal) } catch (e) {
       if (e instanceof ApiError && e.locked && await unlock.ask(e.locked)) return send(path, body, signal)
+      // The program keeps what is to be signed and waits for the security key.
+      if (e instanceof ApiError && e.touch) return send(path, { ...body as object, touch: await touch(e.touch) }, signal)
       throw e
     }
   }

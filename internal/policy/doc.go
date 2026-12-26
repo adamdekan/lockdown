@@ -5,7 +5,12 @@ package policy
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,8 +59,10 @@ type Doc struct {
 	Resources []*Resource         `json:"resources,omitempty" yaml:"resources"`
 	Secrets   []*Secret           `json:"secrets,omitempty" yaml:"secrets"`
 	Routes    []*Route            `json:"routes,omitempty" yaml:"routes"`
-	Cedar     string              `json:"cedar" yaml:"cedar"`
-	Tests     []Test              `json:"tests,omitempty" yaml:"tests"`
+	// SecurityKeys are the FIDO2 keys of people. Whoever has one here must use it for approvals and tasks.
+	SecurityKeys []SecurityKey `json:"security_keys,omitempty" yaml:"security_keys"`
+	Cedar        string        `json:"cedar" yaml:"cedar"`
+	Tests        []Test        `json:"tests,omitempty" yaml:"tests"`
 	// OfflineMax is how long gateways keep serving on cached state when no
 	// control server answers. It bounds how long a revocation can be delayed.
 	OfflineMax Duration `json:"offline_max" yaml:"offline_max"`
@@ -84,6 +91,54 @@ type DNS struct {
 type Auditor struct {
 	User      string `json:"user" yaml:"user"`
 	Recipient string `json:"recipient" yaml:"recipient"`
+}
+
+// SecurityKey is the public part of a FIDO2 key.
+type SecurityKey struct {
+	User string `json:"user" yaml:"user"`
+	Name string `json:"name" yaml:"name"`
+	ID   string `json:"id" yaml:"id"`   // credential id, base64url
+	Key  string `json:"key" yaml:"key"` // public key, SPKI in base64url
+}
+
+// Check tells whether the key can be used at all.
+func (k *SecurityKey) Check() error {
+	id, err := base64.RawURLEncoding.DecodeString(k.ID)
+	if err != nil || len(id) == 0 || len(id) > 1023 {
+		return errors.New("bad credential id")
+	}
+	der, err := base64.RawURLEncoding.DecodeString(k.Key)
+	if err != nil {
+		return errors.New("bad public key")
+	}
+	pub, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return errors.New("bad public key")
+	}
+	switch p := pub.(type) {
+	case *ecdsa.PublicKey, ed25519.PublicKey:
+	case *rsa.PublicKey:
+		if p.N.BitLen() < 2048 {
+			return errors.New("the RSA key is too short")
+		}
+	default:
+		return errors.New("unknown kind of public key")
+	}
+	if k.User == "" || k.Name == "" || len(k.Name) > 60 {
+		return errors.New("user and name are required")
+	}
+	return nil
+}
+
+// KeysOf lists a person's security keys.
+func (d *Doc) KeysOf(user string) []SecurityKey {
+	var out []SecurityKey
+	for _, k := range d.SecurityKeys {
+		if user != "" && strings.EqualFold(k.User, user) {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 type Resource struct {
@@ -122,11 +177,12 @@ type Inject struct {
 }
 
 type Approval struct {
-	By         []string `json:"by,omitempty" yaml:"by"` // group:x or user
-	Count      int      `json:"count,omitempty" yaml:"count"`
-	NoSponsor  bool     `json:"no_sponsor,omitempty" yaml:"no_sponsor"`
-	MaxWindow  Duration `json:"max_window,omitempty" yaml:"max_window"`
-	PerRequest bool     `json:"per_request,omitempty" yaml:"per_request"` // bind approval to the exact call
+	By          []string `json:"by,omitempty" yaml:"by"` // group:x or user
+	Count       int      `json:"count,omitempty" yaml:"count"`
+	NoSponsor   bool     `json:"no_sponsor,omitempty" yaml:"no_sponsor"`
+	MaxWindow   Duration `json:"max_window,omitempty" yaml:"max_window"`
+	PerRequest  bool     `json:"per_request,omitempty" yaml:"per_request"`   // bind approval to the exact call
+	SecurityKey bool     `json:"security_key,omitempty" yaml:"security_key"` // only people with a security key can approve
 }
 
 type Limits struct {
@@ -289,6 +345,17 @@ func (d *Doc) Normalize() error {
 				return fmt.Errorf("secret %q: resource %q does not use it", s.Name, s.Resource)
 			}
 		}
+	}
+	for i := range d.SecurityKeys {
+		k := &d.SecurityKeys[i]
+		k.User = strings.ToLower(k.User)
+		if err := k.Check(); err != nil {
+			return fmt.Errorf("security key %q of %q: %w", k.Name, k.User, err)
+		}
+		if seen["k/"+k.ID] {
+			return fmt.Errorf("security key %q of %q is listed twice", k.Name, k.User)
+		}
+		seen["k/"+k.ID] = true
 	}
 	for _, r := range d.Resources {
 		e := func(f string, a ...any) error { return fmt.Errorf("resource %q: "+f, append([]any{r.Name}, a...)...) }

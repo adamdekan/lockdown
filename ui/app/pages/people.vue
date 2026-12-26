@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import type { KeyOffer } from '~/utils/types'
+
 const { net, now } = useNet()
 const { doc, edit } = useDraft()
 const route = useRoute()
@@ -17,6 +19,10 @@ const cur = computed(() => people.value.find(p => p.u === look.value) || (look.v
 const groups = computed(() => Object.keys(doc.value.groups || {}).sort())
 const uses = (g: string) => doc.value.cedar.split(`Group::"${g}"`).length - 1 + (doc.value.resources || []).filter(r => r.approval.by?.includes('group:' + g)).length
 function toggle(g: string, u: string) { edit((d) => { const l = d.groups![g]!; d.groups![g] = l.includes(u) ? l.filter(x => x !== u) : [...l, u] }) }
+const offers = computed(() => net.value.key_offers.filter(o => !doc.value.security_keys?.some(k => k.id === o.key.id)))
+const keysOf = (u: string) => (doc.value.security_keys || []).filter(k => k.user === u)
+const accept = (o: KeyOffer) => edit((d) => { (d.security_keys ||= []).push({ ...o.key }) })
+const dropKey = (id: string) => edit((d) => { d.security_keys = d.security_keys!.filter(k => k.id !== id) })
 const email = ref('')
 function add() {
   const u = email.value.trim().toLowerCase()
@@ -35,16 +41,19 @@ const drop = (g: string) => edit((d) => { d.groups = Object.fromEntries(Object.e
     <PageHead title="People" text="Groups decide what a person can reach. Changes are collected and take effect when an admin signs them.">
       <UButton color="neutral" variant="subtle" icon="i-lucide-user-plus" @click="group = groups[0] || ''; adding = true">Add person</UButton><UButton v-if="net.admin.present" icon="i-lucide-send" @click="inviting = true">Invite device</UButton>
     </PageHead>
+    <Panel v-if="net.admin.present && offers.length" title="New security keys" text="Ask the person to read you the code from their settings page. Accept the key only if it is the same." class="mb-4">
+      <ul class="divide-y divide-default -my-3"><li v-for="o in offers" :key="o.id" class="py-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm"><UIcon name="i-lucide-usb" class="size-5 text-muted" /><div class="flex-1 min-w-48"><p class="font-medium break-all">{{ o.key.user }}</p><p class="text-muted">{{ o.key.name }}</p></div><KeyCode :of="o.key" /><UButton size="sm" variant="subtle" icon="i-lucide-check" @click="accept(o)">Add to draft</UButton></li></ul>
+    </Panel>
     <UTabs v-model="tab" :content="false" size="sm" class="mb-4 w-full sm:w-72" :items="[{ label: 'People', value: 'people', badge: people.length }, { label: 'Groups', value: 'groups', badge: groups.length }]" />
     <Panel v-if="tab === 'people'" flush>
       <div class="p-3 lg:px-5"><UInput v-model="q" size="sm" icon="i-lucide-search" placeholder="Filter" class="w-full sm:w-64" aria-label="Filter people" /></div>
       <table class="grid-table">
-        <thead><tr><th>Person</th><th>Groups</th><th>Role</th><th>Devices</th><th>AI agents</th><th>Last sign-on</th></tr></thead>
+        <thead><tr><th>Person</th><th>Groups</th><th>Role</th><th>Devices</th><th>AI agents</th><th>Security key</th><th>Last sign-on</th></tr></thead>
         <tbody>
           <tr v-for="p in people" :key="p.u" data-click tabindex="0" @click="look = p.u" @keydown.enter="look = p.u">
             <td data-lead><span class="flex items-center gap-3 min-w-0"><UAvatar :alt="p.u" size="sm" /><b class="font-medium break-all">{{ p.u }}</b><UBadge v-if="p.gone" color="error" variant="subtle" size="sm">Offboarded</UBadge></span></td>
             <td data-label="Groups"><span v-if="p.groups.length" class="inline-flex flex-wrap gap-1 justify-end md:justify-start"><UBadge v-for="g in p.groups" :key="g" size="sm" color="neutral" variant="soft">{{ g }}</UBadge></span><span v-else class="text-dimmed">none</span></td>
-            <td data-label="Role">{{ p.roles.join(', ') || 'User' }}</td><td data-label="Devices" class="num">{{ p.devices.length }}</td><td data-label="AI agents" class="num">{{ p.agents.length }}</td><td data-label="Last sign-on">{{ p.sso ? ago(p.sso, now) : 'never' }}</td>
+            <td data-label="Role">{{ p.roles.join(', ') || 'User' }}</td><td data-label="Devices" class="num">{{ p.devices.length }}</td><td data-label="AI agents" class="num">{{ p.agents.length }}</td><td data-label="Security key">{{ keysOf(p.u).length || 'none' }}</td><td data-label="Last sign-on">{{ p.sso ? ago(p.sso, now) : 'never' }}</td>
           </tr>
         </tbody>
       </table>
@@ -68,6 +77,9 @@ const drop = (g: string) => edit((d) => { d.groups = Object.fromEntries(Object.e
           <section><h3 class="text-sm font-medium mb-2">Devices and agents</h3>
             <NuxtLink v-for="n in [...cur.devices, ...cur.agents]" :key="n.id" :to="n.kind === 'agent' ? '/agents/' + n.name : '/devices?name=' + n.name" class="flex items-center gap-3 py-2 text-sm hover:underline"><Kind :kind="n.kind" size="sm" />{{ n.name }}</NuxtLink>
             <p v-if="!cur.devices.length && !cur.agents.length" class="text-sm text-muted">None.</p>
+          </section>
+          <section v-if="keysOf(cur.u).length"><h3 class="text-sm font-medium mb-2">Security keys</h3>
+            <div v-for="k in keysOf(cur.u)" :key="k.id" class="flex items-center gap-3 py-1.5 text-sm"><UIcon name="i-lucide-usb" class="size-4 text-muted" /><span class="flex-1 truncate">{{ k.name }}</span><KeyCode :of="k" /><UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-x" :aria-label="'Remove security key ' + k.name" @click="dropKey(k.id)" /></div>
           </section>
           <PersonAccess :who="cur.u" />
         </div>

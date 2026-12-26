@@ -321,6 +321,9 @@ func decideRequest(ctx context.Context, l *node.Local, id string, yes bool, comm
 	now := time.Now()
 	e, err := trust.Sign(st.Net, trust.KApproval, trust.Approval{ID: trust.NewID(), Request: id, RequestHash: st.ReqHash[id], Approve: yes,
 		Node: self.ID, Comment: comment, Created: now, NotAfter: now.Add(r.Window)}, k)
+	if err == nil && yes { // refusing takes nothing but the approval key
+		e, err = confirm(ctx, st, self.User, e)
+	}
 	if err != nil {
 		return err
 	}
@@ -400,10 +403,17 @@ func giveTask(ctx context.Context, l *node.Local, agent, purpose string, resourc
 	now := time.Now()
 	t := trust.Task{ID: trust.NewID(), Agent: n.Name, Node: self.ID, Purpose: purpose, Resources: resources, Created: now, NotAfter: now.Add(dur)}
 	e, err := trust.Sign(st.Net, trust.KTask, t, k)
+	if err == nil {
+		e, err = confirm(ctx, st, self.User, e)
+	}
 	if err != nil {
 		return "", err
 	}
-	return t.ID, l.Call(ctx, "POST", "/put", e, nil)
+	id, err := trust.ItemID(e)
+	if err != nil {
+		return "", err
+	}
+	return id, l.Call(ctx, "POST", "/put", e, nil)
 }
 
 func cmdKill(ctx context.Context, args []string) error {

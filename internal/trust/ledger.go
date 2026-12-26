@@ -82,7 +82,7 @@ func (l *Ledger) anyAdmin(e *Envelope, a *Authority) bool {
 
 func Ephemeral(kind string) bool {
 	switch kind {
-	case KPresence, KSSO, KRequest, KSecret:
+	case KPresence, KSSO, KRequest, KSecret, KKeyOffer:
 		return true
 	}
 	return false
@@ -223,6 +223,7 @@ type State struct {
 	Tasks       map[string]*Task
 	Presence    map[string]*Presence
 	SSO         map[string]*SSO
+	KeyOffers   []*KeyOffer
 	byWG        map[string]*Node
 	byIP        map[netip.Addr]*Node
 	byName      map[string]*Node
@@ -469,7 +470,7 @@ func (l *Ledger) fold() *State {
 			continue
 		}
 		n := s.Nodes[ap.Node]
-		if n == nil || n.Kind != "human" || n.ApproveKey == "" || !l.signedBy(it.Env, n.ApproveKey) {
+		if n == nil || n.Kind != "human" || n.ApproveKey == "" || !l.signedBy(it.Env, n.ApproveKey) || ap.Approve && !l.touched(s, it.Env, n.User) {
 			continue
 		}
 		if s.Dead["approval/"+ap.ID+"/"] != "" || s.Dead["approval/"+ap.ID+"/"+n.User] != "" {
@@ -483,7 +484,7 @@ func (l *Ledger) fold() *State {
 			continue
 		}
 		n := s.Nodes[t.Node]
-		if n == nil || n.Kind != "human" || n.ApproveKey == "" || !l.signedBy(it.Env, n.ApproveKey) {
+		if n == nil || n.Kind != "human" || n.ApproveKey == "" || !l.signedBy(it.Env, n.ApproveKey) || !l.touched(s, it.Env, n.User) {
 			continue
 		}
 		if s.Dead["task/"+t.ID+"/"] != "" || s.Dead["task/"+t.ID+"/"+n.User] != "" {
@@ -498,6 +499,16 @@ func (l *Ledger) fold() *State {
 		}
 		if p, err := decode[Presence](it.Env); err == nil {
 			s.Presence[id] = p
+		}
+	}
+	for _, it := range l.sorted(KKeyOffer) {
+		o := parsed[KeyOffer](l, it.Env)
+		if o == nil {
+			continue
+		}
+		n := s.Nodes[o.Node]
+		if n != nil && n.Kind == "human" && n.ApproveKey != "" && l.signedBy(it.Env, n.ApproveKey) && strings.EqualFold(o.Key.User, n.User) && o.Key.Check() == nil {
+			s.KeyOffers = append(s.KeyOffers, o)
 		}
 	}
 	for id, it := range l.items[KSSO] {
@@ -660,6 +671,8 @@ func (s *State) ApproverOK(r *Request, approver *Node) error {
 		return errors.New("you cannot approve your own request")
 	case strings.EqualFold(approver.User, req.User) && res.Approval.NoSponsor:
 		return errors.New("the sponsor cannot approve its own agent here")
+	case res.Approval.SecurityKey && len(s.Policy.KeysOf(approver.User)) == 0:
+		return errors.New("approvals here need a security key, and you have none in the policy")
 	}
 	return nil
 }
