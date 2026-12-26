@@ -38,13 +38,17 @@ class H(BaseHTTPRequestHandler):
             return self.reply(201, TICKETS[-1])
         if self.path == "/mcp" and self.command == "POST":
             m = json.loads(body)
-            if m["method"] == "tools/list":
-                r = {"tools": [{"name": "search"}, {"name": "delete_everything"}]}
+            if "id" not in m:
+                return self.reply(202, {})
+            if m["method"] == "initialize":
+                r = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "tickets", "version": "1"}}
+            elif m["method"] == "tools/list":
+                r = {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in ("search", "delete_everything")]}
             elif m["method"] == "tools/call":
                 CALLS.append(m["params"]["name"])
                 r = {"content": [{"type": "text", "text": "ran " + m["params"]["name"]}]}
             else:
-                r = {}
+                return self.reply(200, {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no such method"}})
             return self.reply(200, {"jsonrpc": "2.0", "id": m.get("id"), "result": r})
         if self.path == "/calls":
             return self.reply(200, CALLS)

@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"net/url"
@@ -93,5 +95,26 @@ func TestSimpleCommand(t *testing.T) {
 		if simpleRE.MatchString(c) != want {
 			t.Errorf("%q", c)
 		}
+	}
+}
+
+func TestMCPRefuse(t *testing.T) {
+	ask := func(body string) (map[string]any, bool) {
+		w := httptest.NewRecorder()
+		ok := mcpRefuse(w, []byte(body), "approval_required", "needs an approval", "abc")
+		m := map[string]any{}
+		json.Unmarshal(w.Body.Bytes(), &m)
+		return m, ok
+	}
+	m, ok := ask(`{"jsonrpc":"2.0","id":"x1","method":"tools/call","params":{"name":"a"}}`)
+	r, _ := m["result"].(map[string]any)
+	if !ok || m["id"] != "x1" || r["isError"] != true || !strings.Contains(fmt.Sprint(r["content"]), "needs an approval (request abc)") {
+		t.Error(m)
+	}
+	if m, ok = ask(`{"jsonrpc":"2.0","id":7,"method":"tools/list"}`); !ok || m["id"] != 7.0 || m["error"] == nil || m["result"] != nil {
+		t.Error(m)
+	}
+	if _, ok = ask(`{"jsonrpc":"2.0","method":"notifications/initialized"}`); ok {
+		t.Error("answered a notification")
 	}
 }

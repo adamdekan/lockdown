@@ -53,6 +53,8 @@ code is there but no test covers it.
 | Notifications to the phone without content | Unit tested against a stand-in for the push service |
 | HTTP APIs: credential added, answers cleaned | Proven |
 | MCP servers: rules per tool | Proven |
+| Address where hosted assistants sign in (OAuth as in the Model Context Protocol), with the same rules and approvals | Proven with its Python and TypeScript SDKs and Dex. **Not tried with a real hosted product** |
+| The identity provider vouches for an assistant (ID-JAG) | Unit tested. Not tried with a real provider |
 | Raw TCP | Proven |
 | Vault that the server can't read, rotation without the server learning it | Proven for PostgreSQL, MySQL and SSH keys |
 | Scheduled rotation | Built |

@@ -51,6 +51,23 @@
     | where array_length(Places) >= 5
   once: principal
   spl: type="agent.egress" outcome="deny" | dedup id | stats dc(detail.to) AS n values(detail.to) AS places latest(user) AS sponsor by principal | where n >= 5
+- id: foreign-agent-sign-in
+  name: Refused sign-ins to an agent from outside
+  why: Somebody tries to use an agent that another person answers for, or an assistant was tricked into it. The entries name the person who logged in.
+  severity: Medium
+  tactics: [InitialAccess]
+  techniques: [T1078]
+  every: 15
+  look_back: 60
+  entity: Principal
+  kql: |
+    Lockdown_CL
+    | where EventType == "agent.signin" and Outcome == "denied"
+    | summarize arg_max(TimeGenerated, *) by EventId
+    | summarize Refused = count(), People = make_set(tostring(Detail["person"]), 20), Sponsor = take_any(AccountableUser), TimeGenerated = max(TimeGenerated) by Principal
+    | where Refused >= 3
+  once: principal
+  spl: type="agent.signin" outcome="denied" | dedup id | stats count AS refused values(detail.person) AS people latest(user) AS sponsor by principal | where refused >= 3
 - id: many-refusals
   name: Many refusals for one person or agent
   why: A misconfigured tool, a stolen device, or an attempt to find a way in. Ask the person first.

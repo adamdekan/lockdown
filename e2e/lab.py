@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A small internet made of Linux network namespaces, for end-to-end tests.
 
-  203.0.113.0/24 "internet":  ctl1 .10  ctl2 .11  relay3 .12  ctldb .15  idp .20
+  203.0.113.0/24 "internet":  ctl1 .10  ctl2 .11  relay3 .12  ctldb .15  idp .20  hub .40
      natA .101  home office    alice 192.168.1.2, bob 192.168.1.3
      natB .102  symmetric NAT  agent 192.168.2.2 (no privileges, user space)
      natC .103  data center    gw1 10.10.0.2, gw2 10.10.0.3, router 10.10.0.4,
@@ -42,7 +42,7 @@ AGENT_UID = "12345"
 MYSQL = pathlib.Path(os.environ.get("MYSQL_ROOT", "/opt/mysql84"))  # the unpacked mysql:8.4 image
 S3 = pathlib.Path("/opt/versitygw")
 
-INET = {"ctl1": 10, "ctl2": 11, "relay3": 12, "ctldb": 15, "idp": 20, "phone": 30}
+INET = {"ctl1": 10, "ctl2": 11, "relay3": 12, "ctldb": 15, "idp": 20, "phone": 30, "hub": 40}
 SITES = {
     "natA": (101, "192.168.1", {"alice": 2, "bob": 3}),
     "natB": (102, "192.168.2", {"agent": 2}),
@@ -469,7 +469,8 @@ def idp():
         "issuer": "https://203.0.113.20:5556", "storage": {"type": "memory"},
         "web": {"https": "203.0.113.20:5556", "tlsCert": f"{d}/c.pem", "tlsKey": f"{d}/k.pem"},
         "frontend": {"dir": DEXWEB}, "oauth2": {"skipApprovalScreen": True},
-        "staticClients": [{"id": "lockdown", "name": "Lockdown", "public": True, "redirectURIs": ["http://127.0.0.1:7777/callback"]}],
+        "staticClients": [{"id": "lockdown", "name": "Lockdown", "public": True, "redirectURIs": ["http://127.0.0.1:7777/callback"]},
+                          {"id": "lockdown-agents", "name": "Assistants", "secret": "synthetic-client-secret", "redirectURIs": ["https://203.0.113.40/callback"]}],
         "enablePasswordDB": True,
         "staticPasswords": [{"email": f"{u}@acme.test", "hash": h, "username": u, "userID": u, "groups": []} for u in ("alice", "bob", "dora")]}))
     start("idp", "idp", [DEX, "serve", d / "conf.yaml"])
@@ -696,7 +697,7 @@ NODES = {
 
 def node(name, *more, prog=None):
     ns, extra = NODES[name]
-    names = {"alice": "alice-pc", "bob": "bob-pc", "agent": "triage-bot", "dorabot": "dora-bot"}
+    names = {"alice": "alice-pc", "bob": "bob-pc", "agent": "triage-bot", "dorabot": "dora-bot", "one": "assist-one", "two": "assist-two"}
     d = RUN / "node" / name
     if not d.exists():
         d.mkdir(parents=True)

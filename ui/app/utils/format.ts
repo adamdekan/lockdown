@@ -87,10 +87,11 @@ export function download(name: string, body: BlobPart, type = 'application/octet
 
 const events: Record<string, string> = {
   'session.request': 'Asked for', 'session.start': 'Session opened', 'session.end': 'Session closed', 'session.terminate': 'Session cut', 'recording.expire': 'Recording deleted, its time was over,', 'directory.user': 'Identity provider: person', 'directory.group': 'Identity provider: group, person', 'http.request': 'API call', 'http.response': 'API answer',
-  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', 'secret.rewrap': 'Re-encrypted for the current gateways:', flow: 'Connection', 'agent.start': 'Started confined', 'agent.end': 'Confined run ended', 'agent.egress': 'Way out'
+  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', 'secret.rewrap': 'Re-encrypted for the current gateways:', flow: 'Connection', 'agent.start': 'Started confined', 'agent.end': 'Confined run ended', 'agent.egress': 'Way out', 'agent.signin': 'Assistant signed in'
 }
-export function eventText(e: { type: string, action?: string, resource?: string, detail?: Record<string, string> }) {
+export function eventText(e: { type: string, outcome?: string, action?: string, resource?: string, detail?: Record<string, string> }) {
   if (e.type === 'agent.egress') return `Way out to ${e.detail?.to}`
+  if (e.type === 'agent.signin') return `${e.outcome === 'ok' ? 'Assistant signed in' : 'Assistant refused'}: ${e.detail?.client || 'unknown'}${e.detail?.person ? ', by ' + e.detail.person : ''}`
   if (e.type === 'agent.start') return `Started confined: ${e.detail?.command} in ${e.detail?.project}`
   const on = e.resource ? ' ' + (e.type === 'flow' ? 'to ' : e.type.startsWith('secret') ? '' : 'on ') + e.resource : ''
   if (e.type === 'session.request') return actionName(e.action || '') + on

@@ -1,0 +1,32 @@
+# The node of one hosted agent. First start, as the user lockdown-agents:
+# lockdown up --dir /var/lib/lockdown-agents/NAME --userspace --token-file FILE
+[Unit]
+Description=Lockdown agent %i
+After=network-online.target
+Wants=network-online.target
+Before=lockdown-agents.service
+
+[Service]
+User=lockdown-agents
+ExecStart=/usr/local/bin/lockdown up --dir /var/lib/lockdown-agents/%i --userspace
+StateDirectory=lockdown-agents
+StateDirectoryMode=0700
+Restart=always
+RestartSec=2
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

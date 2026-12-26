@@ -60,6 +60,7 @@ Installers for Linux, Windows and macOS, and an icon that needs no terminal: [pa
 | Cut an agent off | `lockdown kill agent triage-bot` |
 | Start an AI agent so that it can't use your own access | `lockdown agent run -- COMMAND`, see [below](#run-an-agent-confined) |
 | Connect an AI agent | MCP server over stdio: `lockdown mcp` |
+| Connect an assistant that runs elsewhere | `lockdown agent serve`, see [below](#assistants-that-run-elsewhere) |
 | Check the log, replay a session | `lockdown audit verify`, `lockdown replay SESSION` |
 | Hand the log to Splunk, Sentinel or another SIEM | `lockdown audit forward`, see [deploy/siem](deploy/siem/README.md) |
 | Rotate a credential | `lockdown secret rotate orders-admin` |
@@ -144,6 +145,38 @@ Start, end and each address it asked for are in the signed log. When it changed 
 themselves later, such as git hooks or `package.json`, you are told at the end. **Linux only so far.** It needs no root
 and doesn't start if a wall can't be built. On Ubuntu 24.04 the package brings the needed permission. What stays
 possible: it can damage the project folder, and send what it reads there to every host you allow.
+
+### Assistants that run elsewhere
+
+An assistant in a browser or at a provider can't join the network. This gives it an address where it signs in and then
+works as one of your agents, with the same rules, tasks, approvals and log:
+
+```sh
+lockdown admin invite --kind agent --name helpdesk --user you@example.com > helpdesk.token
+lockdown up --dir /var/lib/lockdown-agents/helpdesk --userspace --token-file helpdesk.token &
+lockdown agent serve --config agents.yaml        # see deploy/agents.example.yaml
+```
+
+Enter one of these in the assistant, where it asks for a custom connector or a remote MCP server:
+
+| Address | What the assistant gets |
+|---|---|
+| `https://agents.example.com/helpdesk` | The agent's tools: databases, SSH, HTTP and asking for access |
+| `https://agents.example.com/helpdesk/tickets-mcp` | One internal MCP server, and nothing else |
+
+- **Who gets in:** you log in at your identity provider, and only the person who answers for the agent is let through.
+  The hosts that assistants may come from are on a list. Before the login you see which assistant asks, and from where.
+- **What it may do** is decided by the gateways as for every agent. When it needs a task or an approval, the assistant
+  reads that as the answer of the tool and can tell you.
+- **Ending it:** `lockdown kill agent helpdesk` ends the agent and every sign-in to it.
+
+Rules usually ask for a task even to list the tools of an MCP server. To connect ahead of the first task, allow only the list:
+`permit (principal == Agent::"helpdesk", action == Action::"mcp:list", resource == Resource::"tickets-mcp");`
+
+It speaks the authorization of the Model Context Protocol (2026-07-28): client metadata documents, registration for
+older clients, and enterprise-managed authorization, where your identity provider vouches for the assistant.
+It is proven with the Python and TypeScript SDKs of the protocol. **It wasn't tried with a real hosted product**, because
+that needs a public address.
 
 ### Beside Tailscale or another VPN
 

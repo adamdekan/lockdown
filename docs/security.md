@@ -27,6 +27,14 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   - Hidden files are found by their name. A password in another file of the project is readable, also in the git history.
   - Sockets inside the project folder can be used by the agent.
   - An agent started in any other way than this one is not confined.
+- **Assistants that run elsewhere** (`lockdown agent serve`). What a tool answers goes to the provider of the assistant.
+  Give such an agent only what may leave the company, with short tasks.
+  - The machine with the address holds the keys of its agents. Whoever takes it over can work as these agents, within
+    their tasks and approvals, and can't sign a task or an approval. Give it nothing else to do.
+  - It faces the internet. It accepts only listed hosts, limits attempts per network, and shows no page with a password.
+  - An access token is valid for 10 minutes for one address. A refresh token changes with every use, and a copied one ends the sign-in.
+  - A program on your computer can claim any name before the login. Go on only if you have just started it.
+  - The login is checked by this machine, not by the gateways. The gateways check the agent, its task and its approvals.
 - **Withheld revocations.** `offline_max` in the policy (24 hours by default, set it
   lower for critical systems) ends access when a gateway reaches **no** control server.
   It doesn't help against a **hostile** one that answers but leaves out a revocation. If you

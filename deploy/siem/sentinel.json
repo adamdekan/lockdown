@@ -332,6 +332,48 @@
       "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
       "apiVersion": "2023-02-01",
       "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/bbd68d6b-e7eb-5456-b1ab-ee1086c7f318')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: Refused sign-ins to an agent from outside",
+        "description": "Somebody tries to use an agent that another person answers for, or an assistant was tricked into it. The entries name the person who logged in.",
+        "severity": "Medium",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType == \"agent.signin\" and Outcome == \"denied\"\n| summarize arg_max(TimeGenerated, *) by EventId\n| summarize Refused = count(), People = make_set(tostring(Detail[\"person\"]), 20), Sponsor = take_any(AccountableUser), TimeGenerated = max(TimeGenerated) by Principal\n| where Refused >= 3\n",
+        "queryFrequency": "PT15M",
+        "queryPeriod": "PT60M",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "InitialAccess"
+        ],
+        "techniques": [
+          "T1078"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Account",
+            "fieldMappings": [
+              {
+                "identifier": "Name",
+                "columnName": "Principal"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
       "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/389970be-0b17-51be-a903-c7eb52b66ef6')]",
       "dependsOn": [
         "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"

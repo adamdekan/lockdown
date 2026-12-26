@@ -15,10 +15,14 @@ import (
 func TestCallsOfOneNodeAreBounded(t *testing.T) {
 	g := &Gateway{}
 	g.bodies.Share = maxBodies
-	codes := make(chan int, 100)
+	codes, good := make(chan int, 100), make(chan int, 1)
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, done, code, _ := g.readBody(w, r, r.Header.Get("Node"))
 		defer done()
+		if r.Header.Get("Node") == "good" {
+			good <- code
+			return
+		}
 		codes <- code
 	}))
 	t.Cleanup(s.Close)
@@ -47,7 +51,7 @@ func TestCallsOfOneNodeAreBounded(t *testing.T) {
 		}
 	}
 	send("good", maxCall, maxCall)
-	if c := <-codes; c != 0 {
+	if c := <-good; c != 0 {
 		t.Fatal("others are locked out:", c)
 	}
 }

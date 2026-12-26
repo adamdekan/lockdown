@@ -137,7 +137,9 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 			if kind == "" {
 				kind = "denied"
 			}
-			refuse(w, http.StatusForbidden, kind, de.Msg, de.Request)
+			if res.Type != "mcp" || !mcpRefuse(w, body, kind, de.Msg, de.Request) {
+				refuse(w, http.StatusForbidden, kind, de.Msg, de.Request)
+			}
 			return
 		}
 		g.forward(w, r, body, a, &z, nil)
@@ -191,10 +193,10 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 		Transport:     g.transport(res.Name+policy.Digest(res.TLS.CA, res.TLS.ServerName, target.Host), &http.Transport{DialContext: netx.Dial, TLSClientConfig: tc, DisableCompression: true, IdleConnTimeout: time.Minute}),
 		FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) {
-			if res.Type == "mcp" && target.Path != "" {
-				p.Out.URL.Path, p.Out.URL.RawPath = "", "" // the policy names the whole address
-			}
 			p.SetURL(target)
+			if res.Type == "mcp" && target.Path != "" {
+				p.Out.URL.Path, p.Out.URL.RawPath = target.Path, target.RawPath // the policy names the whole address
+			}
 			p.Out.Host = target.Host
 			p.Out.Header.Set("Accept-Encoding", "identity") // compressed output could not be inspected
 			p.Out.Header.Del("Range")
@@ -268,6 +270,35 @@ func (w finalOnly) WriteHeader(code int) {
 }
 
 func (w finalOnly) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// mcpRefuse answers in the caller's own protocol. MCP clients show nothing of
+// an HTTP error, so an assistant would never learn that it needs a task or an
+// approval. A refused tool call is a result that the model gets to read.
+func mcpRefuse(w http.ResponseWriter, body []byte, kind, msg, req string) bool {
+	var m struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	if json.Unmarshal(body, &m) != nil || len(m.ID) == 0 || m.Method == "" {
+		return false // nobody waits for an answer
+	}
+	data := map[string]string{"error": kind}
+	if req != "" {
+		data["request"] = req
+		if !strings.Contains(msg, req) {
+			msg += " (request " + req + ")"
+		}
+	}
+	a := map[string]any{"jsonrpc": "2.0", "id": m.ID}
+	if m.Method == "tools/call" {
+		a["result"] = map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": msg}}, "_meta": map[string]any{"lockdown/refused": data}}
+	} else {
+		a["error"] = map[string]any{"code": -32000, "message": msg, "data": data}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(a)
+	return true
+}
 
 // mcpEndpoint keeps callers on the address of the MCP server. Other paths of
 // the same host would get the credential without any rule that names them.

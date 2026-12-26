@@ -22,6 +22,7 @@ import lab
 from lab import BIN, NODES, PASS, RUN, ld, sh, start, status, stop, wait
 
 NODE = shutil.which("node")
+TOOLS = pathlib.Path(os.environ.get("NODE_TOOLS", "/opt/node-tools"))
 RESULTS = []
 T0 = time.time()
 GWPORT = 8200
@@ -560,7 +561,7 @@ def agent_checks(ag):
     r = mcp('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{}}}')
     check("proxied MCP server: allowed tool runs", r.get("result", {}).get("content", [{}])[0].get("text") == "ran search", r)
     r = mcp('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_everything","arguments":{}}}')
-    check("proxied MCP server: other tools are refused", r.get("error") == "denied", r)
+    check("proxied MCP server: other tools are refused, in words that the model can read", r.get("result", {}).get("isError") and "denied" in r["result"]["content"][0]["text"], r)
     r = mcp('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_everything","name":"search","arguments":{}}}')
     calls = http("bob", "/calls").stdout
     check("a duplicate key trick cannot smuggle a tool past policy", "delete_everything" not in calls, "server saw " + calls)
@@ -1364,6 +1365,162 @@ def released_011():
     return old
 
 
+HOSTED = "https://203.0.113.40"
+HOSTED_POLICY = "\n" + "".join(f"""  @id("{x}-reads") permit (principal == Agent::"{x}", action in [Action::"mcp:list", Action::"db:read"], resource) when {{ context.task }};
+  @id("{x}-tools") permit (principal == Agent::"{x}", action == Action::"mcp:call", resource) when {{ context.task && (context.tool == "search" || context.approved) }};
+""" for x in ("assist-one", "assist-two")) + """  @id("hosted-list") permit (principal == Agent::"assist-one", action == Action::"mcp:list", resource == Resource::"tickets-mcp");
+"""
+
+
+class Assistant:
+    """A real MCP client that runs outside, and the browser of its person."""
+
+    def __init__(self, *cmd, env=None):
+        self.p = subprocess.Popen(["ip", "netns", "exec", "phone", "env", *(f"{k}={v}" for k, v in (env or {}).items()), *map(str, cmd)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(RUN / "log/assistant.log", "a"), text=True)
+
+    def hear(self):
+        return json.loads(self.p.stdout.readline() or '{"failed": "it is gone"}')
+
+    def ask(self, *x):
+        self.p.stdin.write((x[0] if len(x) == 1 else json.dumps(x)) + "\n")
+        self.p.stdin.flush()
+        return self.hear()
+
+    def sign_in(self, email):
+        """Returns what the assistant says and the page that asked the person."""
+        o = self.hear()
+        if "open" not in o:
+            return o, ""
+        jar = RUN / f"jar-{secrets.token_hex(4)}"
+        curl = ["curl", "-sk", "--noproxy", "*", "-b", jar, "-c", jar, "-w", "\n%{url_effective}\n%{redirect_url}"]
+        page = sh([*curl, o["open"]], ns="phone").stdout
+        if 'name="ask"' not in page:
+            return {"failed": page}, page
+        v = html.unescape(re.search(r'name="ask" value="([^"]+)"', page).group(1))
+        r = sh([*curl, "--data-urlencode", "ask=" + v, "-d", "answer=yes", HOSTED + "/consent"], ns="phone").stdout
+        r = sh([*curl, "-L", r.rsplit("\n", 1)[1]], ns="phone").stdout
+        body, eff, _ = r.rsplit("\n", 2)
+        act = urllib.parse.urljoin(eff, html.unescape(re.search(r'action="([^"]+)"', body).group(1)))
+        r = sh([*curl, "--data-urlencode", f"login={email}", "--data-urlencode", "password=synthetic-pass", act], ns="phone").stdout
+        while (to := r.rsplit("\n", 1)[1]) and to.startswith(("https://203.0.113.20", HOSTED)):
+            r = sh([*curl, to], ns="phone").stdout
+        if not to:
+            return {"failed": r}, page
+        return self.ask(to), page
+
+
+def hosted_checks():
+    section("Assistants that run elsewhere, over the MCP endpoint")
+    d = RUN / "hosted"
+    d.mkdir()
+    sh(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -keyout {d}/k.pem -out {d}/c.pem -subj /CN=agents -addext subjectAltName=IP:203.0.113.40,DNS:assistant.test")
+    (d / "secret").write_text("synthetic-client-secret")
+    (d / "roots.pem").write_text((d / "c.pem").read_text())
+    doc = {"client_id": "https://assistant.test:8443/client.json", "client_name": "TypeScript assistant", "redirect_uris": ["https://assistant.test/cb"], "token_endpoint_auth_method": "none"}
+    (d / "web").mkdir()
+    (d / "web/client.json").write_text(json.dumps(doc))
+    e = pathlib.Path("/etc/netns/hub")
+    e.mkdir(parents=True, exist_ok=True)
+    (e / "hosts").write_text("127.0.0.1 localhost\n203.0.113.20 assistant.test\n")
+    start("assistant-web", "idp", [sys.executable, "-c", "import http.server as h,ssl,sys,functools\ns=h.ThreadingHTTPServer(('203.0.113.20',8443),functools.partial(h.SimpleHTTPRequestHandler,directory=sys.argv[1]))\nc=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\nc.load_cert_chain(sys.argv[2],sys.argv[3])\ns.socket=c.wrap_socket(s.socket,server_side=True)\ns.serve_forever()", d / "web", d / "c.pem", d / "k.pem"])
+    text = (RUN / "policy.yaml").read_text().replace("cedar: |\n", "cedar: |" + HOSTED_POLICY, 1)
+    text = text.replace("  - name: tickets-mcp\n", "  - name: tickets-mcp\n    approval: {by: [\"group:sre\"], per_request: true}\n", 1)
+    a, b = text.split("  - name: tickets-mcp\n", 1)  # the MCP server has a path of its own
+    text = a + "  - name: tickets-mcp\n" + b.replace("http://10.10.0.12:8080\n", "http://10.10.0.12:8080/mcp\n", 1)
+    (RUN / "policy.hosted.yaml").write_text(text)
+    lab.admin("policy", "apply", RUN / "policy.hosted.yaml")
+    for n, name, who in (("one", "assist-one", "alice"), ("two", "assist-two", "bob")):
+        lab.invite(n, "--kind", "agent", "--name", name, "--user", who + "@acme.test")
+        NODES[n] = ("hub", ["--userspace"])
+        lab.node(n)
+    wait("the agents' nodes", lambda: all(status(n)["Link"]["ok"] for n in ("one", "two")))
+    (d / "agents.yaml").write_text(f"""url: {HOSTED}
+cert: {d}/c.pem
+key: {d}/k.pem
+state: {d}/state
+login: {{issuer: "https://203.0.113.20:5556", client_id: lockdown-agents, client_secret_file: {d}/secret, ca: {RUN}/idp/c.pem}}
+clients: [assistant.test, localhost]
+agents:
+  - {{path: one, dir: {RUN}/node/one}}
+  - {{path: two, dir: {RUN}/node/two}}
+""")
+    serve = [BIN, "agent", "serve", "--config", d / "agents.yaml"]
+    r = sh([*serve, "--check"], ns="hub", check=False)
+    check("the file that describes the address is checked", r.returncode == 0, out(r))
+    start("hosted", "hub", serve, env={"SSL_CERT_FILE": str(d / "roots.pem"), "NO_PROXY": "*"})
+    wait("the assistant's web server", lambda: sh("nc -z 203.0.113.20 8443", ns="hub", check=False).returncode == 0)
+    wait("the address", lambda: sh(f"curl -sk --noproxy '*' {HOSTED}/healthz", ns="phone", check=False).stdout)
+    curl = lambda *a: sh(["curl", "-sk", "--noproxy", "*", "-w", "\n%{http_code}", *a], ns="phone", check=False).stdout
+    r = curl("-i", "-X", "POST", "-d", "{}", HOSTED + "/one")
+    check("without a sign-in there is nothing but the way to it", r.endswith("401") and "resource_metadata=" in r, r[:300])
+
+    py = [sys.executable, lab.ROOT / "assistant.py"]
+    a = Assistant(*py, HOSTED + "/one/tickets-mcp", "http://127.0.0.1:9777/cb", d / "c.pem")
+    o, page = a.sign_in("alice@acme.test")
+    check("an assistant on the Python SDK signs in and sees the tools of an internal server", o.get("tools") == ["search", "delete_everything"], o)
+    check("its person was asked first, by name and place", "Python assistant" in page and "assist" in page, re.sub(r"<style.*?</style>|<[^>]+>|\s+", " ", page, flags=re.S)[:300])
+    b = Assistant(NODE, lab.ROOT / "assistant.mjs", HOSTED + "/two", "https://assistant.test/cb", doc["client_id"], env={"NODE_TOOLS": str(TOOLS), "NODE_EXTRA_CA_CERTS": d / "c.pem", "NO_PROXY": "*"})
+    o, page = b.sign_in("bob@acme.test")
+    check("one on the TypeScript SDK names itself with a document and gets the agent's tools", "db_query" in o.get("tools", []) and o.get("id") == doc["client_id"], o)
+
+    r = a.ask("search", {})
+    r2 = b.ask("db_query", {"resource": "orders-db", "profile": "read", "sql": "select id from orders order by id limit 1"})
+    check("without a task neither gets anything", r["error"] and r2["error"] and "task" in r["text"] and "task" in r2["text"], [r, r2])
+    p = ["--passphrase-file", RUN / "secret/pass"]
+    cli("alice", "task", "assist-one", "--purpose", "look up tickets", "--resources", "tickets-mcp", "--for", "10m", *p)
+    cli("bob", "task", "assist-two", "--purpose", "count orders", "--resources", "orders-db", "--for", "10m", *p)
+    r = wait("task", lambda: (x := a.ask("search", {})) and not x["error"] and x, 8)
+    check("with its person's task the first one works", r["text"] == "ran search", r)
+    r = wait("task", lambda: (x := b.ask("db_query", {"resource": "orders-db", "profile": "read", "sql": "select id from orders order by id limit 1"})) and not x["error"] and x, 8)
+    check("and the second one, with its own", r["data"]["rows"] == [[1]], r)
+    r = b.ask("db_query", {"resource": "orders-db", "profile": "write", "sql": "delete from orders"})
+    check("the policy holds for it as for every agent", r["error"] and "denied by policy" in r["text"], r)
+
+    r = a.ask("delete_everything", {"why": "cleanup 7"})
+    q = rid(r["text"])
+    check("a dangerous tool waits for a person", r["error"] and bool(q), r)
+    o = wait("request", lambda: q in (x := out(cli("bob", "requests"))) and x, 5)
+    check("who sees the exact call", "cleanup 7" in o and "look up tickets" in o, o.split(q)[1][:300])
+    approve("bob", q)
+    r = wait("approval", lambda: (x := a.ask("delete_everything", {"why": "cleanup 7"})) and not x["error"] and x, 8)
+    check("after the approval exactly this call works", r["text"] == "ran delete_everything", r)
+    r = a.ask("delete_everything", {"why": "cleanup 8"})
+    check("and no other one", r["error"] and rid(r["text"]) not in ("", q), r)
+
+    check("a new token comes without a new login", a.ask("refresh") == {"new": True})
+    tok = a.ask("token")["token"]
+    r = [curl("-X", "POST", "-H", "Authorization: Bearer " + tok, "-d", "{}", HOSTED + x)[-3:] for x in ("/one", "/two", "/two/tickets-mcp", "/one/tickets")]
+    check("the token opens this one server and nothing else", r == ["401"] * 4, r)
+    c = Assistant(*py, HOSTED + "/one/tickets-mcp", "http://127.0.0.1:9777/cb", d / "c.pem")
+    o, _ = c.sign_in("bob@acme.test")
+    check("nobody else can sign in to somebody's agent", "access_denied" in o.get("failed", ""), o)
+    c = Assistant(*py, HOSTED + "/one/tickets-mcp", "https://other.test/cb", d / "c.pem")
+    o = c.hear()
+    check("an assistant from a place that isn't on the list can't even ask", "failed" in o, o)
+    stop("hosted")
+    start("hosted", "hub", serve, env={"SSL_CERT_FILE": str(d / "roots.pem"), "NO_PROXY": "*"})
+    wait("the address", lambda: sh(f"curl -sk --noproxy '*' {HOSTED}/healthz", ns="phone", check=False).stdout)
+    r = a.ask("search", {})
+    check("a restart signs nobody out", r.get("text") == "ran search", r)
+
+    events = [json.loads(x) for x in cli("bob", "audit", "tail").stdout.splitlines()]
+    ins = [x for x in events if x["type"] == "agent.signin"]
+    calls = [x for x in events if x.get("principal") == "agent:assist-one" and x.get("purpose") == "look up tickets"]
+    check("the log names the assistant, the person and the refusal", {"ok", "denied"} <= {x["outcome"] for x in ins} and any(x["detail"]["client"] == "Python assistant" and x["detail"]["person"] == "alice@acme.test" for x in ins) and bool(calls), [(x["outcome"], x["detail"]) for x in ins])
+    cli("alice", "kill", "agent", "assist-one", "--reason", "test", *p)
+    r = wait("the end", lambda: (x := a.ask("search", {})) and ("open" in x or x["error"]) and x, 10)
+    r2 = b.ask("db_query", {"resource": "orders-db", "profile": "read", "sql": "select 1"})
+    check("revoking the agent ends its assistant, and only this one", not r2["error"], [r, r2])
+    c = Assistant(*py, HOSTED + "/one/tickets-mcp", "http://127.0.0.1:9777/cb", d / "c.pem")
+    o, _ = c.sign_in("alice@acme.test")
+    check("and there is no new sign-in", "failed" in o, o)
+    for x in ("hosted", "one", "two", "assistant-web"):
+        stop(x)
+    for x in ("one", "two"):
+        NODES.pop(x)
+    lab.admin("policy", "apply", RUN / "policy.yaml")
+
+
 def upgrade_checks():
     """A network made with the released 0.1.1 moves to this version, one program at a time."""
     section("Upgrade of a running network from the released 0.1.1")
@@ -1515,6 +1672,7 @@ def main():
             directory_checks()
             tailscale_checks()
             confined_checks()
+            hosted_checks()
         version_checks()
         kill_checks(ag)
         admin_checks()

@@ -1,0 +1,33 @@
+# An address where assistants that run elsewhere sign in and work as an agent of
+# this network. Start it with: lockdown agent serve --config FILE
+# Run it on a machine of its own, together with the nodes of the agents below.
+url: https://agents.example.com
+listen: ":443"
+cert: /etc/lockdown/agents.crt        # read again when they change
+key: /etc/lockdown/agents.key
+state: /var/lib/lockdown-agents/state # the signing key and who is signed in
+
+# The person logs in here. Register an app of the type "web" at your identity
+# provider with the redirect address https://agents.example.com/callback
+login:
+  issuer: https://login.example.com
+  client_id: lockdown-agents
+  client_secret_file: /etc/lockdown/agents.secret
+  # claim: email          # must be the address that Lockdown knows the person by
+  # ca: /etc/lockdown/idp-ca.pem
+
+# Where assistants may come from, by host. "localhost" means programs on a
+# person's own computer.
+clients: [assistant.example, localhost]
+session: 8h                           # then the person logs in again
+
+# Assistants that your identity provider vouches for, without a question to the
+# person (enterprise-managed authorization, ID-JAG).
+# managed:
+#   - {client_id: company-assistant, client_secret_file: /etc/lockdown/company-assistant.secret}
+
+# One entry for each agent. Its node runs with: lockdown up --dir DIR --userspace
+# Only the person who answers for the agent can sign in to it.
+agents:
+  - {path: helpdesk, dir: /var/lib/lockdown-agents/helpdesk}
+  - {path: reports, dir: /var/lib/lockdown-agents/reports}
