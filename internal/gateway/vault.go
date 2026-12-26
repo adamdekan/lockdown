@@ -231,8 +231,12 @@ func (g *Gateway) Rotate(ctx context.Context, name, why string) (err error) {
 	var test func(ctx context.Context, res *policy.Resource, f map[string]string) error
 	var fresh func(map[string]string) (map[string]string, error)
 	switch d.Kind {
-	case "postgres":
-		apply, test, fresh = g.pgSetPassword, g.pgTest, func(o map[string]string) (map[string]string, error) {
+	case "postgres", "mysql":
+		apply, test = g.pgSetPassword, g.pgTest
+		if d.Kind == "mysql" {
+			apply, test = g.mySetPassword, g.myTest
+		}
+		fresh = func(o map[string]string) (map[string]string, error) {
 			return map[string]string{"username": o["username"], "password": randomPassword()}, nil
 		}
 	case "ssh-key":

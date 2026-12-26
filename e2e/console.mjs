@@ -122,6 +122,15 @@ await check("query results are shown as a table and can be saved", async () => {
   must(t.includes('"3","item 3"'), t);
   await alice.screenshot({ path: `${shots}/sql.png` });
 });
+await check("the workbench works the same on MySQL, down to the server's own refusal", async () => {
+  await alice.go("/connect/shop-db");
+  await alice.getByLabel("SQL").fill("select version() as v, item from orders where id = 7");
+  await btn(alice, "Run").click();
+  await alice.getByRole("cell", { name: "item 7", exact: true }).waitFor();
+  await alice.getByLabel("SQL").fill("drop table orders");
+  await btn(alice, "Run").click();
+  return await alice.getByText(/DROP command denied/).textContent();
+});
 
 await check("alice works in a terminal in the browser", async () => {
   await alice.go("/connect/web1?login=lab-deploy");

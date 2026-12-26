@@ -197,6 +197,61 @@ def broker_checks():
     check("raw TCP: bob may, alice may not", r.stdout == "" and "bad token" in e.stdout, "alice: closed, bob: " + e.stdout.splitlines()[0])
 
 
+def my(ns, ip, user, pw, q):
+    """The MySQL client from the server's own image, straight to a server."""
+    return sh(["chroot", lab.MYSQL, "mysql", "-h", ip, "-u", user, f"-p{pw}", "-NBe", q], ns=ns, check=False)
+
+
+def mysql(who, res, profile, q, *more):
+    return cli(who, "mysql", res, "--profile", profile, "--", "-NBe", q, *more)
+
+
+def mysql_checks(ag):
+    section("MySQL 8.4 and MariaDB 10.11: the same rules, another wire protocol")
+    r = mysql("alice", "shop-db", "read", "select user(), count(*) from orders")
+    check("alice reads MySQL under an account made for this session, over checked TLS", r.stdout.startswith("ld_") and "\t1000" in r.stdout, out(r))
+    r = sh(["chroot", lab.MYSQL, "mysql", "-h", "shop-db", "-u", "read", "-NBe", "select version(), 'own client'"], ns="bob", check=False)
+    check("the MySQL 8.4 client connects by name, without a password", "8.4" in r.stdout, out(r))
+    r = mysql("alice", "crm-db", "read", "select version(), name from people")
+    check("the same with MariaDB", "MariaDB" in r.stdout and "Person Two" in r.stdout, out(r))
+    r = mysql("alice", "shop-db", "read", "delete from orders")
+    check("the read profile cannot write, MySQL itself refuses", "DELETE command denied" in out(r), out(r)[-120:])
+    r = mysql("alice", "shop-db", "read", "select * from orders")
+    check("bulk extraction stops at the row limit", "row limit of 500" in out(r) and len(r.stdout.splitlines()) <= 500, out(r)[-90:])
+    r = mysql("alice", "shop-db", "read", "load data local infile '/etc/hostname' into table orders", "--local-infile=1")
+    check("a server cannot ask the client for its files", r.returncode != 0, out(r)[-100:])
+    r = mysql("alice", "shop-db", "root", "select 1")
+    check("a real database account cannot be named, only a profile", "one of these profiles" in out(r), out(r))
+    r = mysql("alice", "shop-db", "write", "select 1")
+    q = rid(out(r))
+    check("writing needs approval", bool(q), out(r))
+    approve("bob", q)
+    r = wait("mysql write", lambda: (x := mysql("alice", "shop-db", "write", "insert into orders values (5000, 'approved', null); select row_count()")) and x.returncode == 0 and x, 6)
+    check("after approval the write goes through", r.stdout.strip() == "1", out(r))
+    t = time.time()
+    p = subprocess.Popen(["ip", "netns", "exec", "alice", "chroot", lab.MYSQL, "mysql", "-h", "shop-db", "-u", "read", "-e", "select sleep(20)"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(1.5)
+    p.send_signal(2)
+    o, _ = p.communicate(timeout=25)
+    check("Ctrl-C stops the running statement on the server", 1.5 < time.time() - t < 8 and "query aborted" in o, f"after {time.time()-t:.1f} s: {o}")
+    r = cli("alice", "task", "triage-bot", "--purpose", "look up an order", "--resources", "shop-db", "--for", "10m", "--passphrase-file", RUN / "secret/pass")
+    r = wait("task", lambda: (x := ag.tool("db_query", resource="shop-db", profile="read", sql="select id, item from orders order by id limit 1")) and "rows" in x and x, 6)
+    check("the agent queries MySQL with its task", r["rows"] == [[1, "item 1"]], r)
+    pw = {x: (RUN / "secret" / x).read_text() for x in ("shop", "crm")}
+    left = wait("account cleanup", lambda: all(my("gw1", ip, "root", pw[x], "select count(*) from mysql.user where user like 'ld\\_%'").stdout.strip() == "0" for x, ip in (("shop", "10.10.0.14"), ("crm", "10.10.0.15"))))
+    check("session accounts are gone on both servers", left)
+    for x, ip, lg in (("shop", "10.10.0.14", lab.MYSQL / "var/lab/general.log"), ("crm", "10.10.0.15", RUN / "crm/general.log")):
+        r = cli("bob", "secret", "rotate", x + "-admin")
+        new = cli("bob", "secret", "reveal", x + "-admin", "--field", "password").stdout.strip()
+        old = my("gw1", ip, "root", pw[x], "select 1")
+        now = my("gw1", ip, "root", new, "select 'new works'")
+        check(f"{x}-admin rotated: old password dead, new one works and is in no server log", "rotated" in out(r) and "Access denied" in out(old) and "new works" in now.stdout and new not in lg.read_text(errors="replace"),
+              f"{out(r)}, {[l for l in out(old).splitlines() if 'denied' in l]}")
+        (RUN / "secret" / x).write_text(new)
+    r = mysql("alice", "crm-db", "read", "select 'still works'")
+    check("sessions work with the new password", "still works" in r.stdout, out(r))
+
+
 def tool_checks():
     section("Everyday tools")
     r = sh(["setpriv", f"--reuid={lab.AGENT_UID}", f"--regid={lab.AGENT_UID}", "--clear-groups", BIN, "run", "--dir", RUN / "node/agent", "--", "curl", "-s", "http://tickets/tickets"], ns="agent", check=False)
@@ -571,6 +626,7 @@ def main():
         ag = Agent()
         agent_checks(ag)
         rotation_checks()
+        mysql_checks(ag)
         if "--skip-failures" not in sys.argv:
             failure_checks()
             audit_checks()

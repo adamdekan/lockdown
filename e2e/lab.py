@@ -5,11 +5,13 @@
      natA .101  home office    alice 192.168.1.2, bob 192.168.1.3
      natB .102  symmetric NAT  agent 192.168.2.2 (no privileges, user space)
      natC .103  data center    gw1 10.10.0.2, gw2 10.10.0.3, router 10.10.0.4,
-                               db .10, web1 .11, api .12, web2 .13
+                               db .10, web1 .11, api .12, web2 .13,
+                               shop .14 (MySQL), crm .15 (MariaDB)
 
 All credentials are generated here and are synthetic. Needs root.
 usage: lab.py up | down
 """
+import concurrent.futures
 import json
 import os
 import pathlib
@@ -18,7 +20,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+from textwrap import indent
 
 ROOT = pathlib.Path(__file__).resolve().parent
 RUN = pathlib.Path(os.environ.get("LAB_DIR", "/tmp/lockdown-lab"))
@@ -28,12 +32,13 @@ DEX = os.environ.get("DEX_BIN", "/opt/dex-bin")
 DEXWEB = os.environ.get("DEX_WEB", "/opt/dex-web")
 PASS = "synthetic passphrase for the lab"
 AGENT_UID = "12345"
+MYSQL = pathlib.Path(os.environ.get("MYSQL_ROOT", "/opt/mysql84"))  # the unpacked mysql:8.4 image
 
 INET = {"ctl1": 10, "ctl2": 11, "relay3": 12, "ctldb": 15, "idp": 20}
 SITES = {
     "natA": (101, "192.168.1", {"alice": 2, "bob": 3}),
     "natB": (102, "192.168.2", {"agent": 2}),
-    "natC": (103, "10.10.0", {"gw1": 2, "gw2": 3, "router": 4, "db": 10, "web1": 11, "api": 12, "web2": 13}),
+    "natC": (103, "10.10.0", {"gw1": 2, "gw2": 3, "router": 4, "db": 10, "web1": 11, "api": 12, "web2": 13, "shop": 14, "crm": 15}),
 }
 
 
@@ -44,6 +49,9 @@ def sh(cmd, ns=None, check=True, **kw):
     if check and r.returncode:
         raise RuntimeError(f"failed: {cmd}\n{r.stdout}{r.stderr}")
     return r
+
+
+LOCK = threading.RLock()
 
 
 def pids():
@@ -58,9 +66,8 @@ def start(name, ns, cmd, uid=None, env=None, cwd=None):
         full += ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all"]
     p = subprocess.Popen(full + [str(c) for c in cmd], stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
                          env=dict(os.environ, **(env or {})), cwd=cwd)
-    d = pids()
-    d[name] = p.pid
-    (RUN / "pids.json").write_text(json.dumps(d))
+    with LOCK:
+        (RUN / "pids.json").write_text(json.dumps(pids() | {name: p.pid}))
     return p
 
 
@@ -153,6 +160,47 @@ def psql(ns, ip, pw, sql, db="postgres"):
     return sh(["env", f"PGPASSWORD={pw}", "psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-h", ip, "-U", "postgres", "-d", db, "-c", sql], ns=ns)
 
 
+def mysql(name, ip):
+    """MySQL 8.4 with TLS from its own CA."""
+    d = MYSQL / "var/lab"
+    shutil.rmtree(d, ignore_errors=True)
+    run = ["chroot", MYSQL, "mysqld", "--no-defaults", "--user=mysql", "--datadir=/var/lab/data", "--innodb-redo-log-capacity=8M"]
+    d.mkdir()
+    sh(f"chmod 777 {d}")
+    (MYSQL / "etc/resolv.conf").write_text("nameserver 100.100.100.53\nsearch acme.internal\n")  # for its client
+    c = RUN / "secret" / name
+    sh(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -keyout {c}.key -out {c}.pem -subj /CN={name} -addext subjectAltName=IP:{ip}")
+    for x in ("key", "pem"):
+        shutil.copy(f"{c}.{x}", d / f"tls.{x}")
+        (d / f"tls.{x}").chmod(0o644)
+    (d / "init.sql").write_text(f"""ALTER USER root@localhost IDENTIFIED BY '{(RUN / 'secret' / name).read_text()}';
+RENAME USER root@localhost TO root@'%';
+CREATE DATABASE shop;
+CREATE TABLE shop.orders (id int primary key, item varchar(40), note blob);
+INSERT INTO shop.orders WITH RECURSIVE g AS (SELECT 1 n UNION ALL SELECT n+1 FROM g WHERE n < 1000) SELECT n, concat('item ', n), NULL FROM g;
+""")
+    sh([*run, "--initialize-insecure"])
+    start(name, name, [*run, f"--bind-address={ip}", "--mysqlx=OFF", "--socket=/var/lab/sock", "--pid-file=/var/lab/pid", "--init-file=/var/lab/init.sql", "--general-log=1", "--general-log-file=/var/lab/general.log",
+                       "--ssl-cert=/var/lab/tls.pem", "--ssl-key=/var/lab/tls.key", "--require-secure-transport=ON", "--skip-log-bin", "--skip-name-resolve"])
+    return pathlib.Path(f"{c}.pem").read_text()
+
+
+def mariadb(name, ip):
+    d = RUN / name
+    d.mkdir()
+    sh(f"chown mysql {d}")
+    sh(["mariadb-install-db", "--no-defaults", "--user=mysql", f"--datadir={d}/data", "--auth-root-authentication-method=normal", "--skip-test-db"])
+    (d / "init.sql").write_text(f"""CREATE USER root@'%' IDENTIFIED BY '{(RUN / 'secret' / name).read_text()}';
+GRANT ALL ON *.* TO root@'%' WITH GRANT OPTION;
+DROP USER root@localhost;
+CREATE DATABASE crm;
+CREATE TABLE crm.people (id int primary key, name varchar(40));
+INSERT INTO crm.people VALUES (1, 'Person One'), (2, 'Person Two');
+""")
+    start(name, name, ["mariadbd", "--no-defaults", "--user=mysql", f"--datadir={d}/data", f"--bind-address={ip}", f"--socket={d}/sock", f"--pid-file={d}/pid", f"--init-file={d}/init.sql",
+                       "--general-log=1", f"--general-log-file={d}/general.log", "--skip-name-resolve"])
+
+
 def sshd(ns, ip, logins, ca=None, key=None):
     d = RUN / f"sshd-{ns}"
     d.mkdir()
@@ -231,6 +279,30 @@ resources:
       write: {{grants: ["GRANT pg_read_all_data, pg_write_all_data TO {{{{role}}}}"]}}
     approval: {{by: ["group:leads"], max_window: 30m}}
     limits: {{rows: 500}}
+  - name: shop-db
+    type: mysql
+    gateway: tag:gw
+    upstream: 10.10.0.14:3306
+    database: shop
+    secret: shop-admin
+    tls:
+      mode: verify
+      ca: |
+{shop_ca}
+    profiles:
+      read: {{grants: ["GRANT SELECT ON shop.* TO {{{{role}}}}"]}}
+      write: {{grants: ["GRANT SELECT, INSERT, UPDATE, DELETE ON shop.* TO {{{{role}}}}"]}}
+    approval: {{by: ["group:leads"], max_window: 30m}}
+    limits: {{rows: 500}}
+  - name: crm-db
+    type: mysql
+    gateway: tag:gw
+    upstream: 10.10.0.15:3306
+    database: crm
+    secret: crm-admin
+    tls: {{mode: "off"}}
+    profiles:
+      read: {{grants: ["GRANT SELECT ON crm.* TO {{{{role}}}}"]}}
   - name: web1
     type: ssh
     gateway: tag:gw
@@ -269,6 +341,8 @@ resources:
 secrets:
   - {{name: orders-admin, kind: postgres, gateway: "tag:gw", resource: orders-db}}
   - {{name: ssh-ca, kind: ssh-ca, gateway: "tag:gw"}}
+  - {{name: shop-admin, kind: mysql, gateway: "tag:gw", resource: shop-db}}
+  - {{name: crm-admin, kind: mysql, gateway: "tag:gw", resource: crm-db}}
   - {{name: web2-key, kind: ssh-key, gateway: "tag:gw", resource: web2}}
   - {{name: tickets-token, kind: token, gateway: "tag:gw"}}
 routes:
@@ -283,6 +357,10 @@ cedar: |
   @id("sre-legacy-ssh") permit (principal in Group::"sre", action in Action::"ssh", resource == Resource::"web2");
   @id("sre-db-read") permit (principal in Group::"sre", action == Action::"db:read", resource == Resource::"orders-db");
   @id("db-write-approved") permit (principal in Group::"sre", action == Action::"db:write", resource == Resource::"orders-db")
+  when {{ context.approved }};
+  @id("sre-shop-read") permit (principal in Group::"sre", action == Action::"db:read", resource == Resource::"shop-db");
+  @id("sre-crm-read") permit (principal in Group::"sre", action == Action::"db:read", resource == Resource::"crm-db");
+  @id("shop-write-approved") permit (principal in Group::"sre", action == Action::"db:write", resource == Resource::"shop-db")
   when {{ context.approved }};
   @id("sre-tickets") permit (principal in Group::"sre", action in Action::"http", resource == Resource::"tickets");
   @id("sre-mcp") permit (principal in Group::"sre", action in Action::"mcp", resource == Resource::"tickets-mcp");
@@ -365,10 +443,12 @@ def up():
         (RUN / d).mkdir(parents=True)
     RUN.chmod(0o755)
     (RUN / "secret/pass").write_text(PASS)
-    for s in ("ctldb", "db", "tickets-token"):
+    for s in ("ctldb", "db", "shop", "crm", "tickets-token"):
         (RUN / "secret" / s).write_text(secrets.token_hex(16))
         (RUN / "secret" / s).chmod(0o644)
     network()
+    pool = concurrent.futures.ThreadPoolExecutor()
+    shop, crm = pool.submit(mysql, "shop", "10.10.0.14"), pool.submit(mariadb, "crm", "10.10.0.15")
     postgres("ctldb", "ctldb", "203.0.113.15")
     pw = (RUN / "secret/ctldb").read_text()
     psql("ctldb", "203.0.113.15", pw, "CREATE DATABASE lockdown")
@@ -383,6 +463,9 @@ def up():
     start("api", "api", [sys.executable, "-I", ROOT / "target_api.py", "10.10.0.12", RUN / "secret/tickets-token"])
     ca = idp()
 
+    shop_ca = shop.result()
+    crm.result()
+
     ld("init", "--dir", RUN / "net", "--name", "acme", "--admin", "root@acme.test", "--url", "https://203.0.113.10:8443", "--passphrase-file", RUN / "secret/pass")
     c1 = json.loads((RUN / "net/admin/admin.json").read_text())["control"][0]
     c2 = c1.replace(".10:", ".11:")
@@ -394,7 +477,7 @@ def up():
     pin = wait("relay pin", lambda: [w for w in (RUN / "log/relay3.log").read_text().split() if w.startswith("pin=")])[0][4:]
     auditor = ld("keygen", "--out", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass").stdout.strip()
     (RUN / "policy.yaml").write_text(POLICY.format(c1=c1, c2=c2, r3=f"https://203.0.113.12:8443#{pin}", auditor=auditor, web1_key=web1, web2_key=web2,
-                                                   idp_ca="\n".join("    " + x for x in ca.strip().splitlines())))
+                                                   idp_ca=indent(ca.strip(), "    "), shop_ca=indent(shop_ca.strip(), "        ")))
     print(admin("policy", "apply", RUN / "policy.yaml").stdout, end="")
     for g in ("gw1", "gw2"):
         invite(g, "--kind", "gateway", "--name", g, "--tags", "tag:gw")
@@ -409,6 +492,9 @@ def up():
     wait("gateways enrolled", lambda: admin("nodes").stdout.count("gateway") == 2)
     (RUN / "secret/db.pw").write_text(dbpw)
     admin("secret", "put", "orders-admin", "--username", "postgres", "--value-file", RUN / "secret/db.pw")
+    for x in ("shop", "crm"):
+        wait(x, lambda: sh(f"nc -z 10.10.0.{14 if x == 'shop' else 15} 3306", ns="gw1", check=False).returncode == 0)
+        admin("secret", "put", x + "-admin", "--username", "root", "--value-file", RUN / "secret" / x)
     admin("secret", "put", "ssh-ca", "--value-file", RUN / "secret/ca")
     admin("secret", "put", "web2-key", "--value-file", RUN / "secret/web2")
     admin("secret", "put", "tickets-token", "--value-file", RUN / "secret/tickets-token")

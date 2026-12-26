@@ -2,7 +2,7 @@ export interface Duration extends String {}
 
 export interface Resource {
   name: string
-  type: 'ssh' | 'postgres' | 'http' | 'mcp' | 'tcp'
+  type: 'ssh' | 'postgres' | 'mysql' | 'http' | 'mcp' | 'tcp'
   gateway: string
   upstream: string
   port?: number

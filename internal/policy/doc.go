@@ -87,7 +87,7 @@ type Auditor struct {
 
 type Resource struct {
 	Name     string             `json:"name" yaml:"name"`
-	Type     string             `json:"type" yaml:"type"` // ssh postgres http mcp tcp
+	Type     string             `json:"type" yaml:"type"` // ssh postgres mysql http mcp tcp
 	Gateway  string             `json:"gateway" yaml:"gateway"`
 	Upstream string             `json:"upstream" yaml:"upstream"`
 	Port     int                `json:"port,omitempty" yaml:"port"`
@@ -136,7 +136,7 @@ type Limits struct {
 
 type Secret struct {
 	Name        string   `json:"name" yaml:"name"`
-	Kind        string   `json:"kind" yaml:"kind"` // postgres ssh-ca ssh-key password token
+	Kind        string   `json:"kind" yaml:"kind"` // postgres mysql ssh-ca ssh-key password token
 	Gateway     string   `json:"gateway" yaml:"gateway"`
 	RotateEvery Duration `json:"rotate_every,omitempty" yaml:"rotate_every"`
 	Resource    string   `json:"resource,omitempty" yaml:"resource"` // where rotation is applied
@@ -239,7 +239,10 @@ func (d *Doc) Secret(name string) *Secret {
 	return nil
 }
 
-var defaultPorts = map[string]int{"ssh": 22, "postgres": 5432, "http": 80, "mcp": 80}
+var defaultPorts = map[string]int{"ssh": 22, "postgres": 5432, "mysql": 3306, "http": 80, "mcp": 80}
+
+// Rotates tells which kinds of credential a gateway can change by itself.
+func Rotates(kind string) bool { return kind == "postgres" || kind == "mysql" || kind == "ssh-key" }
 
 // Normalize fills defaults and rejects documents that are not safe to enforce.
 func (d *Doc) Normalize() error {
@@ -255,7 +258,7 @@ func (d *Doc) Normalize() error {
 	if d.OfflineMax == 0 {
 		d.OfflineMax = Duration(24 * time.Hour)
 	}
-	secretKinds := []string{"postgres", "ssh-ca", "ssh-key", "password", "token"}
+	secretKinds := []string{"postgres", "mysql", "ssh-ca", "ssh-key", "password", "token"}
 	for _, s := range d.Secrets {
 		if !ValidName(s.Name) || seen["s/"+s.Name] {
 			return fmt.Errorf("secret %q: bad or duplicate name", s.Name)
@@ -268,14 +271,14 @@ func (d *Doc) Normalize() error {
 			return fmt.Errorf("secret %q: gateway must be a tag", s.Name)
 		}
 		if s.RotateEvery != 0 {
-			if s.Kind != "postgres" && s.Kind != "ssh-key" {
-				return fmt.Errorf("secret %q: rotation is supported for postgres and ssh-key only", s.Name)
+			if !Rotates(s.Kind) {
+				return fmt.Errorf("secret %q: %s credentials cannot be rotated", s.Name, s.Kind)
 			}
 			if s.RotateEvery.D() < 10*time.Second {
 				return fmt.Errorf("secret %q: rotate_every is too short", s.Name)
 			}
 		}
-		if (s.Kind == "postgres" || s.Kind == "ssh-key") && s.Resource == "" {
+		if Rotates(s.Kind) && s.Resource == "" {
 			return fmt.Errorf("secret %q: resource is required so it can be rotated", s.Name)
 		}
 		if s.Resource != "" {
@@ -323,12 +326,15 @@ func (d *Doc) Normalize() error {
 			if len(r.Logins) == 0 || r.Secret == "" {
 				return e("logins and secret are required")
 			}
-		case "postgres":
+		case "postgres", "mysql":
 			if r.Database == "" || r.Secret == "" || len(r.Profiles) == 0 {
 				return e("database, secret and profiles are required")
 			}
 			if r.TLS.Mode == "" {
 				return e("tls.mode is required (verify or off)")
+			}
+			if d.Secret(r.Secret).Kind != r.Type {
+				return e("secret %q must be of kind %s", r.Secret, r.Type)
 			}
 			for p := range r.Profiles {
 				if !ValidName(p) {

@@ -6,9 +6,9 @@ const { doc, edit } = useDraft()
 const api = useApi()
 const unlock = useUnlock()
 const toast = useToast()
-const kinds: Record<string, string> = { postgres: 'Database account', 'ssh-ca': 'SSH certificate authority', 'ssh-key': 'SSH key', password: 'Password', token: 'API token' }
+const kinds: Record<string, string> = { postgres: 'PostgreSQL account', mysql: 'MySQL account', 'ssh-ca': 'SSH certificate authority', 'ssh-key': 'SSH key', password: 'Password', token: 'API token' }
 const rows = computed(() => (doc.value.secrets || []).map(d => ({ d, i: net.value.secrets.find(s => s.name === d.name), used: (doc.value.resources || []).filter(r => r.secret === d.name).map(r => r.name) })))
-const can = (d: SecretDecl) => ['postgres', 'ssh-key'].includes(d.kind)
+const can = (d: SecretDecl) => rotates(d.kind)
 const store = ref<SecretDecl>(), f = reactive({ username: '', value: '' }), error = ref(''), busy = ref('')
 const shown = ref<{ name: string, fields: Record<string, string>, until: number }>(), bare = ref(false)
 watch(now, (t) => { if (shown.value && t > shown.value.until) shown.value = undefined })
@@ -43,7 +43,7 @@ const setEvery = (n: string, v: string) => edit((d) => { const s = d.secrets!.fi
     </PageHead>
     <div class="grid md:grid-cols-2 gap-4">
       <article v-for="{ d, i, used } in rows" :key="d.name" class="rounded-lg bg-default ring ring-default p-4 lg:p-5" :aria-label="d.name">
-        <div class="flex items-start gap-3"><span class="size-9 rounded-lg bg-elevated grid place-items-center shrink-0"><UIcon :name="d.kind.startsWith('ssh') ? 'i-lucide-key-round' : d.kind === 'postgres' ? 'i-lucide-database' : 'i-lucide-lock-keyhole'" class="size-5" /></span>
+        <div class="flex items-start gap-3"><span class="size-9 rounded-lg bg-elevated grid place-items-center shrink-0"><UIcon :name="d.kind.startsWith('ssh') ? 'i-lucide-key-round' : isDb(d.kind) ? 'i-lucide-database' : 'i-lucide-lock-keyhole'" class="size-5" /></span>
           <div class="flex-1 min-w-0"><h2 class="font-semibold truncate">{{ d.name }}</h2><p class="text-xs text-muted">{{ kinds[d.kind] }}, used by {{ used.join(', ') || 'nothing yet' }}</p></div>
           <UBadge v-if="!i" variant="subtle">Draft</UBadge>
           <UBadge v-else-if="net.admin.until" :color="i.versions.length ? 'success' : 'error'" variant="subtle">{{ i.versions.length ? 'Version ' + i.versions[0]!.version : 'No value' }}</UBadge>
@@ -64,7 +64,7 @@ const setEvery = (n: string, v: string) => edit((d) => { const s = d.secrets!.fi
 
     <UModal :open="!!store" :title="'Store a value for ' + store?.name" description="It is encrypted on this device before it leaves it." @update:open="v => { if (!v) store = undefined }">
       <template #body><form v-if="store" id="put" class="space-y-4" autocomplete="off" @submit.prevent="put">
-        <UFormField v-if="['postgres', 'password'].includes(store.kind)" label="User name" name="un" :required="store.kind === 'postgres'"><UInput v-model="f.username" :required="store.kind === 'postgres'" autocomplete="off" /></UFormField>
+        <UFormField v-if="(isDb(store.kind) || store.kind === 'password')" label="User name" name="un" :required="isDb(store.kind)"><UInput v-model="f.username" :required="isDb(store.kind)" autocomplete="off" /></UFormField>
         <UFormField v-if="store.kind.startsWith('ssh')" label="Private key" name="val" required description="OpenSSH or PEM format"><UTextarea v-model="f.value" required :rows="6" class="mono" autocomplete="off" /></UFormField>
         <UFormField v-else :label="store.kind === 'token' ? 'Token' : 'Password'" name="val" required><UInput v-model="f.value" type="password" required autocomplete="new-password" /></UFormField>
         <p v-if="error" role="alert" class="text-sm text-error">{{ error }}</p>

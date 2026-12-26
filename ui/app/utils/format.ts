@@ -37,22 +37,25 @@ export const plural = (n: number, one: string, many = one + 's') => `${n} ${n ==
 
 export const kindIcon: Record<string, string> = {
   human: 'i-lucide-laptop', agent: 'i-lucide-bot', gateway: 'i-lucide-shield', service: 'i-lucide-server', relay: 'i-lucide-radio-tower',
-  ssh: 'i-lucide-square-terminal', postgres: 'i-lucide-database', http: 'i-lucide-globe', mcp: 'i-lucide-plug', tcp: 'i-lucide-cable'
+  ssh: 'i-lucide-square-terminal', postgres: 'i-lucide-database', mysql: 'i-lucide-database', http: 'i-lucide-globe', mcp: 'i-lucide-plug', tcp: 'i-lucide-cable'
 }
 export const kindName: Record<string, string> = {
   human: 'Person', agent: 'AI agent', gateway: 'Gateway', service: 'Service', relay: 'Relay',
-  ssh: 'SSH', postgres: 'PostgreSQL', http: 'HTTP API', mcp: 'MCP server', tcp: 'TCP'
+  ssh: 'SSH', postgres: 'PostgreSQL', mysql: 'MySQL or MariaDB', http: 'HTTP API', mcp: 'MCP server', tcp: 'TCP'
 }
 const actions: Record<string, string> = {
   'ssh:shell': 'Shell', 'ssh:exec': 'Run commands', 'ssh:sftp': 'File transfer', 'http:read': 'Read', 'http:write': 'Write',
   'mcp:list': 'List tools', 'mcp:call': 'Call tools', 'mcp:read': 'Read resources', 'tcp:connect': 'Open connection', 'session:end': 'End sessions',
   reveal: 'Reveal secret', rotate: 'Rotate secret', connect: 'Reach directly'
 }
+export const isDb = (type: string) => type === 'postgres' || type === 'mysql'
+// Credentials that a gateway can change by itself.
+export const rotates = (kind: string) => isDb(kind) || kind === 'ssh-key'
 export const actionName = (a: string) => actions[a] || (a.startsWith('db:') ? 'Database: ' + a.slice(3) : a)
 export const actionsOf = (r: { type: string, profiles?: Record<string, unknown> }): string[] => ({
-  ssh: ['ssh:shell', 'ssh:exec', 'ssh:sftp'], postgres: Object.keys(r.profiles || {}).sort().map(p => 'db:' + p),
+  ssh: ['ssh:shell', 'ssh:exec', 'ssh:sftp'],
   http: ['http:read', 'http:write'], mcp: ['mcp:list', 'mcp:call', 'mcp:read'], tcp: ['tcp:connect']
-}[r.type] || [])
+}[r.type] || Object.keys(r.profiles || {}).sort().map(p => 'db:' + p))
 
 type Color = 'success' | 'warning' | 'error' | 'neutral' | 'primary' | 'info'
 export const outcomeColor = (o = ''): Color => o.startsWith('allow') || o === 'allow' || o === 'ok' ? 'success' : o === 'deny' || o === 'error' ? 'error' : o ? 'warning' : 'neutral'

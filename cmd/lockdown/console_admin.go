@@ -58,7 +58,7 @@ func (c *console) adminRoutes(api func(string, func(context.Context, *consoleCal
 				return nil, errors.New("this secret is not in the policy that is in force")
 			}
 			d := a.st.Policy.Secret(q.Name)
-			want := map[string][]string{"postgres": {"username", "password"}, "password": {"password"}, "token": {"token"}, "ssh-ca": {"private_key"}, "ssh-key": {"private_key"}}[d.Kind]
+			want := map[string][]string{"postgres": {"username", "password"}, "mysql": {"username", "password"}, "password": {"password"}, "token": {"token"}, "ssh-ca": {"private_key"}, "ssh-key": {"private_key"}}[d.Kind]
 			for _, f := range want {
 				if strings.TrimSpace(q.Fields[f]) == "" {
 					return nil, fmt.Errorf("%s is missing", strings.ReplaceAll(f, "_", " "))

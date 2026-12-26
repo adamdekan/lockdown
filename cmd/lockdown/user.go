@@ -75,7 +75,7 @@ func possible(r *policy.Resource) []string {
 	switch r.Type {
 	case "ssh":
 		return []string{"ssh:shell", "ssh:exec", "ssh:sftp"}
-	case "postgres":
+	case "postgres", "mysql":
 		var out []string
 		for p := range r.Profiles {
 			out = append(out, "db:"+p)
@@ -678,37 +678,48 @@ func cmdForward(ctx context.Context, args []string) error {
 	return nil
 }
 
-func cmdPsql(ctx context.Context, args []string) error {
-	f := newFlags("psql")
-	dir := f.dir()
-	profile := f.String("profile", "read", "profile to use")
-	if err := f.parse(args); err != nil {
-		return err
+// cmdSQL starts the usual client on a private socket that leads to the gateway.
+func cmdSQL(typ string) func(context.Context, []string) error {
+	return func(ctx context.Context, args []string) error {
+		name := map[string]string{"postgres": "psql", "mysql": "mysql"}[typ]
+		f := newFlags(name)
+		dir := f.dir()
+		profile := f.String("profile", "read", "profile to use")
+		if err := f.parse(args); err != nil {
+			return err
+		}
+		l := node.NewLocal(*dir)
+		led, _, err := l.Ledger(ctx)
+		if err != nil {
+			return err
+		}
+		st := led.State()
+		if st.Policy == nil || st.Policy.Resource(f.arg(0)) == nil || st.Policy.Resource(f.arg(0)).Type != typ {
+			return fmt.Errorf("usage: lockdown %s RESOURCE [--profile NAME] [-- OPTIONS OF %s], for a %s resource", name, strings.ToUpper(name), typ)
+		}
+		r := st.Policy.Resource(f.arg(0))
+		tmp, err := os.MkdirTemp("", "lockdown-db-") // mode 0700
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		sock := filepath.Join(tmp, ".s.PGSQL.5432")
+		a := []string{"-X", "-h", tmp, "-U", *profile, "-d", r.Database}
+		if typ == "mysql" {
+			a = []string{"--no-defaults", "--socket=" + sock, "--user=" + *profile, "--database=" + r.Database}
+			if _, err := exec.LookPath(name); err != nil {
+				name = "mariadb"
+			}
+		}
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			return err
+		}
+		fctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go forwardTo(fctx, l, ln, fmt.Sprintf("%s:%d", r.Name, r.Port))
+		return runChild(exec.CommandContext(ctx, name, append(a, f.pos[1:]...)...))
 	}
-	l := node.NewLocal(*dir)
-	led, _, err := l.Ledger(ctx)
-	if err != nil {
-		return err
-	}
-	st := led.State()
-	if st.Policy == nil || st.Policy.Resource(f.arg(0)) == nil {
-		return errors.New("usage: lockdown psql RESOURCE [--profile NAME] [-- PSQL OPTIONS], for a database resource")
-	}
-	r := st.Policy.Resource(f.arg(0))
-	tmp, err := os.MkdirTemp("", "lockdown-pg-") // mode 0700
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmp)
-	ln, err := net.Listen("unix", filepath.Join(tmp, ".s.PGSQL.5432"))
-	if err != nil {
-		return err
-	}
-	fctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go forwardTo(fctx, l, ln, fmt.Sprintf("%s:%d", r.Name, r.Port))
-	a := append([]string{"-X", "-h", tmp, "-U", *profile, "-d", r.Database}, f.pos[1:]...)
-	return runChild(exec.CommandContext(ctx, "psql", a...))
 }
 
 func cmdRun(ctx context.Context, args []string) error {

@@ -53,7 +53,9 @@ type Gateway struct {
 	limits    map[string]*rate.Limiter
 	sso       map[string]ssoResult
 	cancels   map[uint64]func()
-	seen      map[string]int64 // highest secret version used, survives restarts
+	kills     map[string]myKill // by resource and thread number
+	versions  map[string]string // of MySQL servers, by address
+	seen      map[string]int64  // highest secret version used, survives restarts
 	lastLink  atomic.Int64
 	kick      chan struct{}
 	recq      chan struct{}
@@ -79,6 +81,7 @@ func (g *Gateway) Kick() {
 func (g *Gateway) Init() error {
 	g.sessions, g.listeners = map[string]*Session{}, map[string]*listener{}
 	g.limits, g.sso, g.cancels = map[string]*rate.Limiter{}, map[string]ssoResult{}, map[uint64]func(){}
+	g.kills, g.versions = map[string]myKill{}, map[string]string{}
 	g.kick, g.recq = make(chan struct{}, 1), make(chan struct{}, 1)
 	g.seen = map[string]int64{}
 	if b, err := os.ReadFile(filepath.Join(g.Dir, "secrets.seen")); err == nil {
@@ -207,6 +210,8 @@ func (g *Gateway) serve(ctx context.Context, name, typ string, ln net.Listener) 
 				g.serveSSH(ctx, c, n, name)
 			case "postgres":
 				g.servePostgres(ctx, c, n, name)
+			case "mysql":
+				g.serveMySQL(ctx, c, n, name)
 			case "tcp":
 				g.serveTCP(ctx, c, n, name)
 			}

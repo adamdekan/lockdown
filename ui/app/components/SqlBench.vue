@@ -5,7 +5,7 @@ const p = defineProps<{ a: Access }>()
 const api = useApi()
 const profiles = Object.keys(p.a.actions).map(a => a.slice(3))
 const profile = ref(profiles.find(x => p.a.actions['db:' + x] === 'allow') || profiles[0]!)
-const sql = ref('select table_schema, table_name\nfrom information_schema.tables\nwhere table_schema not in (\'pg_catalog\', \'information_schema\')\norder by 1, 2')
+const sql = ref('select table_schema, table_name\nfrom information_schema.tables\nwhere table_schema not in (\'pg_catalog\', \'information_schema\', \'performance_schema\')\norder by 1, 2')
 interface Res { columns: string[], rows: unknown[][], truncated: boolean, result: string }
 const res = shallowRef<Res>(), ms = ref(0), error = ref(''), busy = ref(false), past = ref<string[]>([])
 async function run() {

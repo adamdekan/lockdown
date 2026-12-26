@@ -22,7 +22,7 @@ const acts = computed(() => {
   if (target.value) return [...actionsOf(target.value), 'session:end']
   if (b.value.whereType === 'Secret' || b.value.whereType === 'anySecret') return ['reveal', 'rotate']
   if (b.value.whereType === 'Host' || b.value.whereType === 'Route') return ['connect']
-  return ['ssh:shell', 'ssh:exec', 'ssh:sftp', ...new Set((doc.value.resources || []).flatMap(r => r.type === 'postgres' ? actionsOf(r) : [])), 'http:read', 'http:write', 'mcp:list', 'mcp:call', 'mcp:read', 'tcp:connect', 'session:end', 'connect']
+  return ['ssh:shell', 'ssh:exec', 'ssh:sftp', ...new Set((doc.value.resources || []).flatMap(r => isDb(r.type) ? actionsOf(r) : [])), 'http:read', 'http:write', 'mcp:list', 'mcp:call', 'mcp:read', 'tcp:connect', 'session:end', 'connect']
 })
 watch(() => [b.value.whereType, b.value.where], () => { b.value.actions = b.value.actions.filter(a => acts.value.includes(a)) })
 watch(() => b.value.whoType, (t) => { b.value.who = ''; if (t === 'Agent' || t === 'anyAgent') b.value.task = true })

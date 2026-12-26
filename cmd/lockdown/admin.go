@@ -639,8 +639,8 @@ func (a *adminCtx) putSecret(ctx context.Context, d *policy.Secret, m map[string
 	if gws == 0 {
 		return 0, 0, fmt.Errorf("no gateway with %s has joined yet, nobody could use the secret", d.Gateway)
 	}
-	if d.Kind == "postgres" && (m["username"] == "" || m["password"] == "") {
-		return 0, 0, errors.New("postgres credentials need a user name and a password")
+	if (d.Kind == "postgres" || d.Kind == "mysql") && (m["username"] == "" || m["password"] == "") {
+		return 0, 0, errors.New("database credentials need a user name and a password")
 	}
 	v := int64(1)
 	for _, it := range a.led.All(trust.KSecret) {

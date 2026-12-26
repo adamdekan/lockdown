@@ -518,7 +518,7 @@ func findings(st, admin *trust.State, now time.Time) []uiFinding {
 		add("medium", fmt.Sprintf("%d device(s) expire within 14 days", soon), "They lose access when their identity ends. Invite them again before that.", "/devices", "ISO 27001 A.5.16")
 	}
 	for _, s := range d.Secrets {
-		if (s.Kind == "postgres" || s.Kind == "ssh-key") && s.RotateEvery == 0 {
+		if policy.Rotates(s.Kind) && s.RotateEvery == 0 {
 			still = append(still, s.Name)
 		}
 		if admin != nil && len(admin.Secrets[s.Name]) == 0 {

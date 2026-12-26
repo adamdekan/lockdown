@@ -90,17 +90,11 @@ func cmdMCP(ctx context.Context, args []string) error {
 		SQL      string `json:"sql"`
 		MaxRows  int    `json:"max_rows,omitempty" jsonschema:"default 200, at most 1000"`
 	}
-	type dbOut struct {
-		Columns   []string `json:"columns"`
-		Rows      [][]any  `json:"rows"`
-		Truncated bool     `json:"truncated"`
-		Result    string   `json:"result"`
-	}
 	mcp.AddTool(s, &mcp.Tool{Name: "db_query", Description: "Run SQL on a database resource."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in dbIn) (*mcp.CallToolResult, dbOut, error) {
+		func(ctx context.Context, _ *mcp.CallToolRequest, in dbIn) (*mcp.CallToolResult, dbResult, error) {
 			out, err := dbQuery(ctx, l, in.Resource, in.Profile, in.SQL, in.MaxRows)
 			if err != nil {
-				return nil, dbOut{}, err
+				return nil, dbResult{}, err
 			}
 			return nil, *out, nil
 		})
@@ -157,18 +151,15 @@ func cmdMCP(ctx context.Context, args []string) error {
 	return s.Run(ctx, &mcp.StdioTransport{})
 }
 
-func dbQuery(ctx context.Context, l *node.Local, res, profile, sql string, maxRows int) (*struct {
+type dbResult struct {
 	Columns   []string `json:"columns"`
 	Rows      [][]any  `json:"rows"`
 	Truncated bool     `json:"truncated"`
 	Result    string   `json:"result"`
-}, error) {
-	out := &struct {
-		Columns   []string `json:"columns"`
-		Rows      [][]any  `json:"rows"`
-		Truncated bool     `json:"truncated"`
-		Result    string   `json:"result"`
-	}{Rows: [][]any{}, Columns: []string{}}
+}
+
+func dbQuery(ctx context.Context, l *node.Local, res, profile, sql string, maxRows int) (*dbResult, error) {
+	out := &dbResult{Rows: [][]any{}, Columns: []string{}}
 	led, _, err := l.Ledger(ctx)
 	if err != nil {
 		return nil, err
@@ -178,6 +169,13 @@ func dbQuery(ctx context.Context, l *node.Local, res, profile, sql string, maxRo
 		return nil, errors.New("no such resource")
 	}
 	r := st.Policy.Resource(res)
+	if maxRows <= 0 {
+		maxRows = 200
+	}
+	maxRows = min(maxRows, 1000)
+	if r.Type == "mysql" {
+		return out, myQuery(ctx, l, r, profile, sql, maxRows, out)
+	}
 	cfg, err := pgx.ParseConfig("sslmode=disable host=lockdown port=5432")
 	if err != nil {
 		return nil, err
@@ -193,10 +191,6 @@ func dbQuery(ctx context.Context, l *node.Local, res, profile, sql string, maxRo
 		return nil, err
 	}
 	defer c.Close(context.Background())
-	if maxRows <= 0 {
-		maxRows = 200
-	}
-	maxRows = min(maxRows, 1000)
 	rows, err := c.Query(ctx, sql)
 	if err != nil {
 		return nil, err
