@@ -2,8 +2,8 @@
 
 A private network and privileged access system for people and AI agents, in one
 self-hosted binary. It covers the core of what Tailscale and KeeperPAM do
-together: an encrypted mesh, and brokered access to servers, databases, APIs and
-MCP tools where the user never holds the credential.
+together: an encrypted mesh, and brokered access to servers, databases,
+Kubernetes, remote desktops, APIs and MCP tools where the user never holds the credential.
 
 **Status: working prototype.** The behaviour below is tested end to end with real
 servers. It has had no independent security review and no production use. Read
@@ -45,6 +45,10 @@ Build the binary with `(cd ui && npm ci && npm run build) && go build ./cmd/lock
 | See what you may reach | `lockdown ls` |
 | SSH, with recording | `lockdown ssh deploy@web1` |
 | Database, with a role made for this session | `lockdown psql orders-db --profile read` |
+| The same for MySQL and MariaDB | `lockdown mysql shop-db --profile read` |
+| Kubernetes, without a kubeconfig that holds a secret | `lockdown kubectl cluster -- get pods` |
+| Kubeconfig for other tools | `lockdown kubeconfig cluster` |
+| Remote desktop, in a native client | `lockdown rdp office-pc`, `lockdown vnc ops-desk`, `--view` only watches |
 | API or MCP server, credential added on the way | `curl http://tickets.mynet.internal/...` |
 | Ask for access | `lockdown request orders-db db:write --reason "..."` |
 | Do all of this in the browser | `lockdown console` |
@@ -59,10 +63,26 @@ Build the binary with `(cd ui && npm ci && npm run build) && go build ./cmd/lock
 Policy is one YAML file with [Cedar](https://docs.cedarpolicy.com) rules and
 built-in tests, see [deploy/policy.example.yaml](deploy/policy.example.yaml).
 
+### Approvals with a hardware key
+
+Add a FIDO2 key under Settings in the console. An admin compares a short code with you and
+signs the key into the policy. From then on your approvals and tasks need a touch of that key
+with PIN or fingerprint, for exactly the statement shown. Every gateway checks this itself. With
+`approval: {security_key: true}` a resource ignores approvals from people without such a key.
+Refusing a request, revoking and the stop button work without it, so nobody is locked out in
+an emergency. The terminal can't talk to the key, so approve in the console then.
+
+### Clients
+
+`lockdown rdp` starts FreeRDP, `lockdown vnc` starts TigerVNC. With `--no-client` they only open a
+local port for a client of your choice. The console needs no client at all. kubectl must
+be 1.31 or newer. The MariaDB client from 11.4 on wants `--skip-ssl`, because the mesh already
+encrypts the way to the gateway.
+
 ## The web interface
 
 `lockdown console` opens a full admin and user interface in Nuxt 4: access and requests,
-terminal and SQL in the browser, approvals, live and recorded sessions, agents and tasks,
+terminal, SQL, Kubernetes and remote desktops in the browser, approvals, live and recorded sessions, agents and tasks,
 devices, people, resources, vault, topology, policy with impact preview and simulator, access
 review, audit search and export.
 
@@ -77,17 +97,20 @@ More in [ui/README.md](ui/README.md).
 
 ```sh
 go test ./...                      # unit tests
-sudo python3 e2e/run.py            # the full proof, about six minutes
+sudo python3 e2e/run.py            # the full proof, about eight minutes
 e2e/quickstart_test.sh             # the quick start in Docker
 ```
 
 `e2e/run.py` builds a small internet out of Linux network namespaces: three sites
 behind NAT (one of them symmetric), two control servers on PostgreSQL, two
-gateways, OpenSSH, PostgreSQL, an API and a Dex identity provider. It then checks
+gateways, OpenSSH, PostgreSQL, MySQL, MariaDB, a Kubernetes cluster, two RDP servers, a VNC server, an API
+and a Dex identity provider. It then checks
 what must work, what must be refused, what an attacker with the control database
 can do, and what happens when servers are killed. It needs root on Linux,
 PostgreSQL, OpenSSH, nftables, iperf3 and tcpdump, plus Dex in `/opt/dex-bin`
-(or `DEX_BIN`). The browser part needs Node with Playwright
+(or `DEX_BIN`), the root file system of the MySQL 8.4 image in `/opt/mysql84`, Docker with kind and
+kubectl, and the packages mariadb-server, freerdp3-x11, freerdp3-shadow-x11, xrdp,
+tigervnc-standalone-server, tigervnc-viewer, xvfb, icewm, xterm, xdotool and xclip. The browser part needs Node with Playwright
 and `npm ci` in `ui`. `e2e/demo.py` fills a running lab with activity to look at.
 
 ## Layout
@@ -95,4 +118,4 @@ and `npm ci` in `ui`. `e2e/demo.py` fills a running lab with activity to look at
 `cmd/lockdown` commands and the local API of the console, `ui` the web interface, `internal/trust` signed statements and their
 verification, `internal/policy` Cedar, `internal/mesh` WireGuard, NAT traversal
 and packet filter, `internal/relay`, `internal/control`, `internal/store`,
-`internal/gateway` SSH, PostgreSQL, HTTP, MCP and TCP brokers, `internal/audit`.
+`internal/gateway` SSH, PostgreSQL, MySQL, Kubernetes, RDP, VNC, HTTP, MCP and TCP brokers, `internal/audit`.

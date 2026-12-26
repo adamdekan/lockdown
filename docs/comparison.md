@@ -9,9 +9,10 @@ code is there but no test covers it.
 
 | Missing | Who has it | How much it matters |
 |---|---|---|
-| RDP, VNC, remote browser isolation | Keeper, RDP and VNC also in Tailscale PAM | High for Windows estates |
-| MySQL, SQL Server, MongoDB, Oracle, Snowflake | Both, varying lists | High where used. Raw TCP works, without credential handling or recording |
-| Kubernetes API access and operator | Both | High for cluster teams |
+| Remote browser isolation | Keeper | Medium |
+| RDP extras: Kerberos sign-in, video codecs, printers, USB, resizing while connected | Both, varying | Medium. NTLM must be allowed on the target |
+| SQL Server, MongoDB, Oracle, Snowflake | Both, varying lists | High where used. Raw TCP works, without credential handling or recording |
+| Kubernetes operator | Tailscale | Medium. Access to the cluster API is there |
 | Phone apps, desktop apps, installers | Both | High for a wide rollout |
 | Kernel mode on macOS and Windows | Tailscale | There it runs in user space with a local proxy, and only the build is checked |
 | SCIM and directory sync | Both | Medium, users are listed in policy |
@@ -22,8 +23,8 @@ code is there but no test covers it.
 | Check-in and check-out with exclusive use | Keeper | Low to medium |
 | AI analysis of sessions | Keeper | Low, events can go to a SIEM |
 | LLM gateway with cost control | Tailscale (Aperture) | Medium for agent platforms |
-| Hardware keys (FIDO2), keys sealed in a TPM | Keeper, Tailscale | High for regulated use |
-| Rotation for Active Directory, cloud IAM and more | Keeper | High where used. Here: PostgreSQL and SSH keys |
+| Keys sealed in a TPM, hardware keys for admins | Tailscale (TPM), Keeper | High for regulated use. FIDO2 covers approvals and tasks here, not yet the admin key |
+| Rotation for Active Directory, cloud IAM and more | Keeper | High where used. Here: PostgreSQL, MySQL, MariaDB and SSH keys |
 | Funnel, file sharing, sharing between networks, HTTPS certificates | Tailscale | Low to medium |
 | Web interface that opens on a phone without a computer | Both | Medium. Here the interface runs on each person's computer, because no server may show a page that asks for keys. It fits phone screens, but needs a phone app to run there |
 | SDKs and integrations | Both | Medium. There is a CLI with JSON output and an MCP server |
@@ -40,16 +41,21 @@ code is there but no test covers it.
 | SSH: certificates, keys, recording, SFTP, exec, terminal | Proven |
 | SSH with password | Built |
 | PostgreSQL: a role per session, read-only, row limit, statement log | Proven |
+| MySQL and MariaDB: an account per session, read-only, row limit, statement log | Proven with MySQL 8.4 and MariaDB |
+| Kubernetes: kubectl, shell and logs in the browser, rules per namespace and verb, approval of the exact change | Proven with a real cluster |
+| RDP: password never leaves the gateway, watch only, clipboard and folders by rule, recording | Proven with FreeRDP (NLA) and xrdp. **Never tested against Windows itself** |
+| VNC: the same, over checked TLS | Proven with TigerVNC |
+| Hardware keys (FIDO2) for approvals and tasks, required per resource if wanted | Proven in Chromium with a software key. Not tried with a physical key |
 | HTTP APIs: credential added, answers cleaned | Proven |
 | MCP servers: rules per tool | Proven |
 | Raw TCP | Proven |
-| Vault that the server can't read, rotation without the server learning it | Proven for PostgreSQL and SSH keys |
+| Vault that the server can't read, rotation without the server learning it | Proven for PostgreSQL, MySQL and SSH keys |
 | Scheduled rotation | Built |
 | Approvals with time window, for one exact call | Proven |
 | Several approvers for one request | Unit tested |
 | Single sign-on with OIDC, checked by the gateway | Proven with Dex |
 | Tamper-evident log, encrypted recordings, SIEM webhook | Proven |
-| Web interface for admins and users: access, approvals, live sessions, terminal, SQL, agents, vault, policy with impact preview, access review, audit | Proven in a real browser by two people's steps, on the live lab. WCAG 2.1 AA rules of axe pass on all pages |
+| Web interface for admins and users: access, approvals, live sessions, terminal, SQL, Kubernetes, desktops, agents, vault, policy with impact preview, access review, audit | Proven in a real browser by two people's steps, on the live lab. WCAG 2.1 AA rules of axe pass on all pages |
 | Watching and ending a live session | Proven |
 | Two control servers, two gateways, several relays | Proven, killed with SIGKILL |
 | Work goes on without any control server | Proven |

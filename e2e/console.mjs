@@ -31,6 +31,9 @@ const until = async (what, f, ms = 12000) => { for (const end = Date.now() + ms;
 
 // Each browser runs in the network of its person, where only their own console
 // is reachable.
+// Not faults: refusals that a step provokes, a remark of the RDP client about
+// a replayed handshake, and one about this script reading the picture.
+const expected = /status of (4\d\d|502)|reason: lockdown: approval required|had invalid grant_id|willReadFrequently/;
 const noise = [];
 async function person(name, url) {
   const exe = `${shots}/browser-${name}.sh`;
@@ -41,7 +44,7 @@ async function person(name, url) {
   ctx.setDefaultTimeout(9000);
   const page = await ctx.newPage();
   const watch = (p) => {
-    p.on("console", m => { if (["error", "warning"].includes(m.type()) && !/status of (4\d\d|502)/.test(m.text())) noise.push(`${name}: ${m.text()}`); });
+    p.on("console", m => { if (["error", "warning"].includes(m.type()) && !expected.test(m.text())) noise.push(`${name}: ${m.text()}`); });
     p.on("pageerror", e => noise.push(`${name}: ${e.message}`));
     p.on("request", r => { const u = new URL(r.url()); if (/^(http|ws)/.test(u.protocol) && u.host !== new URL(url).host && p === page) noise.push(`${name}: request to ${u.host}`); });
   };
@@ -175,7 +178,7 @@ for (const [what, kind] of [["office-pc", "RDP"], ["ops-desk", "VNC"]]) await ch
   await bob.getByRole("heading", { level: 1, name: what }).waitFor();
   const open = btn(bob, "Open recording");
   await open.or(bob.getByLabel("Position")).first().waitFor();
-  if (await open.count()) { await open.click(); if (await dialog(bob).count()) { await dialog(bob).locator("input[type=password]").fill(pass); await bob.keyboard.press("Enter"); } }
+  if (await open.count()) { await open.click(); await dialog(bob).or(bob.getByText("Matches the signed log")).first().waitFor(); if (await dialog(bob).count()) { await dialog(bob).locator("input[type=password]").fill(pass); await bob.keyboard.press("Enter"); } }
   await bob.getByText("Matches the signed log").waitFor();
   await until("the first picture", async () => await colours(bob) > 5);
   await bob.getByLabel("Position").evaluate((x) => { x.value = x.max; x.dispatchEvent(new Event("change")); });
@@ -246,6 +249,7 @@ await check("bob watches the live session after unlocking the auditor key, not b
   await alice.getByText("Connected, recorded").waitFor();
   await alice.keyboard.type("echo live-$((40+2))\n");
   await alice.locator(".xterm-rows", { hasText: "live-42" }).waitFor();
+  await bob.evaluate((t) => fetch("/api/lock", { method: "POST", headers: { Authorization: "Bearer " + t }, body: "{}" }), bob.base.split("#")[1]); // earlier steps opened the key
   await bob.go("/sessions", "Sessions");
   await bob.locator("div.flex-wrap", { hasText: "alice@acme.test on web1" }).getByRole("link", { name: "Watch" }).first().click();
   await btn(bob, "Open recording").click();
@@ -689,7 +693,7 @@ for (const [size, w, h] of [["desktop", 1440, 900], ["phone", 390, 844]]) for (c
   if (bad.length && process.env.VERBOSE) console.error([...new Set(bad)].join("\n"));
   must(!bad.length, `${bad.length} problems, first: ${bad[0]}`);
 });
-await check("the browser reported no error, no blocked script and no request to another host", async () => { must(!noise.length, `${noise.length}, first: ${noise[0]}`); });
+await check("the browser reported no error, no blocked script and no request to another host", async () => { if (noise.length) console.log(noise.join("\n")); must(!noise.length, `${noise.length}, first: ${noise[0]}`); });
 joined?.kill();
 await bob.context().browser().close();
 await alice.context().browser().close();

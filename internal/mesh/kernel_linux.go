@@ -32,6 +32,11 @@ type kernelStack struct {
 // NewKernelStack creates a TUN interface. It needs CAP_NET_ADMIN.
 func NewKernelStack(name string, net6 netip.Prefix) (Stack, error) {
 	d, err := tun.CreateTUN(name, MTU)
+	// After a crash the kernel needs a moment to let go of the old interface.
+	for i := 0; i < 30 && errors.Is(err, unix.EBUSY); i++ {
+		time.Sleep(100 * time.Millisecond)
+		d, err = tun.CreateTUN(name, MTU)
+	}
 	if err != nil {
 		return nil, err
 	}

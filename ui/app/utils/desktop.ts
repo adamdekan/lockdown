@@ -86,10 +86,11 @@ export async function openVnc(box: HTMLElement, url: string, protocols: string[]
   r.viewOnly = true
   r.addEventListener('connect', () => h.onOpen())
   r.addEventListener('securityfailure', (e) => { why = (e.detail.reason || '').replace(/^lockdown: /, '') || 'The gateway refused the connection' })
-  r.addEventListener('disconnect', e => h.onClose(why || (e.detail.clean ? 'The desktop session ended' : 'The desktop session was cut')))
+  let over = false
+  r.addEventListener('disconnect', (e) => { over = true; h.onClose(why || (e.detail.clean ? 'The desktop session ended' : 'The desktop session was cut')) })
   r.addEventListener('clipboard', e => h.onText?.(e.detail.text))
   return {
-    close: () => r.disconnect(),
+    close: () => { if (!over) r.disconnect() },
     type: text => [...text].forEach((c) => { const n = c.codePointAt(0)!; r.sendKey(n < 256 ? n : 0x1000000 + n, null) }),
     press: (keys) => { keys.forEach(k => r.sendKey(sym[k]!, k, true)); keys.toReversed().forEach(k => r.sendKey(sym[k]!, k, false)) },
     paste: text => r.clipboardPasteFrom(text),

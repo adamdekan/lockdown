@@ -749,9 +749,13 @@ def admin_checks():
     start("webidp", "idp", [sys.executable, "-u", "-m", "http.server", "9000", "--bind", "203.0.113.20", "--directory", "/var/empty" if False else str(RUN / "idp")])
     stop("bob")
     lab.node("bob", "--exit-node", "router")
-    wait("exit node", lambda: sh("curl -s --noproxy '*' -m 2 -o /dev/null http://203.0.113.20:9000/", ns="bob", check=False).returncode == 0, 20)
-    time.sleep(0.5)
-    ips = [x.split()[0] for x in (RUN / "log/webidp.log").read_text().splitlines() if '"GET' in x]
+    wait("bob", lambda: cli("bob", "status").returncode == 0, 20)
+    for _ in range(20):  # until the path to the router stands
+        sh("curl -s --noproxy '*' -m 2 -o /dev/null http://203.0.113.20:9000/", ns="bob", check=False)
+        ips = [x.split()[0] for x in (RUN / "log/webidp.log").read_text().splitlines() if '"GET' in x]
+        if ips[-1:] == ["203.0.113.103"]:
+            break
+        time.sleep(0.3)
     check("with an exit node, internet traffic leaves from the data center", ips[-1:] == ["203.0.113.103"], f"server saw {ips[-1:]}, bob's own site is 203.0.113.101")
 
     b = RUN / "backup.json"

@@ -20,6 +20,7 @@ resources:
     secret: demo-token
     inject: {header: Authorization, format: "Bearer {{secret}}"}
     approval: {by: ["group:admins"], per_request: true}
+    # Add security_key: true, once the approvers have a FIDO2 key in the policy.
 
 cedar: |
   @id("admins-read") permit (principal in Group::"admins", action == Action::"http:read", resource == Resource::"demo");

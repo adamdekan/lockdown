@@ -7,9 +7,9 @@ Processes, risk decisions and evidence remain yours.
 |---|---|---|
 | ISO/IEC 27001:2022 A.5.15, A.5.18, A.8.3 access | Default deny, one signed policy with tests, history of versions | Do the review on schedule. The access review page computes who can do what and exports it with a column for the decision |
 | A.5.16 identities | One identity per device and agent, with an expiry | Joiner and leaver process, no SCIM yet |
-| A.5.17 authentication information | Users don't receive credentials, rotation | Rotation covers PostgreSQL and SSH keys only |
+| A.5.17 authentication information | Users don't receive credentials, rotation | Rotation covers PostgreSQL, MySQL, MariaDB and SSH keys only |
 | A.8.2 privileged access | Time limits, approvals, two-person rule for policy | Who approves whom |
-| A.8.5 secure authentication | Fresh sign-on, separate approval passphrase | MFA comes from your identity provider |
+| A.8.5 secure authentication | Fresh sign-on, separate approval passphrase, FIDO2 key per approval | MFA for the sign-on comes from your identity provider. Hand out and collect the keys |
 | A.8.15, A.8.16 logging, monitoring | Signed log, recordings, webhook | Alerts and retention in your SIEM |
 | A.8.20, A.8.22 networks | Segmentation by identity | |
 | A.8.24 cryptography | WireGuard with ML-KEM-768, TLS 1.3, age | Key ceremony for admin keys |
