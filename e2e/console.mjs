@@ -801,10 +801,15 @@ await check("bob protects the admin key with two security keys, one touch signs 
   await add("Safe");
   await usb.send("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId: spare, enabled: false });
   await bob.screenshot({ path: `${shots}/admin-keys.png` });
+  await usb.send("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId: blue, enabled: true });
+  await bob.evaluate(() => { // the finger comes a little later
+    const get = navigator.credentials.get.bind(navigator.credentials);
+    navigator.credentials.get = async (o) => { await new Promise(d => { window.press = d; }); navigator.credentials.get = get; return get(o); };
+  });
   await btn(d, "Sign with a touch").click();
   const hint = await d.getByRole("status").textContent();
   await bob.screenshot({ path: `${shots}/admin-keys-touch.png` });
-  await usb.send("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId: blue, enabled: true });
+  await bob.evaluate(() => window.press());
   await bob.locator("li", { hasText: "with 2 security keys" }).getByText("Protected").waitFor();
   must(lockdown("alice", "ssh", "lab-deploy@web1", "echo in") === "in\n", "access is gone");
   return hint;
@@ -849,6 +854,7 @@ await check("with a touch bob publishes and invites, a changed answer of the key
 });
 await check("stopping still works with the admin key alone", async () => {
   const r = ns("ctl1", BIN, "admin", "revoke", "agent", "touched-bot", "--reason", "test", ...root);
+  must(/revoked/.test(r) && !/nothing was/.test(r), r);
   await bob.locator("tbody tr", { hasText: "touched-bot" }).waitFor({ state: "detached" });
   joined?.kill();
   return r;

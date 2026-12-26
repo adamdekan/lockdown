@@ -761,6 +761,8 @@ def console_checks():
            page("/", "-H", "Host: evil.test"), page("/api/admin/publish", *post)]
     check("the phone page gives strangers nothing: no session, a made-up one, another site, another name, console calls", got == ["401", "401", "403", "401", "421", "405"], got)
     env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/node22/bin", HOME="/root", LAB=str(RUN), BIN=str(BIN), OLD=str(released_011()), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
+    if only := os.environ.get("ONLY"):  # names of steps, for work on one of them
+        env["ONLY"] = only
     if app := os.environ.get("LOCKDOWN_PHONE"):
         env["LOCKDOWN_PHONE"] = app
     else:
