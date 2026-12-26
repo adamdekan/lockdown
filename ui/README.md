@@ -7,7 +7,7 @@ loads nothing from another host.
 ```sh
 npm ci
 npm run typecheck
-npm run build          # writes to ../cmd/lockdown/web
+npm run build          # writes to ../cmd/lockdown/web and ../internal/phone/web
 cd .. && go build -o bin/lockdown ./cmd/lockdown
 bin/lockdown console   # prints a link with a one-time token
 ```
@@ -20,5 +20,7 @@ interface is missing.
   the same draft, and `PublishReview.vue` shows who is affected before an admin signs.
 - `app/composables/useSign.ts` and `useUnlock.ts` ask for passphrases. They go to the local program
   and nowhere else, and the page never keeps them.
+- `phone/` is the small page for approvals from a phone, an app of its own. A gateway serves it, so
+  it must never ask for a passphrase or an admin key. It knows only the passkey.
 - Icons are bundled by name. Write them out in the source (`i-lucide-key-round`), never put them
   together at run time.

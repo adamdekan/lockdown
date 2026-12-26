@@ -9,7 +9,8 @@
 | An AI agent, or its host | Use what its task and policy allow at that moment, once per approval where that is set | Get a credential, extend its task, approve, act for its sponsor |
 | A person's laptop, without the passphrase | Use that person's standing access until revoked | Approve, start tasks, kill |
 | A person's laptop and the passphrase, but not the security key | As above, and refuse, revoke and stop | Approve or start tasks, once the key is in the policy |
-| A gateway | Everything behind that gateway: it holds the credentials and sees sessions in clear | Change policy, reach resources of other gateway tags |
+| A gateway | Everything behind that gateway: it holds the credentials and sees sessions in clear. If it serves the phone page, also mislead people who decide there, see below | Change policy, reach resources of other gateway tags, approve or sign for anyone |
+| A person's unlocked phone, without face, finger or PIN | See requests while the page is signed in, at most 15 minutes after its last use | Approve, stop agents |
 | One admin key, with a quorum of two or more | Create ordinary join tokens, revoke | Change policy or admins, add gateways |
 
 The gateway is the most valuable target. Give each trust zone its own gateway tag.
@@ -39,6 +40,33 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   - Accept a new key only after comparing its code by phone or in person. An attacker with
     laptop and passphrase can offer a key too.
   - Approvals made without the key stop counting when the key comes into force.
+- **Approvals from a phone** use a page that a gateway serves. This is the one exception to the
+  rule that no server may show a page which asks for signatures, and it is kept small:
+  - The passkey stays in the phone or its key chain. It works only on the host name of that page, and every node counts its approvals
+    only for resources with the gateway tag of the page. Policy, tasks, admin keys, secrets and
+    recordings can't be reached with it.
+  - **What a captured gateway can do:** show a false text, or ask you to "sign in" and use that touch for an
+    approval or for stopping one of your own agents. The approval counts only behind that same
+    gateway tag, where the attacker already holds the credentials. It can't sign without a touch.
+  - **How to limit it further:** give critical targets a gateway tag of their own without a phone
+    page. Then nothing signed on a phone counts for them.
+  - Whoever gets a certificate for the host name and controls its DNS can show a false page with
+    the same effect. Set a CAA record and watch certificate transparency for the name.
+  - The page is reachable from the internet if you open it. Before sign-in it answers only with
+    the static page, takes public keys of new phones and is rate limited. Restrict the source addresses if you can.
+  - iPhones sync passkeys through iCloud Keychain. Who takes over the Apple account with its
+    device passcode may get the passkey too. Ask for strong protection of that account.
+  - Notifications go through Apple, Google, Mozilla or Microsoft. They carry no content, but the service
+    learns that and when something happened.
+  - A person who has only a phone in the policy can still approve at the computer with the
+    passphrase alone, unless the resource sets `security_key: true`.
+  - Someone without a live device of their own can't decide on the phone either, so removing a
+    person's devices also ends the phone. Stops that were signed before stay valid.
+  - Requests made before the page was in the policy can't be read there, so they need a computer.
+  - The [iPhone app](../ios/README.md) removes two of these points: its key can't leave the phone, and it
+    signs only a statement that says exactly what you tapped on. The text still comes from the gateway.
+  - Tested in Chromium with the screen of an iPhone and a software passkey. **Not** tested on a
+    real iPhone, and no notification has been sent through Apple's service yet.
 - **Kubernetes.** Whoever may create pods can mount secrets of that namespace. Grant
   `k8s:write` per namespace and with approval. What goes through a forwarded port isn't recorded.
 - **Remote desktops.** The gateway ends the connection on both sides and sees the screen.

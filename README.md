@@ -72,6 +72,38 @@ with PIN or fingerprint, for exactly the statement shown. Every gateway checks t
 Refusing a request, revoking and the stop button work without it, so nobody is locked out in
 an emergency. The terminal can't talk to the key, so approve in the console then.
 
+### Approvals from a phone
+
+A gateway can serve a small page on which people decide with Face ID, a fingerprint or the
+phone's PIN. No app store and no VPN on the phone. They see waiting requests with the exact call,
+approve or deny, and stop their own agents.
+
+1. Pick a name for the page, for example `approve.example.com`. Point it to the gateway, get a
+   certificate for it, and allow HTTPS from where your people are.
+2. Put the page into the policy. It covers the resources behind this gateway tag and no others:
+
+   ```yaml
+   phones:
+     - {host: approve.example.com, gateway: "tag:gw"}
+   ```
+
+3. Start the gateway with the page. A renewed certificate is picked up without a restart:
+
+   ```sh
+   lockdown up --phone-listen :443 --phone-cert fullchain.pem --phone-key privkey.pem
+   ```
+
+4. Each person opens Settings in the console, chooses "Add phone" and scans the code. The phone
+   makes a passkey. Compare the short code on both screens, then sign it with your passphrase. An
+   admin accepts it under People.
+5. For notifications on an iPhone, tap Share, then Add to Home Screen, and open the page from
+   there. A notification says only that something waits.
+
+A decision is a statement signed by the passkey. Every gateway checks it, so neither the control
+server nor the page can approve for anyone. There is also a [native iPhone app](ios/README.md) as a
+project to build yourself, with the key in the Secure Enclave. What a captured gateway could still do is in
+[docs/security.md](docs/security.md).
+
 ### Clients
 
 `lockdown rdp` starts FreeRDP, `lockdown vnc` starts TigerVNC. With `--no-client` they only open a
@@ -89,8 +121,7 @@ review, audit search and export.
 It runs on the person's own device and only answers there. The control server hosts no page,
 because a page it served could be changed by whoever takes it over, and would then ask for
 passphrases. The price: every person who wants the interface needs the program on a computer.
-The pages work at phone size, but there is no phone app yet, so a phone can't open them on its
-own. An admin starts it with `--admin-dir DIR`, an auditor with `--identity FILE`.
+For approvals on the way there is the separate [phone page](#approvals-from-a-phone). An admin starts it with `--admin-dir DIR`, an auditor with `--identity FILE`.
 More in [ui/README.md](ui/README.md).
 
 ## Prove it
@@ -118,4 +149,4 @@ and `npm ci` in `ui`. `e2e/demo.py` fills a running lab with activity to look at
 `cmd/lockdown` commands and the local API of the console, `ui` the web interface, `internal/trust` signed statements and their
 verification, `internal/policy` Cedar, `internal/mesh` WireGuard, NAT traversal
 and packet filter, `internal/relay`, `internal/control`, `internal/store`,
-`internal/gateway` SSH, PostgreSQL, MySQL, Kubernetes, RDP, VNC, HTTP, MCP and TCP brokers, `internal/audit`.
+`ios` the iPhone app, `internal/phone` the page for approvals from a phone, `internal/gateway` SSH, PostgreSQL, MySQL, Kubernetes, RDP, VNC, HTTP, MCP and TCP brokers, `internal/audit`.

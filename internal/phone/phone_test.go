@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"io"
 	"log/slog"
 	"math/big"
 	"net/http"
@@ -205,6 +207,59 @@ func TestPush(t *testing.T) {
 	}
 	if st, err := os.Stat(p.file); err != nil || st.Mode().Perm() != 0o600 {
 		t.Error("the key file is readable by others", err)
+	}
+}
+
+// The iPhone app is woken through Apple, with a key that the publisher gave.
+func TestAPNs(t *testing.T) {
+	x := newLab(t)
+	id := b64.EncodeToString([]byte("bob@x.test"))
+	k := x.l.State().Policy.PhoneKey(id)
+	app := &call{Endpoint: "apns:" + strings.Repeat("ab", 32)}
+	if _, err := x.s.subscribe(t.Context(), nil, k, app); err == nil {
+		t.Error("taken without access to the service")
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, _ := x509.MarshalPKCS8PrivateKey(key)
+	os.WriteFile(x.s.Dir+"/k.p8", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+	x.s.APNs = x.s.Dir + "/apns.json"
+	os.WriteFile(x.s.APNs, []byte(`{"key_file":"k.p8","key_id":"KEYID","team_id":"TEAM","bundle_id":"test.app"}`), 0o600)
+	p, err := newPusher(x.s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.s.push = p
+	var got *http.Request
+	var body []byte
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		body, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusGone)
+	}))
+	defer srv.Close()
+	p.hc, p.apns.host = srv.Client(), srv.URL
+	if _, err := x.s.subscribe(t.Context(), nil, k, app); err != nil {
+		t.Fatal(err)
+	}
+	x.request()
+	for e, id := range p.due(time.Now()) {
+		p.send(t.Context(), e, id)
+	}
+	if got == nil || got.URL.Path != "/3/device/"+strings.Repeat("ab", 32) || got.Header.Get("Apns-Topic") != "test.app" || got.Header.Get("Apns-Push-Type") != "alert" {
+		t.Fatalf("%+v", got)
+	}
+	if strings.Contains(string(body), "secret") || strings.Contains(string(body), "alice") || !json.Valid(body) {
+		t.Errorf("the message says too much: %s", body)
+	}
+	part := strings.Split(strings.TrimPrefix(got.Header.Get("Authorization"), "bearer "), ".")
+	head, _ := b64.DecodeString(part[0])
+	sig, _ := b64.DecodeString(part[2])
+	h := sha256.Sum256([]byte(part[0] + "." + part[1]))
+	if !strings.Contains(string(head), `"kid":"KEYID"`) || !ecdsa.Verify(&key.PublicKey, h[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
+		t.Error("bad token")
+	}
+	if len(p.subs[id]) != 0 {
+		t.Error("a removed app is still subscribed")
 	}
 }
 

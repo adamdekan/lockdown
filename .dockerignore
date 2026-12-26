@@ -6,7 +6,7 @@ e2e
 *.token
 .env*
 quickstart
-ui/node_modules
+**/node_modules
 ui/.nuxt
 ui/.output
 cmd/lockdown/web/*

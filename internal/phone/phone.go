@@ -55,6 +55,7 @@ type Server struct {
 	Dir      string
 
 	Listen, Cert, Key string
+	APNs              string // file with the access to Apple's service, for the iPhone app
 
 	csp      string
 	index    []byte
@@ -386,7 +387,8 @@ func (s *Server) joined(_ http.ResponseWriter, r *http.Request, _ *call) (any, e
 func (s *Server) loginStart(http.ResponseWriter, *http.Request, *call) (any, error) {
 	nonce := make([]byte, 32)
 	rand.Read(nonce)
-	c := b64.EncodeToString(trust.PhoneLogin(s.Ledger.State().Net, nonce))
+	net := s.Ledger.State().Net
+	c := b64.EncodeToString(trust.PhoneLogin(net, nonce))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, t := range s.nonces {
@@ -398,7 +400,8 @@ func (s *Server) loginStart(http.ResponseWriter, *http.Request, *call) (any, err
 		return nil, &failure{http.StatusTooManyRequests, "too many attempts, wait a moment"}
 	}
 	s.nonces[c] = time.Now().Add(signTime)
-	return map[string]string{"challenge": c}, nil
+	// With the nonce, an app of its own can tell a sign-in from a disguised statement.
+	return map[string]string{"challenge": c, "net": net, "nonce": b64.EncodeToString(nonce)}, nil
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request, q *call) (any, error) {
@@ -516,7 +519,7 @@ func (s *Server) state(_ context.Context, _ *session, k *policy.SecurityKey, _ *
 		agents = append(agents, a)
 	}
 	sort.Slice(agents, func(i, j int) bool { return agents[i].Name < agents[j].Name })
-	return map[string]any{"user": k.User, "phone": k.Name, "net": st.Authority.Name, "gateway": s.Self.Name, "requests": reqs, "agents": agents, "now": now, "push": s.push.public()}, nil
+	return map[string]any{"user": k.User, "phone": k.Name, "net": st.Authority.Name, "gateway": s.Self.Name, "requests": reqs, "agents": agents, "now": now, "push": s.push.public(), "apns": s.push.apns != nil}, nil
 }
 
 // offer keeps a statement until the passkey has signed it.
@@ -555,13 +558,16 @@ func (s *Server) decide(_ context.Context, x *session, k *policy.SecurityKey, q 
 	if len(q.Comment) > 500 {
 		return nil, errors.New("the comment is too long")
 	}
-	now := time.Now()
+	now, window := time.Now(), r.Window
+	if res := st.Policy.Resource(r.Resource); res != nil { // never longer than what the page shows
+		window = min(window, res.Approval.MaxWindow.D())
+	}
 	word := "deny"
 	if q.Approve {
 		word = "approve"
 	}
 	return s.offer(x, trust.KApproval, trust.Approval{ID: trust.NewID(), Request: r.ID, RequestHash: st.ReqHash[r.ID], Approve: q.Approve, Key: k.ID,
-		Comment: q.Comment, Created: now, NotAfter: now.Add(r.Window)}, k,
+		Comment: q.Comment, Created: now, NotAfter: now.Add(window)}, k,
 		audit.Event{Action: word, Resource: r.Resource, Detail: map[string]string{"request": r.ID, "phone": k.Name}})
 }
 

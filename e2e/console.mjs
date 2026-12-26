@@ -580,6 +580,36 @@ await check("the phone pages have no accessibility violation, light and dark", a
   }
   await phone.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
 });
+// The code of the iPhone app, without its screen. See ios/README.md for how to build it.
+const app = process.env.LOCKDOWN_PHONE;
+// It trusts the lab's CA because it sees that in place of the system's list.
+const native = (...a) => ns("phone", "unshare", "-m", "sh", "-c", `mount --bind ${RUN}/secret/phone-ca.crt /etc/ssl/certs/ca-certificates.crt && exec env -u HTTPS_PROXY -u https_proxy "$@"`, "sh", app, `${RUN}/secret/iphone.json`, ...a);
+if (app) await check("the iPhone app's own code is added, signs in, approves one call and denies another", async () => {
+  await bob.go("/settings", "Settings");
+  await btn(bob, "Add phone").click();
+  const d = dialog(bob);
+  const code = native("join", await d.locator("[data-url]").textContent()).trim();
+  await d.getByText("Is this the code on your phone?").waitFor();
+  must(await d.locator("code").textContent() === code, `the codes differ: ${code}`);
+  await d.getByLabel("Name").fill("Bob's app");
+  await d.getByLabel("Approval passphrase").fill(pass);
+  await btn(d, "It is the same, sign it").click();
+  await toast(bob, "Sent to the admins");
+  must(/accepted/.test(native("list")), "in before an admin accepted it");
+  await bob.go("/people", "People");
+  await btn(bob.locator("li", { hasText: "Bob's app" }), "Add to draft").click();
+  await publish(bob);
+  await toast(bob, "is in force");
+  const id = async (text) => (await until(text, () => native("list").split("\n").find(l => l.includes("waiting") && l.includes(text)))).split("\t")[0];
+  lockdown("alice", "task", "--passphrase-file", `${RUN}/secret/pass`, "--purpose", "Look into the full disk", "--resources", "tickets", "triage-bot");
+  file("Buy a second disk"); file("Drop the archive");
+  native("approve", await id("second disk"));
+  await until("runs", () => !file("Buy a second disk").includes("approval"));
+  native("deny", await id("Drop the archive"));
+  must(native("list").split("\n").some(l => l.includes("denied") && l.includes("Drop the archive")), "not denied");
+  must(!bot("http://tickets/tickets").includes("archive"), "it ran");
+  return code;
+});
 await check("bob stops his agent from the phone, it is out for good", async () => {
   await phone.getByRole("navigation").getByRole("button", { name: "AI agents" }).click();
   await btn(phone.locator("li", { hasText: "deploy-bot" }), "Stop").click();

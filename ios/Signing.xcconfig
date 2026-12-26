@@ -1,0 +1,5 @@
+// Your own values belong in Local.xcconfig, which git ignores:
+//   DEVELOPMENT_TEAM = the ten characters under Membership at developer.apple.com
+//   PRODUCT_BUNDLE_IDENTIFIER = a name of your own, such as com.example.lockdown
+PRODUCT_BUNDLE_IDENTIFIER = com.example.lockdown
+#include? "Local.xcconfig"

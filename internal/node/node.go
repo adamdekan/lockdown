@@ -174,6 +174,7 @@ type Options struct {
 	PhoneListen  string // gateways: serve the phone page here, with this certificate
 	PhoneCert    string
 	PhoneKey     string
+	PhoneAPNs    string
 	Log          *slog.Logger
 }
 
@@ -258,7 +259,7 @@ func Run(ctx context.Context, opt Options, id *Identity) error {
 		if opt.PhoneListen != "" {
 			n.Phone = &phone.Server{Self: id.Node, Identity: n.Age, Ledger: n.Ledger, Audit: n.Audit, Dir: opt.Dir, Log: opt.Log,
 				Put:    func(ctx context.Context, e *trust.Envelope) error { _, err := n.Ctl.Put(ctx, e); return err },
-				Listen: opt.PhoneListen, Cert: opt.PhoneCert, Key: opt.PhoneKey}
+				Listen: opt.PhoneListen, Cert: opt.PhoneCert, Key: opt.PhoneKey, APNs: opt.PhoneAPNs}
 		}
 		if _, err := os.Stat(cache); err == nil {
 			n.GW.LinkedAt(n.lastLink())

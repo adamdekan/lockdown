@@ -13,7 +13,7 @@ code is there but no test covers it.
 | RDP extras: Kerberos sign-in, video codecs, printers, USB, resizing while connected | Both, varying | Medium. NTLM must be allowed on the target |
 | SQL Server, MongoDB, Oracle, Snowflake | Both, varying lists | High where used. Raw TCP works, without credential handling or recording |
 | Kubernetes operator | Tailscale | Medium. Access to the cluster API is there |
-| Phone apps, desktop apps, installers | Both | High for a wide rollout |
+| Desktop apps, installers, and a VPN app for phones | Both | High for a wide rollout. Approving from a phone works without an app |
 | Kernel mode on macOS and Windows | Tailscale | There it runs in user space with a local proxy, and only the build is checked |
 | SCIM and directory sync | Both | Medium, users are listed in policy |
 | Device posture | Tailscale | Medium |
@@ -26,7 +26,7 @@ code is there but no test covers it.
 | Keys sealed in a TPM, hardware keys for admins | Tailscale (TPM), Keeper | High for regulated use. FIDO2 covers approvals and tasks here, not yet the admin key |
 | Rotation for Active Directory, cloud IAM and more | Keeper | High where used. Here: PostgreSQL, MySQL, MariaDB and SSH keys |
 | Funnel, file sharing, sharing between networks, HTTPS certificates | Tailscale | Low to medium |
-| Web interface that opens on a phone without a computer | Both | Medium. Here the interface runs on each person's computer, because no server may show a page that asks for keys. It fits phone screens, but needs a phone app to run there |
+| Web interface that opens on a phone without a computer | Both | Low to medium. A phone can approve, deny and stop agents. The full interface runs on each person's computer, because no server may show a page that asks for admin keys |
 | SDKs and integrations | Both | Medium. There is a CLI with JSON output and an MCP server |
 
 ## Covered
@@ -46,6 +46,9 @@ code is there but no test covers it.
 | RDP: password never leaves the gateway, watch only, clipboard and folders by rule, recording | Proven with FreeRDP (NLA) and xrdp. **Never tested against Windows itself** |
 | VNC: the same, over checked TLS | Proven with TigerVNC |
 | Hardware keys (FIDO2) for approvals and tasks, required per resource if wanted | Proven in Chromium with a software key. Not tried with a physical key |
+| Approvals from a phone alone with a passkey (Face ID), deny, stop an agent, bound to one gateway tag | Proven in Chromium with an iPhone's screen and a software passkey. **Not tried on a real iPhone** |
+| Native iPhone app for approvals | Built as an Xcode project. Its signing code is proven against a real gateway, screens and Secure Enclave are **not tested** |
+| Notifications to the phone without content | Unit tested against a stand-in for the push service |
 | HTTP APIs: credential added, answers cleaned | Proven |
 | MCP servers: rules per tool | Proven |
 | Raw TCP | Proven |

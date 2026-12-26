@@ -7,7 +7,7 @@
 .env*
 __pycache__/
 /quickstart/
-ui/node_modules/
+node_modules/
 ui/.nuxt/
 ui/.output/
 ui/dist
@@ -18,3 +18,10 @@ ui/dist
 ui/phone/.nuxt/
 ui/phone/.output/
 ui/phone/dist
+/ios/Local.xcconfig
+/ios/LockdownKit/.build/
+/ios/LockdownKit/Package.resolved
+*.p8
+*.p12
+*.mobileprovision
+xcuserdata/

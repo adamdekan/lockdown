@@ -1,0 +1,29 @@
+# Compiles the iPhone app for the simulator. No signing, no secrets.
+# macOS minutes count tenfold against the free minutes of a private repository.
+name: iPhone app
+on:
+  push:
+    branches: [main]
+    paths: ["ios/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ios
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tests of the signing code
+        run: swift test --package-path ios/LockdownKit
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project ios/Lockdown.xcodeproj -scheme Lockdown -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/build" CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$RUNNER_TEMP/log" | grep -E '(error|warning):|BUILD' || {
+              grep -E 'error:' "$RUNNER_TEMP/log" | sort -u | head -40 | sed 's/^/::error::/'
+              exit 1
+            }

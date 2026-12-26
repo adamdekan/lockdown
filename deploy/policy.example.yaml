@@ -6,6 +6,10 @@ groups:
 auditors:
   - {user: "@ADMIN@", recipient: "@AUDITOR@"}
 
+# Approvals from a phone, see the README. The gateway needs --phone-listen too.
+# phones:
+#   - {host: approve.example.com, gateway: "tag:gw"}
+
 # An example you can switch on: a web service on this host, reached through the
 # gateway. Store its token with:
 #   lockdown admin secret put demo-token --value-file FILE

@@ -33,6 +33,7 @@ type pusher struct {
 	wake chan struct{}
 	file string
 	ok   func(*url.URL) bool
+	apns *apns
 
 	mu   sync.Mutex
 	subs map[string][]string // endpoints by phone key
@@ -47,6 +48,12 @@ type pushState struct {
 func newPusher(s *Server) (*pusher, error) {
 	p := &pusher{s: s, wake: make(chan struct{}, 1), file: filepath.Join(s.Dir, "phone-push.key"), subs: map[string][]string{}, told: map[string]bool{}, ok: pushService,
 		hc: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	var err error
+	if s.APNs != "" {
+		if p.apns, err = newAPNs(s.APNs); err != nil {
+			return nil, err
+		}
+	}
 	b, err := os.ReadFile(p.file)
 	if errors.Is(err, os.ErrNotExist) {
 		if p.key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader); err != nil {
@@ -95,7 +102,7 @@ func pushService(u *url.URL) bool {
 func (s *Server) subscribe(_ context.Context, _ *session, k *policy.SecurityKey, q *call) (any, error) {
 	p := s.push
 	u, err := url.Parse(q.Endpoint)
-	if err != nil || len(q.Endpoint) > 1000 || !p.ok(u) {
+	if app := p.apns != nil && appToken.MatchString(q.Endpoint); !app && (err != nil || len(q.Endpoint) > 1000 || !p.ok(u)) {
 		return nil, errors.New("unknown notification service")
 	}
 	p.mu.Lock()
@@ -169,33 +176,57 @@ func (p *pusher) due(start time.Time) map[string]string {
 	return out
 }
 
-func (p *pusher) send(ctx context.Context, endpoint, key string) {
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return
-	}
-	k := p.s.Ledger.State().Policy.PhoneKey(key)
-	if k == nil {
-		return
-	}
+// jwt signs a token with ES256, as both kinds of push service want it.
+func jwt(key *ecdsa.PrivateKey, head, claims map[string]any) (string, error) {
 	part := func(v any) string { b, _ := json.Marshal(v); return b64.EncodeToString(b) }
-	msg := part(map[string]string{"typ": "JWT", "alg": "ES256"}) + "." +
-		part(map[string]any{"aud": u.Scheme + "://" + u.Host, "exp": time.Now().Add(time.Hour).Unix(), "sub": "https://" + k.Phone})
+	head["alg"], head["typ"] = "ES256", "JWT"
+	msg := part(head) + "." + part(claims)
 	h := sha256.Sum256([]byte(msg))
-	r, s, err := ecdsa.Sign(rand.Reader, p.key, h[:])
+	r, s, err := ecdsa.Sign(rand.Reader, key, h[:])
 	if err != nil {
-		return
+		return "", err
 	}
 	sig := make([]byte, 64)
 	r.FillBytes(sig[:32])
 	s.FillBytes(sig[32:])
+	return msg + "." + b64.EncodeToString(sig), nil
+}
+
+func (p *pusher) message(ctx context.Context, endpoint string, k *policy.SecurityKey) (*http.Request, error) {
+	if appToken.MatchString(endpoint) {
+		if p.apns == nil {
+			return nil, errors.New("the access to Apple's service is not set up any more")
+		}
+		return p.apns.message(ctx, strings.TrimPrefix(endpoint, "apns:"))
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	t, err := jwt(p.key, map[string]any{}, map[string]any{"aud": u.Scheme + "://" + u.Host, "exp": time.Now().Add(time.Hour).Unix(), "sub": "https://" + k.Phone})
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, nil)
 	if err != nil {
-		return
+		return nil, err
 	}
-	req.Header.Set("Authorization", "vapid t="+msg+"."+b64.EncodeToString(sig)+", k="+p.public())
+	req.Header.Set("Authorization", "vapid t="+t+", k="+p.public())
 	req.Header.Set("TTL", "1800")
 	req.Header.Set("Urgency", "high")
+	return req, nil
+}
+
+func (p *pusher) send(ctx context.Context, endpoint, key string) {
+	k := p.s.Ledger.State().Policy.PhoneKey(key)
+	if k == nil {
+		return
+	}
+	req, err := p.message(ctx, endpoint, k)
+	if err != nil {
+		p.s.Log.Warn("notification not sent", "err", err)
+		return
+	}
 	res, err := p.hc.Do(req)
 	if err != nil {
 		p.s.Log.Warn("notification not sent", "err", err)
@@ -208,6 +239,6 @@ func (p *pusher) send(ctx context.Context, endpoint, key string) {
 		p.save()
 		p.mu.Unlock()
 	} else if res.StatusCode >= 300 {
-		p.s.Log.Warn("notification refused", "service", u.Host, "status", res.StatusCode)
+		p.s.Log.Warn("notification refused", "service", req.URL.Host, "status", res.StatusCode)
 	}
 }

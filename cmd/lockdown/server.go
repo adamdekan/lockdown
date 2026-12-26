@@ -276,6 +276,7 @@ func cmdUp(ctx context.Context, args []string) error {
 	phone := f.String("phone-listen", "", "gateways: serve the page for approvals from a phone, for example :443")
 	phoneCert := f.String("phone-cert", "", "certificate chain for the phone page (PEM), read again when it changes")
 	phoneKey := f.String("phone-key", "", "private key for the phone page (PEM)")
+	phoneAPNs := f.String("phone-apns", "", "file with the access to Apple's push service, for the iPhone app (see ios/README.md)")
 	debug := f.Bool("debug", false, "verbose log")
 	if err := f.parse(args); err != nil {
 		return err
@@ -299,7 +300,7 @@ func cmdUp(ctx context.Context, args []string) error {
 	if *phone != "" && id.Node.Kind != "gateway" {
 		return errors.New("only a gateway can serve the phone page")
 	}
-	o := node.Options{PhoneListen: *phone, PhoneCert: *phoneCert, PhoneKey: *phoneKey, Dir: *dir, Userspace: *user, Interface: *iface, Port: uint16(*port), Proxy: *proxy, ExitNode: *exit, AcceptRoutes: *routes, Log: logger(*debug)}
+	o := node.Options{PhoneListen: *phone, PhoneCert: *phoneCert, PhoneKey: *phoneKey, PhoneAPNs: *phoneAPNs, Dir: *dir, Userspace: *user, Interface: *iface, Port: uint16(*port), Proxy: *proxy, ExitNode: *exit, AcceptRoutes: *routes, Log: logger(*debug)}
 	if *dnsUp != "" {
 		o.DNSUpstreams = strings.Split(*dnsUp, ",")
 	}
