@@ -5,6 +5,7 @@ import type { NetNode, Task } from '~/utils/types'
 export function useRevoke() {
   const { net } = useNet()
   const { sign } = useSign()
+  const { doc, edit } = useDraft()
   const api = useApi()
   return {
     node(n: NetNode) {
@@ -20,10 +21,14 @@ export function useRevoke() {
     user(u: string) {
       sign({
         title: 'Offboard ' + u, danger: true, button: 'Revoke everything', done: u + ' has no access any more',
-        text: 'All devices and AI agents of this person lose access within seconds. This cannot be undone.',
+        text: 'All devices and AI agents of this person lose access within seconds. This cannot be undone. Their group memberships are taken out in your draft, publish it afterwards.',
         facts: [['Devices', String(net.value.nodes.filter(n => n.user === u && n.kind === 'human' && !n.dead).length)], ['AI agents', String(net.value.nodes.filter(n => n.user === u && n.kind === 'agent' && !n.dead).length)]],
         field: { label: 'Reason', placeholder: 'Left the company', required: true },
-        run: v => api.post('admin/revoke', { kind: 'user', name: u, reason: v.reason })
+        run: async (v) => {
+          await api.post('admin/revoke', { kind: 'user', name: u, reason: v.reason })
+          // Otherwise a later invitation would bring all the old access back.
+          if (Object.values(doc.value.groups || {}).some(l => l.includes(u))) edit((d) => { d.groups = Object.fromEntries(Object.entries(d.groups!).map(([g, l]) => [g, l.filter(x => x !== u)])) })
+        }
       })
     },
     task(t: Task) {

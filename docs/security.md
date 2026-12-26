@@ -32,6 +32,18 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   for agents, and least privilege on the target.
 - **Raw TCP resources** are neither recorded nor inspected.
 - **Keys are files.** There is no TPM, HSM or FIDO2 support yet. Protect the disk.
+- **The web interface runs on your device.** `lockdown console` listens on the loopback
+  address, asks for a random token and checks the host name. Its page may only run its own
+  scripts and talk to itself. Inline styles are allowed, because the component library
+  and the terminal need them.
+  - The approval passphrase is asked for every signature and not kept. An unlocked admin
+    or auditor key stays in the memory of the local program until ten minutes after its
+    last use, or until you lock it. Malware that runs as you can use it in that time.
+  - A local port that you open can be used by every program and user on that computer
+    while it is open.
+  - A terminal, a query result or a revealed secret is on your screen, like in any client.
+- **Online and last seen** come from the control servers and are not signed. Screens show
+  them, no decision depends on them.
 - **First contact** is pinned through the join token. Send tokens over a channel
   you trust, they are valid once and for 24 hours by default.
 - **Break glass** with the admin's recovery key leaves no trace, by design: it works

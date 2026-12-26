@@ -365,6 +365,8 @@ def failure_checks():
     wait("gw2 restart", lambda: status("gw2")["Policy"] > 0, 10)
     check("a gateway even restarts without any control server", True, f"policy {status('gw2')['Policy']} from its cache, link ok: {status('gw2')['Link']['ok']}")
     r = ag_curl("http://tickets/tickets", "-X", "POST", "-d", "{}")
+    if "message" not in r:  # the call was cut by the restart of its gateway
+        r = ag_curl("http://tickets/tickets", "-X", "POST", "-d", "{}")
     check("what needs the server fails closed", "could not be filed" in r or "cannot be redeemed" in r, r)
     lab.control(1)
     lab.control(2)
@@ -548,7 +550,7 @@ def admin_checks():
 
 
 def main():
-    if "--no-up" not in sys.argv:
+    if "--no-up" not in sys.argv and "--only-console" not in sys.argv:
         lab.up()
         print(f"lab started in {time.time()-T0:.0f}s")
     ag = None
@@ -573,10 +575,10 @@ def main():
             failure_checks()
             audit_checks()
             attack_checks()
-        if NODE:
-            console_checks()
         kill_checks(ag)
         admin_checks()
+        if NODE:
+            console_checks()
     except BaseException as e:  # noqa: BLE001 - report, then fail
         check("the run completed", False, f"{type(e).__name__}: {e}")
         import traceback

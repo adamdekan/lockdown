@@ -11,7 +11,8 @@ async function go() {
 </script>
 
 <template>
-  <UModal v-model:open="open" :title="u.kind.value === 'auditor' ? 'Unlock the auditor key' : 'Unlock the admin key'" :description="u.kind.value === 'auditor' ? 'Recordings are encrypted. Only this key opens them, on this device.' : 'Changes to the network are signed with this key, on this device.'">
+  <!-- It can open from within another dialog, so it lies above them. -->
+  <UModal v-model:open="open" :ui="{ overlay: 'z-60', content: 'z-60' }" :title="u.kind.value === 'auditor' ? 'Unlock the auditor key' : 'Unlock the admin key'" :description="u.kind.value === 'auditor' ? 'Recordings are encrypted. Only this key opens them, on this device.' : 'Changes to the network are signed with this key, on this device.'">
     <template #body>
       <form id="unlock" class="space-y-4" @submit.prevent="go">
         <UFormField :label="u.kind.value === 'auditor' ? 'Auditor passphrase' : 'Admin passphrase'" name="unlock"><UInput v-model="passphrase" type="password" required autofocus autocomplete="off" @input="error = ''" /></UFormField>

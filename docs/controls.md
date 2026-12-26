@@ -5,7 +5,7 @@ Processes, risk decisions and evidence remain yours.
 
 | Requirement | Contribution | Gap you must close |
 |---|---|---|
-| ISO/IEC 27001:2022 A.5.15, A.5.18, A.8.3 access | Default deny, one signed policy with tests, history of versions | Periodic access reviews |
+| ISO/IEC 27001:2022 A.5.15, A.5.18, A.8.3 access | Default deny, one signed policy with tests, history of versions | Do the review on schedule. The access review page computes who can do what and exports it with a column for the decision |
 | A.5.16 identities | One identity per device and agent, with an expiry | Joiner and leaver process, no SCIM yet |
 | A.5.17 authentication information | Users don't receive credentials, rotation | Rotation covers PostgreSQL and SSH keys only |
 | A.8.2 privileged access | Time limits, approvals, two-person rule for policy | Who approves whom |

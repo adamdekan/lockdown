@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"runtime"
@@ -370,6 +371,7 @@ func (e *Engine) apply() {
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	before, moved := maps.Clone(e.active), map[netip.Addr]bool{}
 	watch := map[string]bool{}
 	var routes []netip.Prefix
 	exit := false
@@ -387,6 +389,9 @@ func (e *Engine) apply() {
 				watch[g.ID] = true
 			}
 			if g := e.pick("gateway "+r.Gateway, gws); g != nil {
+				if p := before["gateway "+r.Gateway]; p != "" && p != g.ID {
+					moved[r.VIP4], moved[r.VIP6] = true, true
+				}
 				host(g.ID, r.VIP6)
 				host(g.ID, r.VIP4)
 			}
@@ -420,6 +425,20 @@ func (e *Engine) apply() {
 				exit = exit || r.Exit()
 			}
 		}
+	}
+	if len(moved) > 0 {
+		// The new gateway knows nothing of connections to the old one. Close them,
+		// or a pooled one would swallow the next request until it times out.
+		go func() {
+			e.mu.Lock() // until the routes are in place
+			e.mu.Unlock()
+			e.conns.Range(func(c, _ any) bool {
+				if a, err := netip.ParseAddrPort(c.(net.Conn).RemoteAddr().String()); err == nil && moved[a.Addr().Unmap()] {
+					c.(net.Conn).Close()
+				}
+				return true
+			})
+		}()
 	}
 	seen := map[string]bool{}
 	for id, n := range st.Nodes {

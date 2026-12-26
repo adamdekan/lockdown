@@ -36,8 +36,8 @@ async function publish() {
         <template v-if="check">
           <UAlert v-if="check.error" color="error" variant="subtle" icon="i-lucide-circle-x" title="This policy can't be published" :description="check.error" :ui="{ description: 'whitespace-pre-wrap break-words mono text-xs' }" />
           <div v-else class="grid grid-cols-3 gap-2 text-center">
-            <div class="rounded-lg bg-muted p-3"><p class="text-xl font-semibold num">{{ more }}</p><p class="text-xs text-muted">get easier access</p></div>
-            <div class="rounded-lg bg-muted p-3"><p class="text-xl font-semibold num">{{ less }}</p><p class="text-xs text-muted">get less access</p></div>
+            <div class="rounded-lg bg-muted p-3"><p class="text-xl font-semibold num">{{ more }}</p><p class="text-xs text-muted">rights gained or eased</p></div>
+            <div class="rounded-lg bg-muted p-3"><p class="text-xl font-semibold num">{{ less }}</p><p class="text-xs text-muted">rights lost or tightened</p></div>
             <div class="rounded-lg bg-muted p-3"><p class="text-xl font-semibold num">{{ check.tests }}</p><p class="text-xs text-muted">{{ check.tests === 1 ? 'test passes' : 'tests pass' }}</p></div>
           </div>
           <UTabs v-model="tab" :items="[{ label: 'Who is affected', value: 'impact' }, { label: 'What changes', value: 'text' }]" :content="false" size="sm" />
@@ -46,7 +46,7 @@ async function publish() {
               <thead><tr><th>Who</th><th>What</th><th>Before</th><th>After</th></tr></thead>
               <tbody>
                 <tr v-for="(i, k) in check.impact" :key="k">
-                  <td data-lead class="break-all"><UIcon :name="i.more ? 'i-lucide-arrow-up-right' : 'i-lucide-arrow-down-right'" class="size-4 mr-1.5 align-text-bottom" :class="i.more ? 'text-warning' : 'text-muted'" />{{ i.who }}</td>
+                  <td data-lead class="break-all md:whitespace-nowrap"><UIcon :name="i.more ? 'i-lucide-arrow-up-right' : 'i-lucide-arrow-down-right'" class="size-4 mr-1.5 align-text-bottom" :class="i.more ? 'text-warning' : 'text-muted'" />{{ i.who }}</td>
                   <td data-label="What">{{ i.what }}, {{ actionName(i.action.split(' as ')[0]!) }}{{ i.action.includes(' as ') ? ' as ' + i.action.split(' as ')[1] : '' }}</td>
                   <td data-label="Before"><Outcome :value="i.before" /></td>
                   <td data-label="After"><Outcome :value="i.after" /></td>

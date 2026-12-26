@@ -416,12 +416,15 @@ await check("alice is no auditor: no log, no recording, only her own sessions", 
   await alice.go("/sessions", "Sessions");
   await alice.getByText("Auditors see all of them").waitFor();
 });
-await check("offboarding a person ends every device", async () => {
+await check("offboarding a person ends every device, and takes the person out of the groups", async () => {
   await bob.go("/people", "People");
   await bob.locator("tbody tr", { hasText: "erin@acme.test" }).click();
   await btn(dialog(bob), "Offboard").click();
   await sign(bob, "Revoke everything", { reason: "left", passphrase: "" });
   await toast(bob, "erin@acme.test has no access any more");
+  await publish(bob);
+  await toast(bob, /is in force/);
+  await until("gone from the list", async () => await bob.locator("tbody tr", { hasText: "erin@acme.test" }).count() === 0);
 });
 await check("a signed backup can be downloaded, without a readable secret in it", async () => {
   await bob.go("/settings/admins", "Settings");
@@ -469,7 +472,7 @@ await check("a second admin is added, and from then on a change needs both", asy
   return "before the second admin signed what exists: " + early;
 });
 await check("a policy with one signature waits, the other admin signs it, then it is in force", async () => {
-  await bob.go("/people?user=dave@acme.test", "People");
+  await bob.go("/people?user=dave@acme.test");
   await dialog(bob).getByRole("checkbox", { name: "sre" }).check();
   await bob.keyboard.press("Escape");
   await publish(bob);

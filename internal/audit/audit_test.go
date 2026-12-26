@@ -49,6 +49,14 @@ func TestChain(t *testing.T) {
 	if _, err := Verify("n", n, append(append([]*trust.Envelope{}, got[:10]...), got[11:]...)); err == nil {
 		t.Error("deletion not detected")
 	}
+	// Checking on from a verified point must catch a replaced history too.
+	prev := func(es []*trust.Envelope, i int) string { return es[i-1].Hash() }
+	if ev, err := VerifyFrom("n", n, 20, prev(got, 20), got[20:]); err != nil || len(ev) != 31 {
+		t.Errorf("continuing: %d events, %v", len(ev), err)
+	}
+	if _, err := VerifyFrom("n", n, 20, prev(got, 19), got[20:]); err == nil {
+		t.Error("a chain that does not follow the known one was accepted")
+	}
 	mod := *got[5]
 	mod.Payload = append([]byte{}, mod.Payload...)
 	mod.Payload[len(mod.Payload)-3] ^= 1

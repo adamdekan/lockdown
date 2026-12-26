@@ -139,5 +139,10 @@ func Rules(text string) ([]Rule, error) {
 			start = i + 1
 		}
 	}
+	for _, l := range strings.Split(text[start:], "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "//") {
+			return nil, fmt.Errorf("rule %d does not end with a semicolon", len(out)+1)
+		}
+	}
 	return out, nil
 }

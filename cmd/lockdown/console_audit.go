@@ -117,7 +117,7 @@ func (q *consoleCall) filter(st *trust.State) (func(e *audit.Event) bool, error)
 	words := strings.Fields(strings.ToLower(q.get("q")))
 	typ, outcome, who, res := q.get("type"), q.get("outcome"), q.get("who"), q.get("resource")
 	return func(e *audit.Event) bool {
-		if (typ != "" && e.Type != typ && !strings.HasPrefix(e.Type, typ+".")) || (outcome != "" && e.Outcome != outcome) ||
+		if (typ == "-flow" && e.Type == "flow") || (typ != "" && typ != "-flow" && e.Type != typ && !strings.HasPrefix(e.Type, typ+".")) || (outcome != "" && e.Outcome != outcome) ||
 			(who != "" && e.Principal != who && e.User != who) || (res != "" && e.Resource != res) ||
 			(!from.IsZero() && e.Time.Before(from)) || (!to.IsZero() && e.Time.After(to)) {
 			return false

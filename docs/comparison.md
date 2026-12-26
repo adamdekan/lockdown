@@ -25,6 +25,7 @@ code is there but no test covers it.
 | Hardware keys (FIDO2), keys sealed in a TPM | Keeper, Tailscale | High for regulated use |
 | Rotation for Active Directory, cloud IAM and more | Keeper | High where used. Here: PostgreSQL and SSH keys |
 | Funnel, file sharing, sharing between networks, HTTPS certificates | Tailscale | Low to medium |
+| Web interface that opens on a phone without a computer | Both | Medium. Here the interface runs on each person's computer, because no server may show a page that asks for keys. It fits phone screens, but needs a phone app to run there |
 | SDKs and integrations | Both | Medium. There is a CLI with JSON output and an MCP server |
 
 ## Covered
@@ -48,6 +49,8 @@ code is there but no test covers it.
 | Several approvers for one request | Unit tested |
 | Single sign-on with OIDC, checked by the gateway | Proven with Dex |
 | Tamper-evident log, encrypted recordings, SIEM webhook | Proven |
+| Web interface for admins and users: access, approvals, live sessions, terminal, SQL, agents, vault, policy with impact preview, access review, audit | Proven in a real browser by two people's steps, on the live lab. WCAG 2.1 AA rules of axe pass on all pages |
+| Watching and ending a live session | Proven |
 | Two control servers, two gateways, several relays | Proven, killed with SIGKILL |
 | Work goes on without any control server | Proven |
 | Several admins must sign | Proven |

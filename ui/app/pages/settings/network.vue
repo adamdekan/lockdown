@@ -3,11 +3,11 @@ import type { Doc } from '~/utils/types'
 
 const { doc, edit } = useDraft()
 const toast = useToast()
-const f = ref({ control: '', relays: '', upstreams: '', split: '', issuer: '', client: '', claim: '', age: '8h', ca: '', offline: '24h', routes: [] as { name: string, cidr: string, via: string }[], auditors: [] as { user: string, recipient: string }[] })
+const f = ref({ control: '', relays: '', upstreams: '', split: '', issuer: '', client: '', claim: '', age: '8h', ca: '', port: undefined as number | undefined, offline: '24h', routes: [] as { name: string, cidr: string, via: string }[], auditors: [] as { user: string, recipient: string }[] })
 const short = (d = '') => d.replace(/(\D)0[ms]/g, '$1').replace(/(\D)0[ms]/g, '$1')
 function load(d: Doc) {
   f.value = { control: (d.control || []).join('\n'), relays: (d.relays || []).map(r => r.url + (r.stun ? ' ' + r.stun : '')).join('\n'), upstreams: (d.dns?.upstreams || []).join('\n'), split: Object.entries(d.dns?.split || {}).map(([k, v]) => k + ' ' + v).join('\n'),
-    issuer: d.oidc?.issuer || '', client: d.oidc?.client_id || '', claim: d.oidc?.claim || '', age: short(d.oidc?.max_age) || '8h', ca: d.oidc?.ca || '', port: d.oidc?.redirect_port || undefined as number | undefined, offline: short(d.offline_max) || '24h', routes: (d.routes || []).map(r => ({ ...r })), auditors: (d.auditors || []).map(a => ({ ...a })) }
+    issuer: d.oidc?.issuer || '', client: d.oidc?.client_id || '', claim: d.oidc?.claim || '', age: short(d.oidc?.max_age) || '8h', ca: d.oidc?.ca || '', port: d.oidc?.redirect_port, offline: short(d.offline_max) || '24h', routes: (d.routes || []).map(r => ({ ...r })), auditors: (d.auditors || []).map(a => ({ ...a })) }
 }
 watch(doc, load, { immediate: true })
 const lines = (s: string) => s.split('\n').map(l => l.trim()).filter(Boolean)

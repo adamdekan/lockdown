@@ -35,8 +35,8 @@ deploy/quickstart.sh mynet you@example.com HOST_NAME_OR_IP
 
 Then on your device: `sudo lockdown up --token-file you@example.com.token --accept-routes`
 
-Build the binary with `go build ./cmd/lockdown` (Go 1.27) or all platforms with
-`scripts/release.sh`. Other ways to run it: [deploy/](deploy).
+Build the binary with `(cd ui && npm ci && npm run build) && go build ./cmd/lockdown`
+(Node 22, Go 1.27) or all platforms with `scripts/release.sh`. Other ways to run it: [deploy/](deploy).
 
 ## Use it
 
@@ -47,7 +47,8 @@ Build the binary with `go build ./cmd/lockdown` (Go 1.27) or all platforms with
 | Database, with a role made for this session | `lockdown psql orders-db --profile read` |
 | API or MCP server, credential added on the way | `curl http://tickets.mynet.internal/...` |
 | Ask for access | `lockdown request orders-db db:write --reason "..."` |
-| Approve, in the terminal or a local page | `lockdown approve ID`, `lockdown console` |
+| Do all of this in the browser | `lockdown console` |
+| Approve in the terminal | `lockdown approve ID` |
 | Give an agent a mandate | `lockdown task triage-bot --purpose "..." --resources orders-db --for 30m` |
 | Cut an agent off | `lockdown kill agent triage-bot` |
 | Connect an AI agent | MCP server over stdio: `lockdown mcp` |
@@ -58,11 +59,25 @@ Build the binary with `go build ./cmd/lockdown` (Go 1.27) or all platforms with
 Policy is one YAML file with [Cedar](https://docs.cedarpolicy.com) rules and
 built-in tests, see [deploy/policy.example.yaml](deploy/policy.example.yaml).
 
+## The web interface
+
+`lockdown console` opens a full admin and user interface in Nuxt 4: access and requests,
+terminal and SQL in the browser, approvals, live and recorded sessions, agents and tasks,
+devices, people, resources, vault, topology, policy with impact preview and simulator, access
+review, audit search and export.
+
+It runs on the person's own device and only answers there. The control server hosts no page,
+because a page it served could be changed by whoever takes it over, and would then ask for
+passphrases. The price: every person who wants the interface needs the program on a computer.
+The pages work at phone size, but there is no phone app yet, so a phone can't open them on its
+own. An admin starts it with `--admin-dir DIR`, an auditor with `--identity FILE`.
+More in [ui/README.md](ui/README.md).
+
 ## Prove it
 
 ```sh
 go test ./...                      # unit tests
-sudo python3 e2e/run.py            # the full proof, about two minutes
+sudo python3 e2e/run.py            # the full proof, about six minutes
 e2e/quickstart_test.sh             # the quick start in Docker
 ```
 
@@ -72,11 +87,12 @@ gateways, OpenSSH, PostgreSQL, an API and a Dex identity provider. It then check
 what must work, what must be refused, what an attacker with the control database
 can do, and what happens when servers are killed. It needs root on Linux,
 PostgreSQL, OpenSSH, nftables, iperf3 and tcpdump, plus Dex in `/opt/dex-bin`
-(or `DEX_BIN`). The browser part needs Node with Playwright.
+(or `DEX_BIN`). The browser part needs Node with Playwright
+and `npm ci` in `ui`. `e2e/demo.py` fills a running lab with activity to look at.
 
 ## Layout
 
-`cmd/lockdown` commands and console, `internal/trust` signed statements and their
+`cmd/lockdown` commands and the local API of the console, `ui` the web interface, `internal/trust` signed statements and their
 verification, `internal/policy` Cedar, `internal/mesh` WireGuard, NAT traversal
 and packet filter, `internal/relay`, `internal/control`, `internal/store`,
 `internal/gateway` SSH, PostgreSQL, HTTP, MCP and TCP brokers, `internal/audit`.
