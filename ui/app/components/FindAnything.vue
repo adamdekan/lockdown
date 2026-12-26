@@ -16,7 +16,7 @@ const items = computed(() => [
 <template>
   <UModal v-model:open="open" title="Search" :ui="{ content: 'max-w-xl' }">
     <template #content>
-      <UCommandPalette :groups="items" placeholder="Search pages, resources, devices, people…" class="h-96" close @update:open="open = $event" />
+      <UCommandPalette :groups="items" :fuse="{ fuseOptions: { threshold: 0.15, ignoreLocation: true }, resultLimit: 20 }" placeholder="Search pages, resources, devices, people…" class="h-96" close @update:open="open = $event" />
     </template>
   </UModal>
 </template>

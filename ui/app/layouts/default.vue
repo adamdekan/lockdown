@@ -71,7 +71,7 @@ const phone = [{ to: '/', label: 'Overview', icon: 'i-lucide-layout-dashboard' }
           <UBadge color="warning" variant="subtle" icon="i-lucide-cloud-off">Offline</UBadge>
         </UTooltip>
         <UPopover v-if="keys.length">
-          <UButton size="sm" color="warning" variant="subtle" icon="i-lucide-lock-open">
+          <UButton size="sm" color="warning" variant="subtle" icon="i-lucide-lock-open" :aria-label="keys.map(k => k.k === 'admin' ? 'Admin key' : 'Auditor key').join(' and ') + ' open'">
             <span class="hidden sm:inline">{{ keys.map(k => k.k === 'admin' ? 'Admin key' : 'Auditor key').join(' and ') }} open</span>
           </UButton>
           <template #content>
@@ -82,7 +82,7 @@ const phone = [{ to: '/', label: 'Overview', icon: 'i-lucide-layout-dashboard' }
             </div>
           </template>
         </UPopover>
-        <UButton v-else-if="net.admin.present" size="sm" color="neutral" variant="ghost" icon="i-lucide-lock" @click="unlock.ask('admin')"><span class="hidden sm:inline">Unlock admin</span></UButton>
+        <UButton v-else-if="net.admin.present" size="sm" color="neutral" variant="ghost" icon="i-lucide-lock" aria-label="Unlock admin" @click="unlock.ask('admin')"><span class="hidden sm:inline">Unlock admin</span></UButton>
         <UButton :icon="dark ? 'i-lucide-sun' : 'i-lucide-moon'" color="neutral" variant="ghost" :aria-label="dark ? 'Light colours' : 'Dark colours'" @click="dark = !dark" />
       </header>
 

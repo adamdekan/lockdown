@@ -59,7 +59,8 @@ function keep() {
   toast.add({ title: 'Added as a test', description: 'A policy that changes this answer can no longer be published.', color: 'success', icon: 'i-lucide-flask-conical' })
 }
 interface Version { epoch: number, created: string, signers: string[], active: boolean, yaml: string }
-const { data: past } = usePoll(() => api.get<Version[]>('history'), 8000)
+const { data: past, refresh: again } = usePoll(() => api.get<Version[]>('history'), 8000)
+watch(() => net.value.policy?.epoch, () => again())
 const seen = ref<number>()
 async function restore(v: Version) {
   const c = await api.post<Check>('policy/check', { yaml: v.yaml })

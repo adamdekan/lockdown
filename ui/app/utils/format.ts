@@ -45,8 +45,8 @@ export const kindName: Record<string, string> = {
 }
 const actions: Record<string, string> = {
   'ssh:shell': 'Shell', 'ssh:exec': 'Run commands', 'ssh:sftp': 'File transfer', 'http:read': 'Read', 'http:write': 'Write',
-  'mcp:list': 'List tools', 'mcp:call': 'Call tools', 'mcp:read': 'Read resources', 'tcp:connect': 'Connect', 'session:end': 'End sessions',
-  reveal: 'Reveal secret', rotate: 'Rotate secret', connect: 'Connect'
+  'mcp:list': 'List tools', 'mcp:call': 'Call tools', 'mcp:read': 'Read resources', 'tcp:connect': 'Open connection', 'session:end': 'End sessions',
+  reveal: 'Reveal secret', rotate: 'Rotate secret', connect: 'Reach directly'
 }
 export const actionName = (a: string) => actions[a] || (a.startsWith('db:') ? 'Database: ' + a.slice(3) : a)
 export const actionsOf = (r: { type: string, profiles?: Record<string, unknown> }): string[] => ({

@@ -15,7 +15,7 @@ function feed(to: number) {
   }
   pos.value = to
 }
-function seek(to: number) { term!.reset(); term!.resize(p.cols, p.rows); next = 0; feed(to) }
+function seek(to: number) { term!.write('\x1bc'); term!.resize(p.cols, p.rows); next = 0; feed(to) }
 function tick(t: number) {
   if (playing.value && last) {
     // Long pauses are cut to two seconds.
@@ -47,7 +47,7 @@ const t = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).pad
     <div class="bg-[#0d0f14] p-3 overflow-x-auto"><div ref="box" /></div>
     <div v-if="!live" class="flex items-center gap-3 px-4 py-3 border-t border-default">
       <UButton :icon="playing ? 'i-lucide-pause' : 'i-lucide-play'" color="neutral" variant="subtle" :aria-label="playing ? 'Pause' : 'Play'" @click="toggle" />
-      <input type="range" class="flex-1 accent-primary min-w-0" min="0" :max="end" step="0.05" :value="pos" aria-label="Position" @input="playing = false; seek(Number(($event.target as HTMLInputElement).value))">
+      <input type="range" class="flex-1 accent-primary min-w-0" min="0" :max="end" step="any" :value="pos" aria-label="Position" @input="playing = false; seek(Number(($event.target as HTMLInputElement).value))">
       <span class="text-xs text-muted num">{{ t(pos) }} / {{ t(end) }}</span>
       <USelect v-model="speed" size="sm" class="w-20" aria-label="Speed" :items="[1, 2, 4, 8].map(v => ({ label: v + '×', value: v }))" />
     </div>

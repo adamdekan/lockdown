@@ -1,92 +1,513 @@
-// Drives the local web console in a real browser against the running lab:
-//   ip netns exec NS node e2e/console.mjs WHO URL OUTDIR
-// Exits with an error when something is not as expected.
+// Drives the web interface like two people would: alice, an engineer, and bob,
+// a lead who is also auditor and holds the admin key. Every action goes through
+// the page, and its effect is checked outside the page wherever that is possible.
+//
+// usage: console.mjs URL_BOB URL_ALICE SHOTS_DIR
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { readFileSync } from "node:fs";
-import assert from "node:assert/strict";
-const { chromium } = createRequire(process.env.PLAYWRIGHT || "/opt/node-tools/node_modules/playwright/")("playwright");
 
-const [who, url, out] = process.argv.slice(2);
-const pass = readFileSync(process.env.PASSFILE, "utf8").trim();
-const b = await chromium.launch();
-const p = await b.newPage({ viewport: { width: 1200, height: 820 } });
-const errors = [];
-p.on("console", (m) => m.type() === "error" && errors.push(m.text()));
-p.on("pageerror", (e) => errors.push(String(e)));
-p.setDefaultTimeout(8000);
-const ok = (s) => console.log("pass  " + s);
-const tab = (t) => p.getByRole("tab", { name: t }).click();
-const shot = async (n) => {
-  assert.ok(!(await p.locator("body").innerText()).includes("[object"), "broken text on " + n);
-  await p.screenshot({ path: `${out}/console-${n}.png` });
-};
+const require = createRequire(process.env.PLAYWRIGHT || "/opt/node-tools/node_modules/playwright/");
+const { chromium } = require("playwright");
+const axe = readFileSync(new URL("../ui/node_modules/axe-core/axe.min.js", import.meta.url), "utf8");
+const [, , urlBob, urlAlice, shots] = process.argv;
+const RUN = process.env.LAB, BIN = process.env.BIN, pass = readFileSync(RUN + "/secret/pass", "utf8").trim();
+mkdirSync(shots, { recursive: true });
 
-const origin = new URL(url).origin;
-assert.equal((await fetch(origin + "/api/state")).status, 401);
-ok("without the token the page's API refuses");
-await p.goto(url);
-assert.ok(!p.url().includes("#"), "token stays in the address bar");
-
-if (who === "bob") {
-  await p.getByText("need").first().waitFor();
-  await shot("requests");
-  await p.getByRole("button", { name: "Approve" }).first().click();
-  const d = p.getByRole("dialog");
-  await d.getByLabel("Approval passphrase").fill("wrong");
-  await d.getByRole("button", { name: "Approve" }).click();
-  await d.getByText("does not open your approval key").waitFor();
-  ok("a wrong passphrase is refused in the dialog");
-  await d.getByLabel("Approval passphrase").fill(pass);
-  await shot("approve");
-  await d.getByRole("button", { name: "Approve" }).click();
-  await d.waitFor({ state: "hidden" });
-  await p.getByRole("cell", { name: "approved", exact: true }).first().waitFor();
-  ok("bob approves in the browser");
-  await tab("Network");
-  await p.getByText("this device", { exact: true }).waitFor();
-  await shot("network");
-  await tab("Audit");
-  await p.getByText("The log is intact").waitFor();
-  await shot("audit");
-  await p.getByRole("button", { name: "Replay" }).first().click();
-  await d.getByLabel("Auditor passphrase").fill(pass);
-  await d.getByRole("button", { name: "Open" }).click();
-  await d.getByText("matches the signed audit log").waitFor();
-  await shot("replay");
-  ok("bob replays a recording in the browser");
-  await d.getByRole("button", { name: "Close" }).click();
-  await p.emulateMedia({ colorScheme: "dark" });
-  await p.setViewportSize({ width: 390, height: 780 });
-  await tab("Requests");
-  await shot("phone-dark");
-  assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "page scrolls sideways");
-} else {
-  await tab("Audit");
-  await p.getByText("Only auditors").waitFor();
-  ok("alice sees no audit log");
-  await tab("Access");
-  await p.getByText("orders-db", { exact: true }).waitFor();
-  await shot("access");
-  await tab("Agents");
-  const d = p.getByRole("dialog");
-  const card = p.getByRole("article").filter({ hasText: "scratch-bot" });
-  await card.getByRole("button", { name: "Give a task" }).click();
-  await d.getByLabel("Purpose").fill("Look into ticket 1");
-  await d.getByLabel("tickets", { exact: true }).check();
-  await d.getByLabel("Approval passphrase").fill(pass);
-  await shot("task");
-  await d.getByRole("button", { name: "Sign task" }).click();
-  await card.getByText("may act").waitFor();
-  await shot("agents");
-  ok("alice gives her agent a task in the browser");
-  await card.getByRole("button", { name: "Stop agent" }).click();
-  await d.getByLabel("Reason").fill("console test");
-  await d.getByLabel("Approval passphrase").fill(pass);
-  await d.getByRole("button", { name: "Stop agent" }).click();
-  await card.getByText(/revoked/).waitFor();
-  ok("alice stops her agent in the browser");
+let failed = 0;
+const say = (ok, name, seen = "") => { failed += !ok; console.log(`${ok ? "pass" : "FAIL"}  ${name}${seen ? "\t" + String(seen).replace(/\s+/g, " ").slice(0, 160) : ""}`); };
+const only = process.env.ONLY;
+async function check(name, f) {
+  if (only && !name.includes(only)) return;
+  try { const r = await f(); say(r !== false, name, typeof r === "string" ? r : ""); } catch (e) {
+    say(false, name, e.message);
+    for (const p of [bob, alice]) await p.screenshot({ path: `${shots}/fail-${failed}-${p === bob ? "bob" : "alice"}.png` }).catch(() => {});
+    for (const p of [bob, alice]) await p.keyboard.press("Escape").catch(() => {});
+  }
 }
-const real = errors.filter((e) => !/422/.test(e)); // the refused passphrase
-assert.deepEqual(real, []);
-ok("no errors and no policy violations in the browser");
-await b.close();
+const must = (ok, why) => { if (!ok) throw new Error(why); };
+const ns = (n, ...cmd) => { try { return execFileSync("ip", ["netns", "exec", n, ...cmd], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] }); } catch (e) { return (e.stdout || "") + (e.stderr || ""); } };
+const until = async (what, f, ms = 12000) => { for (const end = Date.now() + ms; Date.now() < end;) { const r = await f(); if (r) return r; await new Promise(d => setTimeout(d, 200)); } throw new Error("timeout: " + what); };
+
+// Each browser runs in the network of its person, where only their own console
+// is reachable.
+const noise = [];
+async function person(name, url) {
+  const exe = `${shots}/browser-${name}.sh`;
+  writeFileSync(exe, `#!/bin/sh\nexec ip netns exec ${name} env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy ${chromium.executablePath()} "$@"\n`);
+  chmodSync(exe, 0o755);
+  const browser = await chromium.launch({ executablePath: exe, args: ["--no-proxy-server"] });
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true, acceptDownloads: true, reducedMotion: "reduce", colorScheme: "light" });
+  ctx.setDefaultTimeout(9000);
+  const page = await ctx.newPage();
+  const watch = (p) => {
+    p.on("console", m => { if (["error", "warning"].includes(m.type()) && !/status of (4\d\d|502)/.test(m.text())) noise.push(`${name}: ${m.text()}`); });
+    p.on("pageerror", e => noise.push(`${name}: ${e.message}`));
+    p.on("request", r => { const u = new URL(r.url()); if (/^(http|ws)/.test(u.protocol) && u.host !== new URL(url).host && p === page) noise.push(`${name}: request to ${u.host}`); });
+  };
+  watch(page);
+  await page.goto(url);
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  page.go = async (to, h1) => { await page.goto(new URL(to, url).href); await (h1 ? page.getByRole("heading", { name: h1, level: 1 }) : page.locator("h1").first()).waitFor(); };
+  page.base = url;
+  return page;
+}
+const bob = await person("bob", urlBob), alice = await person("alice", urlAlice);
+const dialog = p => p.getByRole("dialog").last();
+const btn = (p, name, exact = true) => p.getByRole("button", { name, exact });
+const toast = (p, text) => p.getByText(text).first().waitFor();
+async function pick(p, box, option) { await box.click(); await p.getByRole("option", { name: option, exact: true }).click(); }
+async function sign(p, button, { reason, passphrase = pass } = {}) {
+  const d = dialog(p);
+  if (reason) await d.getByLabel(/Reason|Comment/).fill(reason);
+  if (passphrase) await d.getByLabel("Approval passphrase").fill(passphrase);
+  await btn(d, button).click();
+}
+async function publish(p) {
+  await btn(p, "Review").click();
+  const d = dialog(p);
+  await d.getByText("Who is affected").waitFor();
+  await btn(d, "Sign and publish").click();
+}
+
+await check("the page shows nothing without the one-time link", async () => {
+  const p = await (await bob.context().browser().newContext()).newPage();
+  await p.goto(new URL("/people", urlBob).href);
+  await p.getByRole("heading", { name: "This tab has no access" }).waitFor();
+  must(!(await p.content()).includes("acme.test"), "the page leaked state");
+  await p.context().close();
+});
+
+await check("alice asks for write access and sees that it waits", async () => {
+  await alice.go("/access", "My access");
+  const card = alice.locator("article", { hasText: "orders-db" });
+  await card.locator("li", { hasText: "write" }).getByRole("button", { name: "Request" }).click();
+  await alice.getByLabel("Why do you need it?").fill("Remove the duplicate of order 17");
+  await btn(alice, "Send request").click();
+  await card.getByText("Requested").waitFor();
+});
+await check("the SQL workbench refuses a write before the approval", async () => {
+  await alice.go("/connect/orders-db");
+  await alice.getByLabel("SQL").fill("delete from orders where id = 17");
+  await pick(alice, alice.getByRole("combobox", { name: "Profile" }), "write");
+  await btn(alice, "Run").click();
+  await alice.getByText("The gateway or the database refused").waitFor();
+});
+const card = () => bob.locator("article", { hasText: "Remove the duplicate of order 17" });
+await check("bob sees the request at once, a wrong passphrase signs nothing", async () => {
+  await bob.go("/requests", "Approvals");
+  await btn(card(), "Approve").click();
+  await sign(bob, "Approve", { passphrase: "not the passphrase" });
+  const t = await dialog(bob).getByRole("alert").textContent();
+  await btn(alice, "Run").click();
+  await alice.getByText("The gateway or the database refused").waitFor();
+  return t;
+});
+await check("with the right passphrase the approval is signed and alice's write runs", async () => {
+  await sign(bob, "Approve", { reason: "Agreed" });
+  await toast(bob, "Approved");
+  await until("write", async () => { await btn(alice, "Run").click(); await alice.waitForTimeout(500); return await alice.getByText("DELETE 1").count(); });
+});
+await check("alice's read profile stays read only, the database itself refuses", async () => {
+  await pick(alice, alice.getByRole("combobox", { name: "Profile" }), "read");
+  await btn(alice, "Run").click();
+  await alice.getByText(/permission denied for table orders/).waitFor();
+});
+await check("query results are shown as a table and can be saved", async () => {
+  await alice.getByLabel("SQL").fill("select id, item from orders where id < 4 order by id");
+  await btn(alice, "Run").click();
+  await alice.getByRole("cell", { name: "item 3", exact: true }).waitFor();
+  const [d] = await Promise.all([alice.waitForEvent("download"), btn(alice, "CSV").click()]);
+  const t = readFileSync(await d.path(), "utf8");
+  must(t.includes('"3","item 3"'), t);
+  await alice.screenshot({ path: `${shots}/sql.png` });
+});
+
+await check("alice works in a terminal in the browser", async () => {
+  await alice.go("/connect/web1?login=lab-deploy");
+  await alice.getByText("Connected, recorded").waitFor();
+  await alice.keyboard.type("echo $((6*7))-$(id -un)\n");
+  await alice.locator(".xterm-rows", { hasText: "42-lab-deploy" }).waitFor();
+  await alice.screenshot({ path: `${shots}/terminal.png` });
+});
+await check("single sign-on works from the page, against a real identity provider", async () => {
+  await alice.go("/settings", "Settings");
+  const [w] = await Promise.all([alice.context().waitForEvent("page"), btn(alice, "Sign in").click()]);
+  await w.getByLabel(/email/i).or(w.locator("#login")).first().fill("alice@acme.test");
+  await w.locator("input[type=password]").fill("synthetic-pass");
+  await w.locator("button[type=submit]").click();
+  await alice.getByText(/just now|sec|min ago/).first().waitFor();
+  await w.close();
+  await alice.go("/access", "My access");
+  await alice.locator("article", { hasText: "web1" }).locator("li", { hasText: "As root" }).getByRole("button", { name: "Request" }).waitFor();
+});
+await check("bob watches the live session after unlocking the auditor key, not before", async () => {
+  await alice.go("/connect/web1?login=lab-deploy");
+  await alice.getByText("Connected, recorded").waitFor();
+  await alice.keyboard.type("echo live-$((40+2))\n");
+  await alice.locator(".xterm-rows", { hasText: "live-42" }).waitFor();
+  await bob.go("/sessions", "Sessions");
+  await bob.locator("div.flex-wrap", { hasText: "alice@acme.test on web1" }).getByRole("link", { name: "Watch" }).first().click();
+  await btn(bob, "Open recording").click();
+  const d = dialog(bob);
+  await d.getByLabel("Auditor passphrase").fill("wrong");
+  await btn(d, "Unlock").click();
+  const no = await d.getByRole("alert").textContent();
+  await d.getByLabel("Auditor passphrase").fill(pass);
+  await btn(d, "Unlock").click();
+  await bob.getByRole("heading", { name: "Live recording" }).waitFor();
+  await bob.locator(".xterm-rows", { hasText: "live-42" }).waitFor();
+  await bob.screenshot({ path: `${shots}/live-session.png` });
+  return "first answer: " + no;
+});
+await check("bob ends it, alice's terminal closes", async () => {
+  await bob.go("/sessions", "Sessions");
+  await bob.locator("div.flex-wrap", { hasText: "alice@acme.test on web1" }).getByRole("button", { name: "End" }).first().click();
+  await sign(bob, "End session", { reason: "maintenance", passphrase: "" });
+  await toast(bob, "Session ended");
+  await btn(alice, "Connect again").waitFor();
+});
+await check("the finished recording replays and matches the signed log", async () => {
+  await bob.locator("tbody tr", { hasText: "alice@acme.test" }).filter({ hasText: "web1" }).first().click();
+  await bob.getByText("Matches the signed log").waitFor();
+  await bob.getByLabel("Position").evaluate((x) => { x.value = x.max; x.dispatchEvent(new Event("input")); });
+  await bob.locator(".xterm-rows", { hasText: "live-42" }).waitFor();
+  await bob.screenshot({ path: `${shots}/replay.png` });
+});
+
+const agent = (...a) => { const c = readFileSync(RUN + "/node/agent/proxy.cred", "utf8"); return ns("agent", "curl", "-s", "-m", "10", "--noproxy", "", "-x", `http://lockdown:${c}@127.0.0.1:1080`, ...a); };
+await check("alice's agent can do nothing until she signs a task on the page", async () => {
+  await alice.go("/agents/triage-bot");
+  while (await btn(alice, "End").count()) { await btn(alice, "End").first().click(); await sign(alice, "End task", {}); await alice.waitForTimeout(700); }
+  const before = await until("no task", () => { const r = agent("http://tickets/tickets"); return r.includes("task") && !r.includes("disk") && r; });
+  await alice.go("/agents", "AI agents");
+  await alice.locator("article", { hasText: "triage-bot" }).getByRole("button", { name: "Give a task" }).click();
+  const d = dialog(alice);
+  await d.getByLabel("Purpose").fill("Sort the open tickets");
+  await d.getByRole("checkbox", { name: /^tickets\b(?!-)/ }).first().check();
+  await d.getByLabel("Approval passphrase").fill(pass);
+  await btn(d, "Sign and start").click();
+  await alice.getByText("Working").first().waitFor();
+  await until("agent reads", () => agent("http://tickets/tickets").includes("disk almost full"));
+  await alice.screenshot({ path: `${shots}/agents.png` });
+  return before;
+});
+await check("the agent's exact call is shown to bob, he denies it, nothing was written", async () => {
+  const r = agent("http://tickets/tickets", "-X", "POST", "-d", '{"title":"wipe everything"}');
+  must(r.includes("approval"), r);
+  await bob.go("/requests", "Approvals");
+  const c = bob.locator("article", { hasText: "wipe everything" });
+  await btn(c, "Deny").click();
+  await sign(bob, "Deny", { reason: "Not in this task" });
+  await toast(bob, "Denied");
+  must(!agent("http://tickets/tickets").includes("wipe everything"), "it was written");
+});
+
+await check("the admin key is asked for, a wrong passphrase is refused", async () => {
+  await bob.go("/", "Overview");
+  if (await btn(bob, "Unlock admin").count() === 0) { await bob.getByRole("button", { name: /key open/ }).click(); await btn(bob, "Lock now").click(); await bob.keyboard.press("Escape"); }
+  await btn(bob, "Unlock admin").click();
+  const d = dialog(bob);
+  await d.getByLabel("Admin passphrase").fill("wrong");
+  await btn(d, "Unlock").click();
+  const t = await d.getByRole("alert").textContent();
+  await d.getByLabel("Admin passphrase").fill(pass);
+  await btn(d, "Unlock").click();
+  await bob.getByRole("button", { name: /Admin key/ }).waitFor();
+  return t;
+});
+let joined;
+await check("bob invites an agent, the token joins one device, which shows up as online", async () => {
+  await bob.go("/agents", "AI agents");
+  await btn(bob, "Add agent").click();
+  const d = dialog(bob);
+  await d.getByLabel("Person who answers for it").fill("alice@acme.test");
+  await d.getByLabel("Name", { exact: true }).fill("scratch-bot");
+  await btn(d, "Create invitation").click();
+  await d.getByText("Invitation ready").waitFor();
+  const token = (await d.getByText("Only the token").locator("xpath=..").textContent()).replace("Only the token", "").trim();
+  writeFileSync(RUN + "/secret/ui.token", token, { mode: 0o600 });
+  await btn(d, "Done").click();
+  joined = spawn("ip", ["netns", "exec", "ctl2", BIN, "up", "--dir", RUN + "/node/ui-scratch", "--userspace", "--name", "scratch-bot", "--token-file", RUN + "/secret/ui.token"], { stdio: "ignore" });
+  await bob.go("/devices", "Devices");
+  await bob.locator("tbody tr", { hasText: "scratch-bot" }).getByText("Online").waitFor({ timeout: 40000 });
+  const again = ns("ctl1", "timeout", "8", BIN, "up", "--dir", RUN + "/node/ui-thief", "--userspace", "--name", "scratch-bot", "--token-file", RUN + "/secret/ui.token");
+  must(/used up/.test(again), again);
+  await bob.screenshot({ path: `${shots}/devices.png` });
+});
+await check("alice stops her agent from the page, it is out for good", async () => {
+  await alice.go("/agents", "AI agents");
+  await alice.locator("article", { hasText: "scratch-bot" }).getByRole("button", { name: "Stop" }).click();
+  await sign(alice, "Stop agent", { reason: "test" });
+  await toast(alice, "Agent stopped");
+  await bob.locator("tbody tr", { hasText: "scratch-bot" }).waitFor({ state: "detached" });
+  await until("agent process sees it", () => /NOT IN THE NETWORK/.test(ns("ctl2", BIN, "status", "--dir", RUN + "/node/ui-scratch")));
+});
+
+await check("a credential is stored from the page, encrypted for both gateways", async () => {
+  await bob.go("/vault", "Vault");
+  const c = bob.getByRole("article", { name: "tickets-token" });
+  const v = await c.getByText(/^Version \d+$/).textContent();
+  await btn(c, "Store value").click();
+  await dialog(bob).getByLabel("Token").fill(readFileSync(RUN + "/secret/tickets-token", "utf8"));
+  await btn(dialog(bob), "Encrypt and store").click();
+  await toast(bob, /2 gateways can open it/);
+  await c.getByText("Version " + (Number(v.split(" ")[1]) + 1)).waitFor();
+  await until("still works", () => ns("alice", "curl", "-s", "--noproxy", "*", "http://tickets.acme.internal/tickets").includes("disk almost full"));
+});
+await check("rotate and reveal: the value on the target really changed, and it is masked first", async () => {
+  const c = bob.getByRole("article", { name: "orders-admin" });
+  await btn(c, "Rotate now").click();
+  await toast(bob, "orders-admin was rotated");
+  await btn(c, "Reveal").click();
+  const d = dialog(bob);
+  await d.getByText("•".repeat(16)).waitFor();
+  await d.getByLabel("Show in clear").click();
+  const pw = (await d.getByText("password", { exact: true }).locator("xpath=..").textContent()).replace("password", "").trim();
+  await bob.keyboard.press("Escape");
+  const login = (x) => ns("db", "env", "PGPASSWORD=" + x, "psql", "-h", "10.10.0.10", "-U", "postgres", "-Atc", "select 'in'");
+  must(login(pw).trim() === "in", "the shown value does not work");
+  must(/authentication failed/.test(login(readFileSync(RUN + "/secret/db", "utf8"))), "the first value still works");
+});
+await check("alice has no way to see a value, not in the page and not past it", async () => {
+  await alice.go("/vault", "Vault");
+  must(await btn(alice, "Reveal").count() === 0 && await btn(alice, "Store value").count() === 0, "buttons are there");
+  const r = await alice.evaluate(async (t) => (await fetch("/api/secret/reveal", { method: "POST", headers: { Authorization: "Bearer " + t, "Content-Type": "application/json" }, body: '{"name":"orders-admin"}' })).text(), alice.base.split("#")[1]);
+  must(/denied/i.test(r) && !r.includes("password"), r);
+  const a = await alice.evaluate(async (t) => (await fetch("/api/admin/publish", { method: "POST", headers: { Authorization: "Bearer " + t, "Content-Type": "application/json" }, body: "{}" })).status, alice.base.split("#")[1]);
+  must(a >= 400, "admin call gave " + a);
+  return r;
+});
+
+await check("adding a person to a group shows what they gain, then takes effect", async () => {
+  await bob.go("/people", "People");
+  await btn(bob, "Add person").click();
+  const d = dialog(bob);
+  await d.getByLabel("Work email address").fill("erin@acme.test");
+  await pick(bob, d.getByRole("combobox"), "sre");
+  await btn(d, "Add to draft").click();
+  await bob.keyboard.press("Escape");
+  await btn(bob, "Review").click();
+  const r = dialog(bob);
+  await r.locator("tbody tr", { hasText: "erin@acme.test" }).filter({ hasText: "orders-db, Database: read" }).getByText("Allowed").waitFor();
+  await bob.screenshot({ path: `${shots}/publish.png` });
+  await btn(r, "Sign and publish").click();
+  await toast(bob, /is in force/);
+  await alice.go("/people", "People");
+  await alice.locator("tbody tr", { hasText: "erin@acme.test" }).getByText("sre").waitFor();
+});
+await check("a new resource and a new rule, made in forms, carry real traffic through a local port", async () => {
+  await bob.go("/resources", "Resources");
+  await btn(bob, "Add resource").click();
+  let d = dialog(bob);
+  await d.getByRole("radio", { name: /TCP/ }).click();
+  await d.getByLabel("Name", { exact: true }).fill("tickets-raw");
+  await d.getByLabel("Host and port").fill("10.10.0.12:8080");
+  await d.getByLabel("Port inside the network").fill("9090");
+  await btn(d, "Add to draft").click();
+  await bob.getByRole("heading", { name: "tickets-raw", level: 1 }).waitFor();
+  await bob.getByRole("link", { name: "Policy" }).first().click();
+  await btn(bob, "New rule").click();
+  d = dialog(bob);
+  await d.getByLabel("Name of the rule").fill("leads-tickets-raw");
+  await pick(bob, d.getByLabel("Group", { exact: true }), "leads");
+  await pick(bob, d.getByLabel("Resource name"), "tickets-raw");
+  await d.getByLabel("Open connection").check();
+  await bob.screenshot({ path: `${shots}/rule.png` });
+  await btn(d, "Add to draft").click();
+  await bob.getByText("leads-tickets-raw").waitFor();
+  await publish(bob);
+  await toast(bob, /is in force/);
+  await bob.go("/access", "My access");
+  await bob.locator("article", { hasText: "tickets-raw" }).getByRole("button", { name: "Open a local port" }).click();
+  await btn(bob, "Open port").click();
+  const at = await bob.getByText(/^127\.0\.0\.1:\d+$/).first().textContent();
+  const got = await until("traffic", () => { const r = ns("bob", "curl", "-s", "-m", "3", "--noproxy", "*", `http://${at}/tickets`); return r && r; });
+  must(got.includes("bad token"), got);
+  await btn(bob.locator("main"), "Close").click();
+  await until("port closed", () => ns("bob", "curl", "-s", "-S", "-m", "2", "--noproxy", "*", `http://${at}/`).match(/refused|connect/i));
+  await alice.go("/access", "My access");
+  must(await alice.locator("article", { hasText: "tickets-raw" }).count() === 0, "alice sees it");
+});
+await check("a change that breaks a policy test can't be published", async () => {
+  await bob.go("/policy", "Policy");
+  await btn(bob, "Delete db-write-approved").click();
+  await btn(bob, "Review").click();
+  await dialog(bob).getByText("This policy can't be published").waitFor();
+  must(await btn(dialog(bob), "Sign and publish").isDisabled(), "it could be signed");
+  await btn(dialog(bob), "Keep editing").click();
+  await btn(bob, "Discard").click();
+});
+await check("an invalid rule is refused where it is written", async () => {
+  await btn(bob, "New rule").click();
+  const d = dialog(bob);
+  await d.getByRole("tab", { name: "Cedar text" }).click();
+  await d.locator(".cm-content").click();
+  await bob.keyboard.type("permit (principal, action, resource) when { context.nonsense ");
+  await btn(d, "Add to draft").click();
+  const t = await d.getByRole("alert").textContent();
+  await btn(d, "Cancel").click();
+  return t;
+});
+await check("two admins at once: the second one is warned and can't overwrite", async () => {
+  await btn(bob, "Delete ping").click();
+  await btn(bob, "Review").waitFor();
+  const y = ns("ctl1", BIN, "admin", "policy", "show", "--admin-dir", RUN + "/net/admin", "--passphrase-file", RUN + "/secret/pass");
+  must(y.includes("leads-tickets-raw"), y.slice(0, 200));
+  writeFileSync(RUN + "/other.yaml", y.replace("rows: 500", "rows: 400"));
+  const r = ns("ctl1", BIN, "admin", "policy", "apply", RUN + "/other.yaml", "--admin-dir", RUN + "/net/admin", "--passphrase-file", RUN + "/secret/pass");
+  must(/in force/.test(r), r);
+  await bob.getByText("A newer policy was published meanwhile").waitFor();
+  await btn(bob, "Review").click();
+  await dialog(bob).getByText("Someone published a newer policy").waitFor();
+  must(await btn(dialog(bob), "Sign and publish").isDisabled(), "it could be signed");
+  await btn(dialog(bob), "Keep editing").click();
+  await btn(bob, "Discard").click();
+});
+await check("the simulator answers, and an answer can be kept as a test", async () => {
+  await bob.getByRole("tab", { name: "Try it" }).click();
+  await bob.getByPlaceholder("Person or agent").fill("alice@acme.test");
+  await bob.getByRole("option", { name: "alice@acme.test", exact: true }).click();
+  await bob.getByText("Choose", { exact: true }).click();
+  await bob.getByRole("option", { name: "orders-db", exact: true }).click();
+  await pick(bob, bob.getByLabel("Action"), "Database: write");
+  await bob.getByRole("status").filter({ hasText: "Needs approval" }).waitFor();
+  await bob.screenshot({ path: `${shots}/simulator.png` });
+  await btn(bob, "Keep this answer as a test").click();
+  await btn(bob, "Discard").click();
+});
+await check("an older version of the policy can be read and compared", async () => {
+  await bob.getByRole("tab", { name: "History" }).click();
+  await bob.getByText("In force", { exact: true }).waitFor();
+  const v = (await bob.getByText(/^Version \d+, enforced/).textContent()).match(/\d+/)[0];
+  await bob.locator("li", { hasText: "Version " + v }).filter({ hasText: "In force" }).getByRole("button", { name: "Changes" }).click();
+  await bob.getByText("rows: 400").first().waitFor();
+});
+await check("the access review shows rights that depend on the command, and exports them", async () => {
+  await bob.go("/review", "Access review");
+  await bob.getByRole("button", { name: "agent:triage-bot, web1: After a step" }).click();
+  await dialog(bob).getByText("Needs a task, with limits").waitFor();
+  await bob.keyboard.press("Escape");
+  const [d] = await Promise.all([bob.waitForEvent("download"), btn(bob, "Export for review").click()]);
+  const t = readFileSync(await d.path(), "utf8");
+  must(t.includes('"erin@acme.test"') && t.includes("needs task, with limits"), t.slice(0, 200));
+  await bob.screenshot({ path: `${shots}/access-review.png` });
+});
+await check("the audit log is verified, searched and exported in the page", async () => {
+  await bob.go("/audit", "Audit log");
+  await bob.getByText("The log is intact").waitFor();
+  await pick(bob, bob.getByRole("combobox", { name: "Decision" }), "Denied");
+  await bob.getByLabel("Search the log").fill("reveal");
+  await bob.getByText("Asked to see secret orders-admin").first().click();
+  await dialog(bob).getByText("alice@acme.test").first().waitFor();
+  await bob.keyboard.press("Escape");
+  await bob.screenshot({ path: `${shots}/audit.png` });
+  await btn(bob, "Export").click();
+  const [d] = await Promise.all([bob.waitForEvent("download"), bob.getByRole("menuitem", { name: /JSON lines/ }).click()]);
+  const l = readFileSync(await d.path(), "utf8").trim().split("\n").map(JSON.parse);
+  must(l.length && l.every(x => x.outcome === "deny"), "unexpected lines");
+  return l.length + " denied events exported";
+});
+await check("alice is no auditor: no log, no recording, only her own sessions", async () => {
+  await alice.go("/audit", "Audit log");
+  await alice.getByText("Only auditors can read the log").waitFor();
+  const r = await alice.evaluate(async (t) => (await fetch("/api/audit", { headers: { Authorization: "Bearer " + t } })).status, alice.base.split("#")[1]);
+  must(r >= 400, "the log came back with " + r);
+  await alice.go("/sessions", "Sessions");
+  await alice.getByText("Auditors see all of them").waitFor();
+});
+await check("offboarding a person ends every device", async () => {
+  await bob.go("/people", "People");
+  await bob.locator("tbody tr", { hasText: "erin@acme.test" }).click();
+  await btn(dialog(bob), "Offboard").click();
+  await sign(bob, "Revoke everything", { reason: "left", passphrase: "" });
+  await toast(bob, "erin@acme.test has no access any more");
+});
+await check("a signed backup can be downloaded, without a readable secret in it", async () => {
+  await bob.go("/settings/admins", "Settings");
+  const [d] = await Promise.all([bob.waitForEvent("download"), btn(bob, "Download backup").click()]);
+  const t = readFileSync(await d.path(), "utf8");
+  must(t.length > 5000 && !t.includes(readFileSync(RUN + "/secret/tickets-token", "utf8")), "bad backup");
+  return t.length + " bytes";
+});
+await check("locking wipes the admin key, the next change asks again", async () => {
+  await bob.getByRole("button", { name: /key/ }).filter({ hasText: "open" }).click();
+  await btn(bob, "Lock now").click();
+  await btn(bob, "Unlock admin").waitFor();
+  await bob.keyboard.press("Escape");
+  await btn(bob, "Download backup").click();
+  await dialog(bob).getByText("Unlock the admin key").waitFor();
+  await btn(dialog(bob), "Cancel").click();
+});
+await check("search jumps to a resource with the keyboard alone", async () => {
+  await bob.keyboard.press("Control+k");
+  await bob.keyboard.type("web2");
+  await bob.locator("[role=option][data-highlighted]", { hasText: "web2" }).waitFor();
+  await bob.keyboard.press("Enter");
+  await bob.getByRole("heading", { name: "web2", level: 1 }).waitFor();
+});
+
+await check("a second admin is added, and from then on a change needs both", async () => {
+  const two = ["--admin-dir", RUN + "/admin2", "--passphrase-file", RUN + "/secret/pass"];
+  ns("ctl1", BIN, "admin", "new", "--name", "second@acme.test", ...two);
+  writeFileSync(RUN + "/admin2/admin.json", readFileSync(RUN + "/net/admin/admin.json"));
+  await bob.go("/settings/admins", "Settings");
+  await btn(bob, "Add admin").click();
+  await dialog(bob).getByLabel("Content of their admin.pub").fill(readFileSync(RUN + "/admin2/admin.pub", "utf8"));
+  await btn(dialog(bob), "Sign and add").click();
+  await dialog(bob).getByLabel("Admin passphrase").fill(pass);
+  await btn(dialog(bob), "Unlock").click();
+  await bob.getByText("second@acme.test").first().waitFor();
+  await btn(bob, "Require 2").click();
+  await btn(dialog(bob), "Sign").click();
+  const early = await dialog(bob).getByRole("alert").textContent();
+  await btn(dialog(bob), "Cancel").click();
+  const r = ns("ctl1", BIN, "admin", "resign", ...two);
+  await btn(bob, "Require 2").click();
+  await btn(dialog(bob), "Sign").click();
+  await bob.getByText("2 of 2 must sign a change").waitFor().catch(e => { throw new Error(r + e.message); });
+  return "before the second admin signed what exists: " + early;
+});
+await check("a policy with one signature waits, the other admin signs it, then it is in force", async () => {
+  await bob.go("/people?user=dave@acme.test", "People");
+  await dialog(bob).getByRole("checkbox", { name: "sre" }).check();
+  await bob.keyboard.press("Escape");
+  await publish(bob);
+  await toast(bob, /waiting for 1 more signature/);
+  await bob.go("/review", "Access review");
+  await bob.getByRole("button", { name: "dave@acme.test, web2: Nothing" }).waitFor();
+  await bob.go("/requests", "Approvals");
+  await bob.getByText(/1 of 2/).first().waitFor();
+  await bob.screenshot({ path: `${shots}/four-eyes.png` });
+  const e = (await bob.locator("main").textContent()).match(/olicy (?:version )?(\d+)/)[1];
+  const r = ns("ctl1", BIN, "admin", "cosign", "policy", e.padStart(10, "0"), "--yes", "--admin-dir", RUN + "/admin2", "--passphrase-file", RUN + "/secret/pass");
+  await bob.go("/review", "Access review");
+  await bob.getByRole("button", { name: "dave@acme.test, web2: Everything" }).waitFor().catch(x => { throw new Error(r + x.message); });
+});
+
+// Every page, for both people, at both sizes and in both colour schemes.
+const pages = ["/", "/access", "/requests", "/sessions", "/agents", "/agents/triage-bot", "/devices", "/people", "/resources", "/resources/orders-db", "/connect/orders-db", "/vault", "/network", "/policy", "/policy?tab=text", "/policy?tab=tests", "/policy?tab=history", "/review", "/audit", "/settings", "/settings/network", "/settings/admins", "/settings/invitations"];
+for (const [size, w, h] of [["desktop", 1440, 900], ["phone", 390, 844]]) for (const scheme of ["light", "dark"]) await check(`all ${pages.length} pages at ${size} size, ${scheme}: nothing sticks out, no accessibility violation`, async () => {
+  const bad = [];
+  for (const [p, who] of size === "phone" ? [[bob, "bob"], [alice, "alice"]] : [[bob, "bob"]]) {
+    await p.setViewportSize({ width: w, height: h });
+    await p.emulateMedia({ colorScheme: scheme });
+    for (const x of pages) {
+      await p.go(x);
+      await p.waitForTimeout(350);
+      const wide = await p.evaluate(() => { const m = document.querySelector("main"); return Math.max(document.documentElement.scrollWidth, m?.scrollWidth || 0) - innerWidth; });
+      if (wide > 0) bad.push(`${who} ${x}: ${wide}px too wide`);
+      await p.evaluate(axe);
+      const v = await p.evaluate(() => window.axe.run(document, { runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] }).then(r => r.violations.map(v => `${v.id} x${v.nodes.length} ${v.nodes[0].target} ${v.nodes[0].any[0]?.message || ""}`)));
+      for (const y of v) bad.push(`${who} ${x}: ${y}`);
+      if (who === "bob") await p.screenshot({ path: `${shots}/${size}-${scheme}${x.replace(/[/?=]/g, "-")}.png` });
+    }
+  }
+  if (bad.length && process.env.VERBOSE) console.error([...new Set(bad)].join("\n"));
+  must(!bad.length, `${bad.length} problems, first: ${bad[0]}`);
+});
+await check("the browser reported no error, no blocked script and no request to another host", async () => { must(!noise.length, `${noise.length}, first: ${noise[0]}`); });
+joined?.kill();
+await bob.context().browser().close();
+await alice.context().browser().close();
+process.exit(failed ? 1 : 0);

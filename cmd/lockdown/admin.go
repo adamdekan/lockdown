@@ -274,8 +274,19 @@ func cmdAdmin(ctx context.Context, args []string) error {
 	st := a.st
 	switch sub {
 	case "policy":
+		if f.arg(0) == "show" {
+			if st.Policy == nil {
+				return errors.New("no policy yet")
+			}
+			b, err := policy.ToYAML(st.Policy)
+			if err != nil {
+				return err
+			}
+			_, err = os.Stdout.Write(b)
+			return err
+		}
 		if f.arg(0) != "apply" {
-			return errors.New("usage: lockdown admin policy check|apply FILE")
+			return errors.New("usage: lockdown admin policy show, or check|apply FILE")
 		}
 		d, err := loadPolicy(f.arg(1))
 		if err != nil {

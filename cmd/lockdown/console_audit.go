@@ -261,7 +261,7 @@ func (c *console) sessions(ctx context.Context, q *consoleCall) (any, error) {
 				s := all[e.Session]
 				if s == nil {
 					s = &uiSession{LiveSession: gateway.LiveSession{ID: e.Session, Gateway: nodeName(st, id), Principal: e.Principal, User: e.User, Node: nodeName(st, e.Node),
-						Resource: e.Resource, Action: e.Action, Started: e.Time, Recorded: true}}
+						Resource: e.Resource, Action: e.Action, Login: e.Detail["login"], Started: e.Time, Recorded: true}}
 					if r := st.Policy.Resource(e.Resource); r != nil {
 						s.Type = r.Type
 					}

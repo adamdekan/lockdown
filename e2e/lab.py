@@ -210,6 +210,7 @@ oidc:
   issuer: https://203.0.113.20:5556
   client_id: lockdown
   max_age: 8h
+  redirect_port: 7777
   ca: |
 {idp_ca}
 groups:

@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.parse
 
+import demo
 import lab
 from lab import BIN, NODES, PASS, RUN, ld, sh, start, status, stop, wait
 
@@ -461,27 +462,33 @@ def cli_nodes():
 
 
 def console_checks():
-    section("Local web console, driven in a real browser")
-    r = sql("alice", "orders-db", "write", "insert into orders values (6000, 'from the console test')")
-    if not rid(out(r)):
-        cli("alice", "request", "orders-db", "db:write", "--reason", "console test")
-    tok = RUN / "secret/scratch.token"
-    lab.invite("scratch", "--kind", "agent", "--user", "alice@acme.test", "--name", "scratch-bot")
-    start("scratch", "ctl2", [BIN, "up", "--dir", RUN / "node/scratch", "--userspace", "--token-file", tok])
-    wait("scratch agent", lambda: "scratch-bot" in cli_nodes(), 15)
+    section("Web interface, two people in real browsers against a fresh network")
+    lab.up()
+    demo.seed()
     shots = RUN / "shots"
     shots.mkdir(exist_ok=True)
-    env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/opt/node22/bin", HOME="/root", PASSFILE=str(RUN / "secret/pass"), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
-    for who in ("bob", "alice"):
-        p = subprocess.Popen(["ip", "netns", "exec", NODES[who][0], str(BIN), "console", "--dir", str(RUN / "node" / who), "--identity", str(RUN / "secret/auditor.key")], stdout=subprocess.PIPE, text=True)
-        url = p.stdout.readline().strip()
-        host = url.split("/")[2]
-        code = sh(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--noproxy", "*", "-H", "Host: evil.test", f"http://{host}/"], ns=NODES[who][0]).stdout
-        r = sh([NODE, lab.ROOT / "console.mjs", who, url, shots], ns=NODES[who][0], env=env, check=False)
+    args = {"bob": ["--admin-dir", RUN / "net/admin"], "alice": []}
+    ps, urls = [], {}
+    for who, extra in args.items():
+        p = subprocess.Popen(["ip", "netns", "exec", who, str(BIN), "console", "--dir", str(RUN / "node" / who), "--identity", str(RUN / "secret/auditor.key"), *map(str, extra)], stdout=subprocess.PIPE, text=True)
+        ps.append(p)
+        urls[who] = p.stdout.readline().strip()
+        host = urls[who].split("/")[2]
+        def code(path, *h):
+            return sh(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--noproxy", "*", *h, f"http://{host}{path}"], ns=who).stdout
+        got = [code("/", "-H", "Host: evil.test"), code("/api/state"), code("/api/state", "-H", "Authorization: Bearer x")]
+        check(f"the console of {who} refuses a foreign host name and a missing or wrong token", got == ["421", "401", "401"], got)
+    env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/node22/bin", HOME="/root", LAB=str(RUN), BIN=str(BIN), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
+    p = subprocess.Popen([NODE, str(lab.ROOT / "console.mjs"), urls["bob"], urls["alice"], str(shots)], env=env, stdout=subprocess.PIPE, text=True)
+    n = 0
+    for line in p.stdout:
+        ok, _, rest = line.rstrip("\n").partition("  ")
+        if ok in ("pass", "FAIL"):
+            n += 1
+            check(rest.partition("\t")[0], ok == "pass", rest.partition("\t")[2])
+    check("the browser run came to its end", p.wait() == 0 or n > 35, f"{n} steps")
+    for p in ps:
         p.terminate()
-        for line in r.stdout.splitlines():
-            check(line.removeprefix("pass  "), True)
-        check(f"the console works for {who}, and refuses a foreign host name", r.returncode == 0 and code == "421", r.stderr[-160:])
 
 
 def kill_checks(ag):

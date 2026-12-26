@@ -16,7 +16,7 @@ const colors = HighlightStyle.define([
 ])
 onMounted(() => {
   view = new EditorView({ parent: box.value, state: EditorState.create({ doc: text.value, extensions: [basicSetup, ...(p.plain ? [] : [yaml()]), syntaxHighlighting(colors), EditorView.lineWrapping, keymap.of([]),
-    EditorView.contentAttributes.of({ 'aria-label': p.label }), EditorView.updateListener.of((u) => { if (u.docChanged) text.value = u.state.doc.toString() })] }) })
+    EditorView.contentAttributes.of({ 'aria-label': p.label, tabindex: '0' }), EditorView.updateListener.of((u) => { if (u.docChanged) text.value = u.state.doc.toString() })] }) })
 })
 watch(text, (t) => { if (view && t !== view.state.doc.toString()) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: t } }) })
 onBeforeUnmount(() => view?.destroy())

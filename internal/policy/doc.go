@@ -68,9 +68,10 @@ type Relay struct {
 type OIDC struct {
 	Issuer   string   `json:"issuer" yaml:"issuer"`
 	ClientID string   `json:"client_id" yaml:"client_id"`
-	Claim    string   `json:"claim,omitempty" yaml:"claim"` // default "email"
-	MaxAge   Duration `json:"max_age" yaml:"max_age"`       // how long a login counts as fresh
-	CA       string   `json:"ca,omitempty" yaml:"ca"`       // PEM, for issuers with a private CA
+	Claim    string   `json:"claim,omitempty" yaml:"claim"`                 // default "email"
+	MaxAge   Duration `json:"max_age" yaml:"max_age"`                       // how long a login counts as fresh
+	CA       string   `json:"ca,omitempty" yaml:"ca"`                       // PEM, for issuers with a private CA
+	Port     int      `json:"redirect_port,omitempty" yaml:"redirect_port"` // for providers that want one exact http://127.0.0.1:PORT/callback
 }
 
 type DNS struct {
@@ -378,6 +379,9 @@ func (d *Doc) Normalize() error {
 		r.CIDR = r.CIDR.Masked()
 	}
 	if d.OIDC != nil {
+		if d.OIDC.Port < 0 || d.OIDC.Port > 65535 {
+			return errors.New("oidc: redirect_port is not a port")
+		}
 		if d.OIDC.Claim == "" {
 			d.OIDC.Claim = "email"
 		}

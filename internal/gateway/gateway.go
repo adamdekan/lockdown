@@ -288,6 +288,9 @@ func (g *Gateway) event(typ string, a *Access, z *authz) audit.Event {
 			ev.Detail["approved_by"] = strings.Join(z.grant.Approvers, ",")
 		}
 	}
+	if a.Facts.Login != "" {
+		ev.Detail["login"] = a.Facts.Login
+	}
 	if a.Op != "" {
 		ev.Detail["op_sha256"] = a.Op
 	}

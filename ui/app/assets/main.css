@@ -23,6 +23,13 @@
   --ui-radius: 0.375rem;
   --ui-primary: var(--color-cobalt-600);
   --page: #f6f7f9;
+  /* Dark enough to read as small text, also on their own tint. */
+  --ui-success: #08704b;
+  --ui-warning: #9a4b00;
+  --ui-error: #c01223;
+  --ui-info: #0b6496;
+  --ui-text-muted: #5b5b66;
+  --ui-text-dimmed: #696974;
 }
 .dark {
   --ui-primary: var(--color-cobalt-400);
@@ -34,6 +41,12 @@
   --ui-border-muted: #1f232d;
   --ui-border-accented: #343b49;
   --page: #0b0d12;
+  --ui-success: var(--color-emerald-400);
+  --ui-warning: var(--color-amber-400);
+  --ui-error: #ff7b82;
+  --ui-info: var(--color-sky-400);
+  --ui-text-muted: #a4a4af;
+  --ui-text-dimmed: #8f8f9b;
 }
 
 html, body, #__nuxt { height: 100%; }
@@ -47,6 +60,7 @@ body {
 /* Phones zoom into fields with smaller text. */
 @media (max-width: 640px) { input, textarea, select { font-size: 16px !important; } }
 
+@media (min-width: 768px) { .grid-table td[data-lead] .break-all, .grid-table td[data-lead].break-all { word-break: normal; } }
 /* Tables become one card per row on a phone. */
 .grid-table { width: 100%; border-collapse: collapse; }
 .grid-table th { text-align: left; font-weight: 500; font-size: 0.75rem; color: var(--ui-text-muted); padding: 0.625rem 1rem; white-space: nowrap; }

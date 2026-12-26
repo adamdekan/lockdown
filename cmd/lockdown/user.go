@@ -54,6 +54,9 @@ func cmdStatus(ctx context.Context, args []string) error {
 	if !s.Link.OK {
 		link = "UNREACHABLE, running on verified local state"
 	}
+	if s.Dead != "" {
+		link = "NOT IN THE NETWORK ANY MORE: " + s.Dead
+	}
 	fmt.Printf("%s (%s) %s %s\ncontrol: %s   policy: %d   relay: %s\n", n.Name, n.Kind, n.IP4, n.IP6, link, s.Policy, strings.SplitN(s.Mesh.Home, "#", 2)[0])
 	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "PEER\tKIND\tPATH\tADDRESS\tRTT\tPOST-QUANTUM\tUSER")
@@ -211,6 +214,7 @@ func requestRows(ctx context.Context, l *node.Local, st *trust.State, self *trus
 			Window: r.Window.String(), State: "waiting", Exact: r.Op != "", CanDecide: st.ApproverOK(r, self) == nil}
 		if res := st.Policy.Resource(r.Resource); res != nil {
 			row.Need = res.Approval.Count
+			row.Window = min(r.Window, res.Approval.MaxWindow.D()).String()
 		}
 		for _, a := range st.Approvals[id] {
 			if ap := st.Nodes[a.Node]; ap != nil {
@@ -440,7 +444,7 @@ func revoke(ctx context.Context, l *node.Local, kind, target, reason string, key
 func cmdLogin(ctx context.Context, args []string) error {
 	f := newFlags("login")
 	dir := f.dir()
-	port := f.Int("port", 0, "local port for the redirect")
+	port := f.Int("port", 0, "local port for the redirect (default: the one in the policy, or any)")
 	if err := f.parse(args); err != nil {
 		return err
 	}
@@ -469,6 +473,9 @@ func startLogin(ctx context.Context, l *node.Local, port int) (string, func() (s
 		return "", nil, errors.New("this network has no single sign-on configured")
 	}
 	o := st.Policy.OIDC
+	if port == 0 {
+		port = o.Port
+	}
 	hc, err := gateway.OIDCClient(o)
 	if err != nil {
 		return "", nil, err

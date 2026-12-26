@@ -107,8 +107,10 @@ type console struct {
 	seenMu sync.Mutex
 	seen   map[string]time.Time
 
-	loginMu  sync.Mutex
-	loginErr string
+	loginMu   sync.Mutex
+	loginStop func()
+	loginDone chan struct{}
+	loginErr  string
 }
 
 var inlineScript = regexp.MustCompile(`(?s)<script([^>]*)>(.*?)</script>`)
@@ -450,15 +452,29 @@ func (c *console) ledger(ctx context.Context) (*trust.State, *trust.Node, error)
 }
 
 func (c *console) login(ctx context.Context, _ *consoleCall) (any, error) {
-	u, wait, err := startLogin(c.ctx, c.l, 0)
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	if c.loginStop != nil { // a second try replaces the first, which may hold the port
+		c.loginStop()
+		<-c.loginDone
+	}
+	lctx, stop := context.WithCancel(c.ctx)
+	u, wait, err := startLogin(lctx, c.l, 0)
 	if err != nil {
+		stop()
+		c.loginStop = nil
 		return nil, err
 	}
-	set := func(s string) { c.loginMu.Lock(); c.loginErr = s; c.loginMu.Unlock() }
-	set("")
+	done := make(chan struct{})
+	c.loginErr, c.loginStop, c.loginDone = "", stop, done
 	go func() {
-		if _, err := wait(); err != nil {
-			set(err.Error())
+		defer stop()
+		_, err := wait()
+		close(done)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			c.loginMu.Lock()
+			c.loginErr = err.Error()
+			c.loginMu.Unlock()
 		}
 	}()
 	return map[string]string{"url": u}, nil

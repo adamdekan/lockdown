@@ -32,6 +32,7 @@ type StatusReply struct {
 	Link     LinkStatus
 	Policy   int64
 	Problems []string
+	Dead     string `json:",omitempty"` // why this node is no longer in the network
 	Sessions int
 	Audit    int64
 }
@@ -61,6 +62,11 @@ func (n *Node) serveLocal(ctx context.Context) error {
 		s := StatusReply{Net: n.ID.Net, Mesh: n.Mesh.Status(), Problems: st.Problems}
 		if st.Policy != nil {
 			s.Policy = st.Policy.Epoch
+		}
+		if me := st.Nodes[n.ID.Node.ID]; me == nil {
+			s.Dead = "unknown"
+		} else if err := st.Live(me, time.Now()); err != nil {
+			s.Dead = err.Error()
 		}
 		n.mu.Lock()
 		s.Link = LinkStatus{OK: n.linkErr == nil && !n.linkAt.IsZero(), At: n.linkAt}

@@ -21,7 +21,7 @@ const relays = computed(() => (net.value.policy?.relays || []).map(r => new URL(
   <div>
     <PageHead title="Topology" :text="me ? 'As seen from this device. Traffic goes directly where the networks allow it, and through a relay otherwise. A relay only sees encrypted packets.' : 'This computer is not a device in the network.'" />
     <Panel v-if="me" flush class="hidden md:block">
-      <svg viewBox="0 0 800 440" class="w-full max-h-[30rem] block" role="img" :aria-label="`${alive.filter(n => n.alive).length} peers in reach`">
+      <svg viewBox="0 0 800 440" class="w-full max-h-[30rem] block" role="group" :aria-label="`${alive.filter(n => n.alive).length} peers in reach`">
         <line v-for="s in spots" :key="'l' + s.n.id" x1="400" y1="225" :x2="s.x" :y2="s.y" stroke-width="1.75" fill="none" :class="line(s.n)" />
         <g v-for="s in spots" :key="s.n.id" :transform="`translate(${s.x} ${s.y})`">
           <NuxtLink :to="s.n.kind === 'agent' ? '/agents/' + s.n.name : '/devices?name=' + s.n.name">
