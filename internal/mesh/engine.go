@@ -235,6 +235,14 @@ func (e *Engine) endpoints() []netip.AddrPort {
 	return out
 }
 
+// Republish tells where this node is once more, to a server that forgot it.
+func (e *Engine) Republish() {
+	e.mu.Lock()
+	e.lastPres = ""
+	e.mu.Unlock()
+	e.Kick()
+}
+
 func (e *Engine) publish() {
 	eps := e.endpoints()
 	kem := e.kem.public()

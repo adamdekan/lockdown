@@ -61,10 +61,33 @@ Installers for Linux, Windows and macOS, and an icon that needs no terminal: [pa
 | Connect an AI agent | MCP server over stdio: `lockdown mcp` |
 | Check the log, replay a session | `lockdown audit verify`, `lockdown replay SESSION` |
 | Rotate a credential | `lockdown secret rotate orders-admin` |
+| Back up all servers while they run | `lockdown backup --out FILE` |
 | Emergency, without any server | `lockdown admin breakglass NAME --backup FILE` |
 
 Policy is one YAML file with [Cedar](https://docs.cedarpolicy.com) rules and
 built-in tests, see [deploy/policy.example.yaml](deploy/policy.example.yaml).
+
+### Backup and restore
+
+Run this every night on one control server. It is one encrypted file with the signed statements, the
+log, the recordings and the identity of the servers. Only the auditors in the policy can open it.
+
+```sh
+lockdown backup --dir server --out /backup/          # add --db-file FILE for PostgreSQL
+lockdown restore --check --from FILE --identity auditor.key
+```
+
+If every server and the database are lost, restore into an empty directory and an empty database:
+
+```sh
+lockdown restore --from FILE --identity auditor.key --dir server
+lockdown control --dir server
+```
+
+Copy the directory to further servers on the same database, or use `--files-only` there. Nobody has to join
+again. Gateways and devices notice the restore and send back what is newer than the backup:
+revocations, policies, rotated passwords, log events and recordings. Then run `lockdown audit verify`.
+Practice this once before you rely on it.
 
 ### Approvals with a hardware key
 

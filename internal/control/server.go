@@ -356,6 +356,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /v1/audit", s.wrap(s.auditPost))
 	m.HandleFunc("GET /v1/audit", s.wrap(s.auditGet))
 	m.HandleFunc("GET /v1/seen", s.wrap(s.seenGet))
+	m.HandleFunc("GET /v1/audit/mine", s.wrap(s.auditMine))
+	m.HandleFunc("POST /v1/return", s.wrap(s.giveBack))
 	m.HandleFunc("GET /v1/audit/heads", s.wrap(s.auditHeads))
 	m.HandleFunc("PUT /v1/rec/{id}/{n}", s.wrap(s.recPut))
 	m.HandleFunc("GET /v1/rec/{id}/{n}", s.wrap(s.recGet))
@@ -470,6 +472,7 @@ type syncReply struct {
 	Items []*trust.Item `json:"items"`
 	Rev   int64         `json:"rev"`
 	More  bool          `json:"more"`
+	Store string        `json:"store"` // which database answers, see store.Store
 }
 
 func (s *Server) sync(ctx context.Context, c *Caller, r *http.Request, _ []byte) (any, int, error) {
@@ -477,6 +480,9 @@ func (s *Server) sync(ctx context.Context, c *Caller, r *http.Request, _ []byte)
 	wait, _ := strconv.Atoi(r.URL.Query().Get("wait"))
 	deadline := time.NewTimer(time.Duration(min(max(wait, 0), 50)) * time.Second)
 	defer deadline.Stop()
+	if q := r.URL.Query().Get("store"); q != "" && q != s.Store.ID {
+		return syncReply{Rev: since, Store: s.Store.ID}, 0, nil
+	}
 	for {
 		s.mu.Lock()
 		ch := s.changed
@@ -487,7 +493,7 @@ func (s *Server) sync(ctx context.Context, c *Caller, r *http.Request, _ []byte)
 				return internal(err)
 			}
 			st := s.Ledger.State()
-			rep := syncReply{Rev: since, More: len(recs) == 500}
+			rep := syncReply{Rev: since, More: len(recs) == 500, Store: s.Store.ID}
 			for _, x := range recs {
 				rep.Rev = x.Rev
 				it := &trust.Item{Kind: x.Kind, ID: x.ID, Rev: x.Rev, Deleted: x.Data == nil}
@@ -510,7 +516,7 @@ func (s *Server) sync(ctx context.Context, c *Caller, r *http.Request, _ []byte)
 		select {
 		case <-ch:
 		case <-deadline.C:
-			return syncReply{Rev: since}, 0, nil
+			return syncReply{Rev: since, Store: s.Store.ID}, 0, nil
 		case <-ctx.Done():
 			return nil, 0, ctx.Err()
 		}
@@ -527,6 +533,13 @@ func (s *Server) claim(ctx context.Context, c *Caller, _ *http.Request, body []b
 	}
 	if err := json.Unmarshal(body, &q); err != nil || q.Key == "" || len(q.Key) > 200 || q.TTL < 0 {
 		return nil, 0, errors.New("bad claim")
+	}
+	// After a restore nobody knows which approvals had been used up since the
+	// backup. All from before count as used, people are asked once more.
+	if id, ok := strings.CutPrefix(q.Key, "op/"); ok && !s.Store.Restored.IsZero() {
+		if x := s.Ledger.State().Requests[id]; x == nil || x.Created.Before(s.Store.Restored) {
+			return map[string]bool{"ok": false}, 0, nil
+		}
 	}
 	ok, err := s.Store.Claim(ctx, "gw/"+q.Key, c.Node.ID, q.TTL)
 	if err != nil {
@@ -598,6 +611,18 @@ func (s *Server) seenGet(_ context.Context, c *Caller, _ *http.Request, _ []byte
 		out[id] = int64(time.Since(t).Seconds())
 	}
 	return out, 0, nil
+}
+
+// auditMine tells a node how much of its own log is stored here.
+func (s *Server) auditMine(ctx context.Context, c *Caller, _ *http.Request, _ []byte) (any, int, error) {
+	if c.Node == nil {
+		return forbidden("nodes only")
+	}
+	n, err := s.Store.AuditHead(ctx, c.Node.ID)
+	if err != nil {
+		return internal(err)
+	}
+	return map[string]int64{"seq": n}, 0, nil
 }
 
 func (s *Server) auditHeads(ctx context.Context, c *Caller, _ *http.Request, _ []byte) (any, int, error) {

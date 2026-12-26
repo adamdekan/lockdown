@@ -6,6 +6,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -38,6 +39,12 @@ type Store struct {
 	mu   sync.Mutex
 	wake chan struct{}
 	stop context.CancelFunc
+
+	// ID names this database. It is another one after a restore, which tells
+	// the nodes that the server may have forgotten something they know.
+	ID string
+	// Restored is when the content came back from a backup, zero if never.
+	Restored time.Time
 }
 
 const ddl = `
@@ -47,6 +54,7 @@ CREATE TABLE IF NOT EXISTS items (kind TEXT NOT NULL, id TEXT NOT NULL, rev BIGI
 CREATE UNIQUE INDEX IF NOT EXISTS items_rev ON items (rev);
 CREATE TABLE IF NOT EXISTS claims (key TEXT PRIMARY KEY, holder TEXT NOT NULL, until BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (emitter TEXT NOT NULL, seq BIGINT NOT NULL, at BIGINT NOT NULL, data BYTEA NOT NULL, PRIMARY KEY (emitter, seq));
+CREATE TABLE IF NOT EXISTS ident (one INTEGER PRIMARY KEY, id TEXT NOT NULL, restored BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS chunks (id TEXT NOT NULL, n BIGINT NOT NULL, data BYTEA NOT NULL, PRIMARY KEY (id, n));
 `
 
@@ -76,11 +84,29 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		s.db.Close()
 		return nil, fmt.Errorf("open database: %w", err)
 	}
+	if err := s.identify(ctx); err != nil {
+		s.db.Close()
+		return nil, fmt.Errorf("open database: %w", err)
+	}
 	ctx, s.stop = context.WithCancel(context.Background())
 	if s.pg {
 		go s.listen(ctx, dsn)
 	}
 	return s, nil
+}
+
+func (s *Store) identify(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, s.q("INSERT INTO ident (one, id, restored) VALUES (1, $1, 0) ON CONFLICT DO NOTHING"), rand.Text()); err != nil {
+		return err
+	}
+	var at int64
+	if err := s.db.QueryRowContext(ctx, "SELECT id, restored FROM ident WHERE one = 1").Scan(&s.ID, &at); err != nil {
+		return err
+	}
+	if s.Restored = (time.Time{}); at > 0 {
+		s.Restored = time.UnixMilli(at)
+	}
+	return nil
 }
 
 func (s *Store) Close() error { s.stop(); return s.db.Close() }
@@ -267,6 +293,11 @@ func (s *Store) AuditHeads(ctx context.Context) (map[string]int64, error) {
 		out[e] = n
 	}
 	return out, rows.Err()
+}
+
+// AuditHead returns the newest stored sequence number of one node.
+func (s *Store) AuditHead(ctx context.Context, emitter string) (n int64, err error) {
+	return n, s.db.QueryRowContext(ctx, s.q("SELECT COALESCE(MAX(seq), 0) FROM audit WHERE emitter = $1"), emitter).Scan(&n)
 }
 
 func (s *Store) PutChunk(ctx context.Context, id string, n int64, data []byte) error {

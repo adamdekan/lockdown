@@ -63,6 +63,7 @@ type Gateway struct {
 	used      map[string]bool // approvals for one exact call, already spent here
 	kick      chan struct{}
 	recq      chan struct{}
+	resend    atomic.Bool
 }
 
 type listener struct {
@@ -95,7 +96,7 @@ func (g *Gateway) Init() error {
 			return err
 		}
 	}
-	return os.MkdirAll(filepath.Join(g.Dir, "rec"), 0o700)
+	return errors.Join(os.MkdirAll(filepath.Join(g.Dir, "rec"), 0o700), os.MkdirAll(filepath.Join(g.Dir, "rec-sent"), 0o700))
 }
 
 func (g *Gateway) Run(ctx context.Context) error {

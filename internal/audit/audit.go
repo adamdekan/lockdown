@@ -5,6 +5,7 @@ package audit
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/adamdekan/lockdown/internal/trust"
@@ -66,6 +68,7 @@ type Log struct {
 	prev               string
 	fail               error
 	wake               chan struct{}
+	again              atomic.Bool
 }
 
 func Open(dir, net string, key *trust.Key, log *slog.Logger) (*Log, error) {
@@ -219,17 +222,37 @@ func (l *Log) Head() (int64, string) {
 
 func (l *Log) Close() { close(l.quit); <-l.stopped; l.f.Close() }
 
-// Ship uploads events in order and remembers how far it got.
-func (l *Log) Ship(ctx context.Context, put func(context.Context, []*trust.Envelope) error) {
+// Resend asks the server again how much it has, because it may have been
+// restored from a backup, and sends the rest once more.
+func (l *Log) Resend() {
+	l.again.Store(true)
+	select {
+	case l.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Ship uploads events in order and remembers how far it got. head returns the
+// number of the last event that the server has.
+func (l *Log) Ship(ctx context.Context, put func(context.Context, []*trust.Envelope) error, head func(context.Context) (int64, error)) {
 	mark := l.path + ".sent"
 	var sent int64
 	if b, err := os.ReadFile(mark); err == nil {
 		sent, _ = strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	}
 	backoff := time.Second
+	l.again.Store(head != nil)
 	for {
-		head, _ := l.Head()
-		for sent < head && ctx.Err() == nil {
+		if l.again.Swap(false) {
+			if n, err := head(ctx); err != nil {
+				l.again.Store(true)
+			} else if n < sent {
+				l.log.Info("the server lacks events, sending them again", "from", n+1, "to", sent)
+				sent = n
+			}
+		}
+		last, _ := l.Head()
+		for sent < last && ctx.Err() == nil {
 			batch, err := l.unsentAfter(sent)
 			if err != nil {
 				l.log.Error("audit spool", "err", err)
@@ -239,17 +262,22 @@ func (l *Log) Ship(ctx context.Context, put func(context.Context, []*trust.Envel
 				break
 			}
 			if err := put(ctx, batch); err != nil {
-				l.log.Warn("audit shipping delayed", "err", err, "waiting", head-sent)
+				l.log.Warn("audit shipping delayed", "err", err, "waiting", last-sent)
 				break
 			}
-			sent += int64(len(batch))
+			var ev Event
+			if err := json.Unmarshal(batch[len(batch)-1].Payload, &ev); err != nil {
+				l.log.Error("audit spool", "err", err)
+				break
+			}
+			sent = ev.Seq
 			trust.WriteFile(mark, []byte(strconv.FormatInt(sent, 10)))
 			backoff = time.Second
 			l.compact(sent)
 		}
 		wait := time.NewTimer(backoff)
 		backoff = min(backoff*2, 10*time.Second)
-		if sent >= head {
+		if sent >= last && !l.again.Load() {
 			wait.Reset(time.Minute)
 			backoff = time.Second
 		}
@@ -281,30 +309,41 @@ func (l *Log) unsentAfter(sent int64) ([]*trust.Envelope, error) {
 	}
 	for i, e := range envs {
 		var h Event
-		if json.Unmarshal(e.Payload, &h) == nil && h.Seq == sent+1 {
+		if json.Unmarshal(e.Payload, &h) == nil && h.Seq > sent {
+			if h.Seq > sent+1 {
+				l.log.Error("events are no longer here and will be missing on the server", "from", sent+1, "to", h.Seq-1)
+			}
 			envs = envs[i:]
-			l.recent, l.first = slices.Clone(envs[:min(len(envs), maxRecent)]), sent+1
+			l.recent, l.first = slices.Clone(envs[:min(len(envs), maxRecent)]), h.Seq
 			return slices.Clone(l.recent[:min(len(l.recent), 200)]), nil
 		}
 	}
 	return nil, nil
 }
 
-// compact drops shipped events once the spool is large, keeping the last one
-// because the chain continues from it.
+// A node keeps what it has sent for a while, so that a server which comes back
+// from a backup gets the events since that backup again.
+var maxSpool, keepSpool int64 = 64 << 20, 32 << 20
+
+// compact drops the older half of the shipped events once the spool is large.
+// At least the last one stays, because the chain continues from it.
 func (l *Log) compact(sent int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	st, err := l.f.Stat()
-	if err != nil || st.Size() < 8<<20 || sent != l.seq {
+	if err != nil || st.Size() < maxSpool || sent != l.seq {
 		return
 	}
-	envs, _, err := readFile(l.path)
-	if err != nil || len(envs) == 0 {
+	b, err := os.ReadFile(l.path)
+	if err != nil || len(b) < 2 {
 		return
 	}
-	b, _ := json.Marshal(envs[len(envs)-1])
-	if err := trust.WriteFile(l.path, append(b, '\n')); err != nil {
+	// Start at a line, and keep at least the last one.
+	from := min(max(int64(len(b))-keepSpool, 0), int64(bytes.LastIndexByte(b[:len(b)-1], '\n')+1))
+	if from > 0 {
+		from += int64(bytes.IndexByte(b[from-1:], '\n'))
+	}
+	if err := trust.WriteFile(l.path, b[from:]); err != nil {
 		return
 	}
 	f, err := os.OpenFile(l.path, os.O_RDWR|os.O_APPEND, 0o600)

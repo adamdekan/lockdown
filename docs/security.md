@@ -115,6 +115,14 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   - A policy that uses something new can't be published while a gateway or router is too old for it. The
     message names them. This matters most for version 0.1.1 and older: they would keep enforcing the
     policy before. The check runs in the admin's program, so publish with an up-to-date one.
+- **Backup and restore.** A backup is encrypted to the auditors in the policy, or to keys you name. It holds
+  the private TLS key of the servers, so guard the auditor key like it. When you restore, every statement
+  and the whole log are verified first, and a database in use is never overwritten.
+  - Each node returns the statements it knows that the backup lacks. The server takes them only for 30 days
+    after a restore and only with valid signatures. What no running node has seen is lost.
+  - Gateways keep sent recordings for four days, at most 1 GB, still encrypted, and about 32 MB of sent log.
+    So back up daily. If more than that is lost, `audit verify` names the missing events.
+  - One-time approvals from before the restore count as used, because nobody knows which ones were.
 - **Online and last seen** come from the control servers and are not signed. Screens show
   them, no decision depends on them.
 - **First contact** is pinned through the join token. Send tokens over a channel

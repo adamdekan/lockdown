@@ -32,6 +32,8 @@ func init() {
 	commands = map[string]command{
 		"init":       {"init --name NAME --url https://HOST:PORT", "create a new network and its first admin", cmdInit},
 		"control":    {"control --dir DIR", "run a control server (and relay)", cmdControl},
+		"backup":     {"backup --out FILE", "save everything the control servers hold, encrypted, while they run", cmdBackup},
+		"restore":    {"restore --from FILE --identity KEY [--check]", "bring a control server back from a backup, or check one", cmdRestore},
 		"relay":      {"relay --token TOKEN --url URL", "run a standalone relay", cmdRelay},
 		"up":         {"up [--token TOKEN]", "join and run this node", cmdUp},
 		"admin":      {"admin policy|invite|revoke|secret|nodes|authority|cosign|resign|kube-setup|breakglass", "administer the network with an admin key", cmdAdmin},

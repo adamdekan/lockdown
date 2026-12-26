@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	mrand "math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -310,10 +311,11 @@ func Run(ctx context.Context, opt Options, id *Identity) error {
 			opt.Log.Info("control server reachable again")
 		}
 	}
+	n.Ctl.OnStore = func(id string) { n.onStore(ctx, id) }
 	var wg sync.WaitGroup
 	wg.Go(func() { n.Ctl.Follow(ctx, n.Ledger, opt.Log, onChange, onLink) })
 	wg.Go(n.Mesh.Run)
-	go n.Audit.Ship(ctx, n.Ctl.PutAudit)
+	go n.Audit.Ship(ctx, n.Ctl.PutAudit, n.Ctl.AuditHead)
 	go n.flowWriter(ctx)
 	go func() {
 		t := time.NewTicker(time.Minute)
@@ -368,6 +370,44 @@ func Run(ctx context.Context, opt Options, id *Identity) error {
 	case <-time.After(5 * time.Second):
 	}
 	return err
+}
+
+// onStore notices that the servers came back from a backup, also when that
+// happened while this node was off. Then the node hands them what they lack.
+func (n *Node) onStore(ctx context.Context, id string) {
+	p := filepath.Join(n.Opt.Dir, "store-id")
+	old, _ := os.ReadFile(p)
+	if string(old) == id {
+		return
+	}
+	if len(old) == 0 {
+		trust.WriteFile(p, []byte(id))
+		return
+	}
+	n.Opt.Log.Warn("the control servers were restored from a backup, sending them what they lack")
+	n.Mesh.Republish()
+	n.Audit.Resend()
+	if n.GW != nil {
+		n.GW.Resend()
+	}
+	if n.ID.Node.Kind == "agent" {
+		trust.WriteFile(p, []byte(id))
+		return // sees only a small part, the others have it all
+	}
+	go func() {
+		for wait := time.Second; ctx.Err() == nil; wait = min(2*wait, time.Minute) {
+			time.Sleep(wait/2 + mrand.N(wait))
+			c, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			k, err := n.Ctl.GiveBack(c, n.Ledger, n.ID.Node.ID, n.Opt.Log)
+			cancel()
+			if err == nil {
+				n.Opt.Log.Info("the control servers have everything this node knows", "returned", k)
+				trust.WriteFile(p, []byte(id))
+				return
+			}
+			n.Opt.Log.Warn("cannot return statements yet", "err", err)
+		}
+	}()
 }
 
 // The time of the last contact survives restarts, otherwise restarting a

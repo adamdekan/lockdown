@@ -144,10 +144,62 @@ func (r *Recorder) Close() (int, string) {
 	return r.n, hex.EncodeToString(r.sum)
 }
 
-// shipRecordings uploads chunks and removes them once stored.
+// Stored chunks stay here, still encrypted, for a few days. If the servers are
+// lost and come back from a backup, they get them once more.
+const (
+	keepSent  = 4 * 24 * time.Hour
+	keepBytes = 1 << 30
+)
+
+// Resend hands the kept recordings to a server that was restored.
+func (g *Gateway) Resend() {
+	g.resend.Store(true)
+	select {
+	case g.recq <- struct{}{}:
+	default:
+	}
+}
+
+// forget removes the oldest of the kept chunks.
+func forget(dir string, keep int64, age time.Duration) {
+	type file struct {
+		path string
+		size int64
+		at   time.Time
+	}
+	var fs []file
+	es, _ := os.ReadDir(dir)
+	for _, e := range es {
+		if i, err := e.Info(); err == nil && i.Mode().IsRegular() {
+			fs = append(fs, file{filepath.Join(dir, e.Name()), i.Size(), i.ModTime()})
+			keep -= i.Size()
+		}
+	}
+	sort.Slice(fs, func(i, j int) bool { return fs[i].at.Before(fs[j].at) })
+	for _, f := range fs {
+		if keep >= 0 && time.Since(f.at) < age {
+			return
+		}
+		os.Remove(f.path)
+		keep += f.size
+	}
+}
+
+// shipRecordings uploads chunks and sets them aside once stored.
 func (g *Gateway) shipRecordings(ctx context.Context) {
-	dir := filepath.Join(g.Dir, "rec")
+	dir, sent := filepath.Join(g.Dir, "rec"), filepath.Join(g.Dir, "rec-sent")
+	var tidied time.Time
 	for {
+		if time.Since(tidied) > time.Minute {
+			forget(sent, keepBytes, keepSent)
+			tidied = time.Now()
+		}
+		if g.resend.Swap(false) {
+			es, _ := os.ReadDir(sent)
+			for _, e := range es {
+				os.Rename(filepath.Join(sent, e.Name()), filepath.Join(dir, e.Name()))
+			}
+		}
 		es, _ := os.ReadDir(dir)
 		sort.Slice(es, func(i, j int) bool { return es[i].Name() < es[j].Name() })
 		for _, e := range es {
@@ -168,7 +220,9 @@ func (g *Gateway) shipRecordings(ctx context.Context) {
 				g.Log.Debug("recording upload delayed", "err", err)
 				break
 			}
-			os.Remove(p)
+			if os.Rename(p, filepath.Join(sent, e.Name())) != nil {
+				os.Remove(p)
+			}
 		}
 		select {
 		case <-ctx.Done():

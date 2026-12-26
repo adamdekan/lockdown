@@ -41,7 +41,7 @@ func TestChain(t *testing.T) {
 	var got []*trust.Envelope
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	l.Ship(ctx, func(_ context.Context, e []*trust.Envelope) error { got = append(got, e...); return nil })
+	l.Ship(ctx, func(_ context.Context, e []*trust.Envelope) error { got = append(got, e...); return nil }, nil)
 	n := &trust.Node{ID: trust.NodeID(k.Public()), SignKey: k.Public()}
 	if ev, err := Verify("n", n, got); err != nil || len(ev) != 51 {
 		t.Fatalf("%d events, %v", len(ev), err)
@@ -102,7 +102,7 @@ func TestShip(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		stopped := make(chan struct{})
-		go func() { l.Ship(ctx, put); close(stopped) }()
+		go func() { l.Ship(ctx, put, nil); close(stopped) }()
 		var wg sync.WaitGroup
 		for range 500 {
 			wg.Add(1)
@@ -136,4 +136,68 @@ func TestShip(t *testing.T) {
 			t.Fatalf("event %d arrived at place %d", s, i+1)
 		}
 	}
+}
+
+// A server that was restored gets again what it lacks, also after the log was
+// shortened. What is gone here too is skipped, and the chain shows it.
+func TestShipAgain(t *testing.T) {
+	defer func(a, b int64) { maxSpool, keepSpool = a, b }(maxSpool, keepSpool)
+	maxSpool, keepSpool = 40<<10, 20<<10
+	l, err := Open(t.TempDir(), "net", trust.NewKey(), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var mu sync.Mutex
+	var got []int64
+	var has int64
+	put := func(_ context.Context, envs []*trust.Envelope) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range envs {
+			var ev Event
+			json.Unmarshal(e.Payload, &ev)
+			got, has = append(got, ev.Seq), ev.Seq
+		}
+		return nil
+	}
+	head := func(context.Context) (int64, error) { mu.Lock(); defer mu.Unlock(); return has, nil }
+	go l.Ship(t.Context(), put, head)
+	until := func(what string, f func() bool) {
+		t.Helper()
+		for range 500 {
+			mu.Lock()
+			ok := f()
+			mu.Unlock()
+			if ok {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal(what, has, len(got))
+	}
+	for i := range 200 {
+		l.Write(Event{Type: "x"})
+		if i%50 == 49 {
+			until("not shipped", func() bool { return has == int64(i+1) })
+		}
+	}
+	mu.Lock()
+	has, got = 190, nil
+	mu.Unlock()
+	l.Resend()
+	until("not sent again", func() bool { return has == 200 })
+	if got[0] != 191 {
+		t.Fatal("began with", got[0])
+	}
+	mu.Lock()
+	has, got = 3, nil
+	mu.Unlock()
+	l.Resend()
+	until("stuck behind lost events", func() bool { return has == 200 })
+	if got[0] <= 4 || got[0] > 190 {
+		t.Fatal("began with", got[0])
+	}
+	l.Write(Event{Type: "x"})
+	until("nothing new arrives", func() bool { return has == 201 })
 }

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"sync"
@@ -33,10 +34,15 @@ type Client struct {
 	Net string
 	Key *trust.Key
 
-	mu   sync.Mutex
-	urls []string
-	http map[string]*http.Client
-	cur  int
+	// OnStore is told which database answers, first and whenever it is another
+	// one than before. That happens when the servers were restored.
+	OnStore func(id string)
+
+	mu    sync.Mutex
+	store string
+	urls  []string
+	http  map[string]*http.Client
+	cur   int
 }
 
 func NewClient(net string, key *trust.Key, urls []string) (*Client, error) {
@@ -92,7 +98,7 @@ func (c *Client) Do(ctx context.Context, method, uri string, body []byte) ([]byt
 	c.mu.Lock()
 	n, base := len(c.urls), c.cur
 	c.mu.Unlock()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		u, hc := c.pick(i)
 		b, err := c.once(ctx, hc, u, method, uri, body)
 		if err == nil {
@@ -245,8 +251,23 @@ func (c *Client) Chunk(ctx context.Context, id string, n int64) ([]byte, error) 
 // SyncOnce pulls everything after since into the ledger.
 func (c *Client) SyncOnce(ctx context.Context, l *trust.Ledger, since int64, wait int, log *slog.Logger) (int64, bool, error) {
 	var r syncReply
-	if err := c.call(ctx, "GET", fmt.Sprintf("/v1/sync?since=%d&wait=%d", since, wait), nil, &r); err != nil {
+	c.mu.Lock()
+	known := c.store
+	c.mu.Unlock()
+	if err := c.call(ctx, "GET", fmt.Sprintf("/v1/sync?since=%d&wait=%d&store=%s", since, wait, url.QueryEscape(known)), nil, &r); err != nil {
 		return since, false, err
+	}
+	if r.Store != known && r.Store != "" {
+		c.mu.Lock()
+		c.store = r.Store
+		c.mu.Unlock()
+		if c.OnStore != nil {
+			c.OnStore(r.Store)
+		}
+		if known != "" { // the count of revisions started anew
+			n, _, err := c.SyncOnce(ctx, l, 0, 0, log)
+			return n, true, err
+		}
 	}
 	for _, it := range r.Items {
 		if it == nil {

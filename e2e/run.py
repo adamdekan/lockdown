@@ -768,6 +768,92 @@ def console_checks():
         p.terminate()
 
 
+def disaster_checks(ag):
+    section("Disaster: both control servers and their database are destroyed")
+    key = ["--identity", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass"]
+    replay = lambda s: cli("bob", "replay", s, *key)
+    sessions = lambda: [json.loads(x) for x in cli("bob", "audit", "tail", "--type", "session.end").stdout.splitlines()]
+
+    def join(name):
+        lab.invite(name, "--kind", "service", "--name", name)
+        start(name, "relay3", [BIN, "up", "--userspace", "--dir", RUN / "node" / name, "--token-file", RUN / f"secret/{name}.token"])
+        wait(name, lambda: name in cli_nodes())
+
+    def server_knows(kind):
+        return int(dbq(f"select count(*) from items where kind='{kind}' and data is not null"))
+    join("before")
+    q = wait("a request", lambda: rid(ag_curl("http://tickets/tickets", "-X", "POST", "-m", "3", "-d", '{"title":"once"}')), 12)
+    approve("bob", q)
+    time.sleep(1)
+    db = ["--db-file", RUN / "secret/ctldb.url"]
+    r = ld("backup", "--dir", RUN / "net/server", *db, "--out", RUN / "night.backup")
+    raw = (RUN / "night.backup").read_bytes()
+    check("a backup is made while everything runs, encrypted to the auditors", b"PRIVATE" not in raw and b"acme" not in raw and oct((RUN / "night.backup").stat().st_mode)[-3:] == "600", out(r).splitlines()[0])
+
+    # A day goes by. All of this is newer than the backup.
+    r = wait("the approved call", lambda: (x := ag_curl("http://tickets/tickets", "-X", "POST", "-d", '{"title":"once"}')) and "approval" not in x and x, 12)
+    r = cli("bob", "secret", "rotate", "orders-admin")
+    assert "rotated" in out(r), out(r)
+    (RUN / "secret/db").write_text(cli("bob", "secret", "reveal", "orders-admin", "--field", "password").stdout.strip())
+    lab.admin("revoke", "node", "before", "--reason", "left the company")
+    join("after")
+    ep = status("bob")["Policy"] + 1
+    lab.admin("policy", "apply", RUN / "policy.yaml")
+    wait("the new policy", lambda: all(status(x)["Policy"] == ep for x in ("bob", "gw1", "gw2")))
+    cli("alice", "ssh", "lab-deploy@web1", "echo written after the backup")
+    late = wait("its end on record", lambda: [e for e in sessions() if e["resource"] == "web1"], 15)[-1]["session"]
+    n_events = int(dbq("select count(*) from audit"))
+    count = {k: server_knows(k) for k in ("node", "revoke", "secret", "policy")}
+
+    for x in ("ctl1", "ctl2", "ctldb"):
+        stop(x)
+    shutil.rmtree(RUN / "ctldb")
+    shutil.rmtree(RUN / "net/server")
+    r = cli("alice", "ssh", "lab-deploy@web1", "echo served without any server")
+    check("servers, their keys and the database are deleted, sessions still work", "served" in r.stdout and not (RUN / "net/server").exists(), out(r))
+    for g in ("gw1", "gw2"):  # so that no gateway remembers which approvals were used
+        stop(g)
+
+    t = time.time()
+    r = ld("restore", "--check", "--from", RUN / "night.backup", *key)
+    check("the backup can be checked without writing anything", "PROBLEM" not in r.stdout and "matching the signed log" in r.stdout and not (RUN / "net/server").exists(), r.stdout)
+    lab.postgres("ctldb", "ctldb", "203.0.113.15")
+    lab.psql("ctldb", "203.0.113.15", (RUN / "secret/ctldb").read_text(), "CREATE DATABASE lockdown")
+    ld("restore", "--from", RUN / "night.backup", *key, "--dir", RUN / "net/server", *db)
+    lost = server_knows("node") < count["node"] and server_knows("revoke") < count["revoke"] and int(dbq("select count(*) from audit")) < n_events
+    r = ld("restore", "--from", RUN / "night.backup", *key, "--dir", RUN / "net/server", *db, check=False)
+    check("it does not write over a database in use", r.returncode != 0 and "not empty" in out(r), out(r).splitlines()[-1])
+    r = ld("restore", "--from", RUN / "night.backup", *key, "--dir", RUN / "single")
+    check("a backup of PostgreSQL also restores into a single file", (RUN / "single/lockdown.db").stat().st_size > 1e5, f"{(RUN / 'single/lockdown.db').stat().st_size >> 10} KB")
+    for g in ("gw1", "gw2"):
+        lab.node(g)
+    lab.control(1)
+    lab.control(2)
+    wait("everyone is back", lambda: all(status(x)["Link"]["ok"] for x in ("gw1", "gw2", "alice", "bob", "agent")), 40)
+    check("both servers are back under their old identity, nobody has to join again", True, f"{time.time()-t:.0f}s after the restore began")
+    wait("what is newer than the backup", lambda: all(server_knows(k) >= n for k, n in count.items()) and int(dbq("select count(*) from audit")) >= n_events, 60, 0.5)
+    said = cli_nodes()
+    check("the nodes returned what was newer: enrollment, revocation, rotated password, policy", lost and any(x.split()[0] == "after" for x in said.splitlines() if x.strip()) and status("bob")["Policy"] == ep, {k: server_knows(k) for k in count})
+    new = RUN / "node/fresh"
+    lab.invite("fresh", "--kind", "service", "--name", "fresh")
+    start("fresh", "relay3", [BIN, "up", "--userspace", "--dir", new, "--token-file", RUN / "secret/fresh.token"])
+    peers = wait("a new node", lambda: (lambda j: j["Link"]["ok"] and j)(json.loads(ld("status", "--dir", new, "--json", ns="relay3", check=False).stdout or '{"Link":{"ok":false}}')), 20)
+    check("a node that joins only now learns of the revocation as well", '"before"' not in json.dumps(peers) and '"after"' in json.dumps(peers), f"policy {peers['Policy']}")
+    r = wait("the log", lambda: (x := cli("bob", "audit", "verify")).returncode == 0 and x, 40, 1)
+    check("the log of every node verifies without a gap", r.returncode == 0, out(r))
+    r = wait("the recording", lambda: (x := replay(late)).returncode == 0 and x, 20, 1)
+    check("a recording made after the backup is back too", "written after the backup" in r.stdout and "matches the signed audit log" in r.stderr, out(r))
+    r = sql("alice", "orders-db", "read", "select 'with the rotated password'")
+    check("sessions work, also with the password rotated after the backup", "rotated" in r.stdout, out(r))
+    r = wait("an answer", lambda: (x := ag_curl("http://tickets/tickets", "-X", "POST", "-d", '{"title":"once"}')) and x.startswith("{") and x, 12)
+    check("a one-time approval used after the backup can't be used again", "approval_required" in r and rid(r) != q, r)
+    approve("bob", rid(r))
+    r = wait("a new approval", lambda: (x := ag_curl("http://tickets/tickets", "-X", "POST", "-d", '{"title":"once"}')) and "approval" not in x and x, 12)
+    check("new approvals work", True, r)
+    for x in ("before", "after", "fresh"):
+        stop(x)
+
+
 def version_checks():
     section("An update in which not every gateway has the new version yet")
     # The next version is this one with one more kind of restriction.
@@ -922,6 +1008,7 @@ def main():
             failure_checks()
             audit_checks()
             attack_checks()
+            disaster_checks(ag)
         version_checks()
         kill_checks(ag)
         admin_checks()

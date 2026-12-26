@@ -73,6 +73,20 @@ func metrics(ctx context.Context, addr string, f func(w io.Writer)) error {
 	return nil
 }
 
+func openStore(ctx context.Context, dir, db, file string) (*store.Store, error) {
+	if file != "" {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return nil, err
+		}
+		db = strings.TrimSpace(string(b))
+	}
+	if db == "" {
+		db = filepath.Join(dir, "lockdown.db")
+	}
+	return store.Open(ctx, db)
+}
+
 func cmdControl(ctx context.Context, args []string) error {
 	f := newFlags("control")
 	dir := f.String("dir", "server", "directory with genesis.json, tls.crt and tls.key, as written by init")
@@ -100,18 +114,7 @@ func cmdControl(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	dsn := *db
-	if *dbFile != "" {
-		b, err := os.ReadFile(*dbFile)
-		if err != nil {
-			return err
-		}
-		dsn = strings.TrimSpace(string(b))
-	}
-	if dsn == "" {
-		dsn = filepath.Join(*dir, "lockdown.db")
-	}
-	st, err := store.Open(ctx, dsn)
+	st, err := openStore(ctx, *dir, *db, *dbFile)
 	if err != nil {
 		return err
 	}
