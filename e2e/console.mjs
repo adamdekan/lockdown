@@ -14,7 +14,7 @@ const [, , urlBob, urlAlice, shots] = process.argv;
 const RUN = process.env.LAB, BIN = process.env.BIN, pass = readFileSync(RUN + "/secret/pass", "utf8").trim();
 mkdirSync(shots, { recursive: true });
 
-let failed = 0;
+let failed = 0, phone;
 const say = (ok, name, seen = "") => { failed += !ok; console.log(`${ok ? "pass" : "FAIL"}  ${name}${seen ? "\t" + String(seen).replace(/\s+/g, " ").slice(0, 160) : ""}`); };
 const only = process.env.ONLY;
 async function check(name, f) {
@@ -22,6 +22,7 @@ async function check(name, f) {
   try { const r = await f(); say(r !== false, name, typeof r === "string" ? r : ""); } catch (e) {
     say(false, name, e.message);
     for (const p of [bob, alice]) await p.screenshot({ path: `${shots}/fail-${failed}-${p === bob ? "bob" : "alice"}.png` }).catch(() => {});
+    await phone?.screenshot({ path: `${shots}/fail-${failed}-phone.png` }).catch(() => {});
     for (const p of [bob, alice]) await p.keyboard.press("Escape").catch(() => {});
   }
 }
@@ -461,6 +462,142 @@ await check("a task for bob's agent needs the touch as well", async () => {
   await btn(d, "Sign and start").click();
   await toast(bob, "deploy-bot may start");
   await until("task", () => lockdown("bob", "status", "--json").includes("Roll out") || bob.getByText("Roll out version 7").count());
+});
+
+// The phone: an iPhone's screen in its own network, with a passkey that asks
+// for a face. It knows nothing but the address of the page.
+const { devices } = require("playwright");
+const PAGE = "https://approve.acme.test";
+const shape = Object.fromEntries(Object.entries(devices["iPhone 15"]).filter(([k]) => k !== "defaultBrowserType"));
+const exe = `${shots}/browser-phone.sh`;
+writeFileSync(exe, `#!/bin/sh\nexec ip netns exec phone env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy ${chromium.executablePath()} "$@"\n`);
+chmodSync(exe, 0o755);
+const pin = execFileSync("sh", ["-c", `openssl x509 -in ${RUN}/secret/phone.crt -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64`], { encoding: "utf8" }).trim();
+phone = await (await (await chromium.launch({ executablePath: exe, args: ["--no-proxy-server", "--ignore-certificate-errors-spki-list=" + pin] })).newContext({ ...shape, reducedMotion: "reduce", colorScheme: "light" })).newPage();
+phone.setDefaultTimeout(9000);
+phone.on("console", m => { if (["error", "warning"].includes(m.type()) && !/status of 4\d\d/.test(m.text())) noise.push(`phone: ${m.text()}`); });
+phone.on("pageerror", e => noise.push(`phone: ${e.message}`));
+phone.on("request", r => { if (/^http/.test(r.url()) && !r.url().startsWith(PAGE + "/")) noise.push(`phone: request to ${r.url()}`); });
+const face = await phone.context().newCDPSession(phone);
+await face.send("WebAuthn.enable");
+const { authenticatorId: enclave } = await face.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
+const signIn = async () => { await btn(phone, "Sign in with passkey").click(); };
+const waits = (text) => phone.getByRole("list", { name: "Waiting" }).getByRole("button").filter({ hasText: text });
+const settle = (p) => p.waitForTimeout(500);
+
+await check("a phone is added with a code from the screen, both sides show the same key", async () => {
+  await bob.go("/settings", "Settings");
+  await btn(bob, "Add phone").click();
+  const d = dialog(bob);
+  await d.getByAltText("Code for your phone").waitFor();
+  const address = await d.locator("[data-url]").textContent();
+  await settle(bob);
+  await bob.screenshot({ path: `${shots}/phone-add.png` });
+  await phone.goto(address);
+  await btn(phone, "Create passkey").click();
+  const code = await phone.locator("[data-code]").textContent();
+  await settle(phone);
+  await phone.screenshot({ path: `${shots}/phone-code.png` });
+  await d.getByText("Is this the code on your phone?").waitFor();
+  must(await d.locator("code").textContent() === code, "the codes differ");
+  await d.getByLabel("Name").fill("Bob's phone");
+  await d.getByLabel("Approval passphrase").fill(pass);
+  await btn(d, "It is the same, sign it").click();
+  await toast(bob, "Sent to the admins");
+  // The one-time address is worth nothing now.
+  const again = await phone.evaluate(async (t) => (await fetch("/api/join", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ join: t, id: "AAAA", key: "AAAA" }) })).status, address.split("=")[1]);
+  must(again >= 400, "the code works twice");
+  await btn(phone, "Done").click();
+  return code;
+});
+await check("before an admin has accepted it, the phone gets in nowhere", async () => {
+  await signIn();
+  return await phone.getByRole("alert").textContent();
+});
+await check("an admin accepts the phone, then it signs in with the passkey", async () => {
+  await bob.go("/people", "People");
+  await btn(bob.locator("li", { hasText: "Bob's phone" }), "Add to draft").click();
+  await publish(bob);
+  await toast(bob, "is in force");
+  await until("sign in", async () => { await signIn(); await phone.waitForTimeout(600); return await phone.getByRole("navigation").count(); });
+});
+const bot = (...a) => { const c = readFileSync(RUN + "/node/agent/proxy.cred", "utf8"); return ns("agent", "curl", "-s", "-m", "10", "--noproxy", "", "-x", `http://lockdown:${c}@127.0.0.1:1080`, ...a); };
+const file = (title) => bot("http://tickets/tickets", "-X", "POST", "-d", JSON.stringify({ title }));
+await check("an agent's exact call is on the phone within seconds, nothing ran yet", async () => {
+  lockdown("alice", "task", "--passphrase-file", `${RUN}/secret/pass`, "--purpose", "Look into the full disk", "--resources", "tickets", "triage-bot");
+  await until("asks", () => file("Order a bigger disk").includes("approval"));
+  await waits("Order a bigger disk").click();
+  await phone.getByLabel("The exact call").getByText("Order a bigger disk").waitFor();
+  await settle(phone);
+  await phone.screenshot({ path: `${shots}/phone-request.png` });
+  must(!bot("http://tickets/tickets").includes("bigger disk"), "it ran");
+});
+await check("without the right face nothing is signed", async () => {
+  await face.send("WebAuthn.setUserVerified", { authenticatorId: enclave, isUserVerified: false });
+  await btn(phone, "Approve").click();
+  const t = await phone.getByRole("alert").textContent();
+  await face.send("WebAuthn.setUserVerified", { authenticatorId: enclave, isUserVerified: true });
+  must(file("Order a bigger disk").includes("approval"), "it ran");
+  return t;
+});
+await check("an answer for one request can't be used for another decision", async () => {
+  // The page is swapped: it asks for the touch of a refusal and sends it as an approval.
+  const r = await phone.evaluate(async () => {
+    const post = async (p, b) => (await fetch("/api/" + p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) })).json();
+    const id = (await (await fetch("/api/state")).json()).requests.find(r => r.state === "waiting" && r.summary.includes("bigger disk")).id;
+    const [no, yes] = [await post("decide", { id, approve: false }), await post("decide", { id, approve: true })];
+    const un = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0)), b64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b)));
+    const c = await navigator.credentials.get({ publicKey: { challenge: un(no.challenge), rpId: location.hostname, userVerification: "required", allowCredentials: [{ type: "public-key", id: un(no.key) }] } });
+    return post("sign", { challenge: yes.challenge, touch: { auth: b64(c.response.authenticatorData), client: b64(c.response.clientDataJSON), sig: b64(c.response.signature) } });
+  });
+  must(/not valid/.test(r.error || "") && file("Order a bigger disk").includes("approval"), JSON.stringify(r));
+  return r.error;
+});
+await check("approved with the face, the agent's call runs once, exactly as shown", async () => {
+  await btn(phone, "Approve").click();
+  await phone.getByText("Approved").first().waitFor();
+  await until("runs", () => !file("Order a bigger disk").includes("approval"));
+  must(bot("http://tickets/tickets").includes("bigger disk"), "it did not run");
+  must(file("Order a bigger disk").includes("approval"), "it ran twice");
+});
+await check("a refusal from the phone counts as well", async () => {
+  must(file("Delete all backups").includes("approval"), "no question");
+  await waits("Delete all backups").click();
+  await btn(phone, "Deny").click();
+  await phone.getByText("Denied").first().waitFor();
+  must(!bot("http://tickets/tickets").includes("backups"), "it ran");
+});
+await check("the phone pages have no accessibility violation, light and dark", async () => {
+  for (const scheme of ["light", "dark"]) for (const tab of ["Requests", "AI agents"]) {
+    await phone.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
+    await phone.getByRole("navigation").getByRole("button", { name: tab }).click();
+    await settle(phone);
+    await phone.screenshot({ path: `${shots}/phone-${scheme}-${tab.split(" ").pop()}.png` });
+    await phone.evaluate(axe);
+    const v = (await phone.evaluate(() => window.axe.run(document, { runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] }))).violations;
+    must(!v.length, `${tab} ${scheme}: ${v.map(x => x.id + " " + x.nodes[0].html).join("; ")}`);
+    must(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "wider than the screen");
+  }
+  await phone.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
+});
+await check("bob stops his agent from the phone, it is out for good", async () => {
+  await phone.getByRole("navigation").getByRole("button", { name: "AI agents" }).click();
+  await btn(phone.locator("li", { hasText: "deploy-bot" }), "Stop").click();
+  await btn(phone, "Stop agent").click();
+  await phone.getByText("deploy-bot is stopped").first().waitFor();
+  return await until("gone", () => { const o = ns("ctl1", BIN, "status", "--dir", RUN + "/node/deploy-bot"); return /NOT IN THE NETWORK/.test(o) && o.split("\n").find(l => l.includes("NOT IN")); });
+});
+await check("a phone taken out of the policy is signed out at once and stays out", async () => {
+  await bob.goto(new URL("/people?user=bob@acme.test", urlBob).href);
+  await btn(dialog(bob), "Remove security key Bob's phone").click();
+  await bob.keyboard.press("Escape");
+  await publish(bob);
+  await toast(bob, "is in force");
+  await btn(phone, "Sign in with passkey").waitFor();
+  await signIn();
+  const t = await phone.getByRole("alert").textContent();
+  must(/NOT IN THE NETWORK/.test(ns("ctl1", BIN, "status", "--dir", RUN + "/node/deploy-bot")), "the stopped agent came back");
+  return t;
 });
 
 await check("adding a person to a group shows what they gain, then takes effect", async () => {

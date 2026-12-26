@@ -50,7 +50,7 @@ func dialRDP(ctx context.Context, l *node.Local, r *policy.Resource, view bool, 
 		b := make([]byte, 19)
 		if _, err = io.ReadFull(c, b[:10]); err == nil && string(b[:10]) == gateway.DeskGreeting {
 			msg, _ := io.ReadAll(io.LimitReader(c, 2048))
-			err = errors.New(printable(string(msg)))
+			err = errors.New(trust.Printable(string(msg)))
 		} else if err == nil {
 			if _, err = io.ReadFull(c, b[10:]); err == nil {
 				return c, b, nil

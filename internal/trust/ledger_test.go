@@ -24,6 +24,7 @@ type world struct {
 	count int // approvals needed
 	keys  []policy.SecurityKey
 	hw    bool // approvals need a security key
+	phone []policy.Phone
 }
 
 func newWorld(t *testing.T) *world {
@@ -51,7 +52,7 @@ func (w *world) policy(epoch int64, keys ...*Key) {
 	if keys == nil {
 		keys = []*Key{w.admin}
 	}
-	d := &policy.Doc{Epoch: epoch, SecurityKeys: w.keys, Auditors: []policy.Auditor{{User: "a"}}, Cedar: cedarText, Groups: map[string][]string{"sre": {"alice@x.test", "bob@x.test", "dora@x.test"}},
+	d := &policy.Doc{Epoch: epoch, SecurityKeys: w.keys, Phones: w.phone, Auditors: []policy.Auditor{{User: "a"}}, Cedar: cedarText, Groups: map[string][]string{"sre": {"alice@x.test", "bob@x.test", "dora@x.test"}},
 		Resources: []*policy.Resource{{Name: "orders", Type: "postgres", Gateway: "tag:gw", Upstream: "db:5432", Database: "o", Secret: "pg",
 			Profiles: map[string]policy.Profile{"read": {}}, TLS: policy.TLS{Mode: "off"}, Approval: policy.Approval{By: []string{"group:sre"}, Count: w.count, SecurityKey: w.hw}}},
 		Secrets: []*policy.Secret{{Name: "pg", Kind: "postgres", Gateway: "tag:gw", Resource: "orders"}}}

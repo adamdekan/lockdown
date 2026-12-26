@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -86,11 +87,20 @@ func CheckAssertion(k *policy.SecurityKey, challenge []byte, a *Assertion) error
 	if json.Unmarshal(a.Client, &c) != nil || c.Type != "webauthn.get" || c.Challenge != b64.EncodeToString(challenge) || c.Cross {
 		return bad
 	}
-	// The page runs on the person's own device and nowhere else.
-	if u, err := url.Parse(c.Origin); err != nil || u.Scheme != "http" || u.Hostname() != "localhost" {
+	// A key belongs to the console on the person's own computer or to the phone
+	// page of one gateway, and works nowhere else.
+	name := "localhost"
+	if u, err := url.Parse(c.Origin); err != nil {
+		return bad
+	} else if k.Phone != "" {
+		if c.Origin != "https://"+k.Phone {
+			return bad
+		}
+		name = u.Hostname()
+	} else if u.Scheme != "http" || u.Hostname() != name {
 		return bad
 	}
-	rp := sha256.Sum256([]byte("localhost"))
+	rp := sha256.Sum256([]byte(name))
 	if len(a.AuthData) < 37 || !bytes.Equal(a.AuthData[:32], rp[:]) {
 		return bad
 	}
@@ -121,6 +131,87 @@ func CheckAssertion(k *policy.SecurityKey, challenge []byte, a *Assertion) error
 		return bad
 	}
 	return nil
+}
+
+// PhoneLogin is the challenge for signing in to a phone page. It can never be
+// mistaken for a statement.
+func PhoneLogin(net string, nonce []byte) []byte {
+	h := sha256.Sum256(pae(net, "phone-login", nonce))
+	return h[:]
+}
+
+// phone returns the key if a phone signed this statement with it.
+func (l *Ledger) phone(s *State, e *Envelope, id string) *policy.SecurityKey {
+	if s.Policy == nil || id == "" {
+		return nil
+	}
+	k := s.Policy.PhoneKey(id)
+	if k == nil || !e.Touched(l.Net, []policy.SecurityKey{*k}) {
+		return nil
+	}
+	return k
+}
+
+// phoneEver names the owner of a phone key that signed this revocation. The
+// key may have left the policy since: a stopped agent must not come back
+// because someone changed phones.
+func (l *Ledger) phoneEver(s *State, e *Envelope, id string) string {
+	if id == "" {
+		return ""
+	}
+	for _, it := range l.sorted(KPolicy) {
+		if !slices.ContainsFunc(s.EverAdmin, func(k string) bool { return l.signedBy(it.Env, k) }) {
+			continue
+		}
+		var d policy.Doc
+		if json.Unmarshal(it.Env.Payload, &d) != nil {
+			continue
+		}
+		if k := d.PhoneKey(id); k != nil && e.Touched(l.Net, []policy.SecurityKey{*k}) {
+			return strings.ToLower(k.User)
+		}
+	}
+	return ""
+}
+
+// Person returns one of a person's own live devices. Without any, the person
+// has left, and the phone key counts for nothing.
+func (s *State) Person(user string) *Node {
+	var out *Node
+	for _, n := range s.Nodes {
+		if n.Kind == "human" && user != "" && strings.EqualFold(n.User, user) && s.LiveNode(n.ID) != nil && (out == nil || n.ID < out.ID) {
+			out = n
+		}
+	}
+	return out
+}
+
+// Decider is the live person behind an approval, or nil when it doesn't count.
+func (s *State) Decider(r *Request, ap *Approval) *Node {
+	if ap.Key == "" {
+		if n := s.LiveNode(ap.Node); n != nil && s.ApproverOK(r, n) == nil {
+			return n
+		}
+		return nil
+	}
+	if s.Policy == nil {
+		return nil
+	}
+	k := s.Policy.PhoneKey(ap.Key)
+	if k == nil || s.PhoneOK(r, k) != nil {
+		return nil
+	}
+	return s.Person(k.User)
+}
+
+// PhoneOK tells whether a phone key may decide a request. It reaches only what
+// is behind the gateway that serves its page.
+func (s *State) PhoneOK(r *Request, k *policy.SecurityKey) error {
+	p, res := s.Policy.Phone(k.Phone), s.Policy.Resource(r.Resource)
+	if p == nil || res == nil || res.Gateway != p.Gateway {
+		return errors.New("this phone page doesn't cover that resource")
+	}
+	return s.mayApprove(r, s.Person(k.User))
 }
 
 // touched applies the rule for a person's own decisions: whoever has a security

@@ -700,7 +700,8 @@ def console_checks():
     args = {"bob": ["--admin-dir", RUN / "net/admin"], "alice": []}
     ps, urls = [], {}
     for who, extra in args.items():
-        p = subprocess.Popen(["ip", "netns", "exec", who, str(BIN), "console", "--dir", str(RUN / "node" / who), "--identity", str(RUN / "secret/auditor.key"), *map(str, extra)], stdout=subprocess.PIPE, text=True)
+        p = subprocess.Popen(["ip", "netns", "exec", who, str(BIN), "console", "--dir", str(RUN / "node" / who), "--identity", str(RUN / "secret/auditor.key"), *map(str, extra)], stdout=subprocess.PIPE, text=True,
+                             env={k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")})
         ps.append(p)
         urls[who] = p.stdout.readline().strip()
         host = urls[who].split("/")[2]
@@ -708,6 +709,12 @@ def console_checks():
             return sh(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--noproxy", "*", *h, f"http://{host}{path}"], ns=who).stdout
         got = [code("/", "-H", "Host: evil.test"), code("/api/state"), code("/api/state", "-H", "Authorization: Bearer x")]
         check(f"the console of {who} refuses a foreign host name and a missing or wrong token", got == ["421", "401", "401"], got)
+    def page(path, *h):
+        return sh(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--noproxy", "*", "--cacert", RUN / "secret/phone-ca.crt", *h, f"https://{lab.PHONE}{path}"], ns="phone").stdout
+    post = ["-H", "Content-Type: application/json", "-d", "{}"]
+    got = [page("/api/state"), page("/api/state", "-b", "__Host-lockdown=x"), page("/api/decide", *post), page("/api/decide", *post, "-H", f"Origin: https://{lab.PHONE}"),
+           page("/", "-H", "Host: evil.test"), page("/api/admin/publish", *post)]
+    check("the phone page gives strangers nothing: no session, a made-up one, another site, another name, console calls", got == ["401", "401", "403", "401", "421", "405"], got)
     env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/node22/bin", HOME="/root", LAB=str(RUN), BIN=str(BIN), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
     p = subprocess.Popen([NODE, str(lab.ROOT / "console.mjs"), urls["bob"], urls["alice"], str(shots)], env=env, stdout=subprocess.PIPE, text=True)
     n = 0

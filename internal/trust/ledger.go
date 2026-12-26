@@ -361,6 +361,9 @@ func (l *Ledger) fold() *State {
 					by = n.User
 				}
 			}
+			if by == "" && (r.Kind == "agent" || r.Kind == "task") {
+				by = l.phoneEver(s, it.Env, r.Key)
+			}
 		}
 		if !admin && by == "" {
 			continue
@@ -467,6 +470,12 @@ func (l *Ledger) fold() *State {
 	for _, it := range l.sorted(KApproval) {
 		ap := parsed[Approval](l, it.Env)
 		if ap == nil || s.ReqHash[ap.Request] == "" || s.ReqHash[ap.Request] != ap.RequestHash {
+			continue
+		}
+		if ap.Key != "" {
+			if k := l.phone(s, it.Env, ap.Key); k != nil && ap.Node == "" && s.Dead["approval/"+ap.ID+"/"] == "" && s.Dead["approval/"+ap.ID+"/"+k.User] == "" {
+				s.Approvals[ap.Request] = append(s.Approvals[ap.Request], ap)
+			}
 			continue
 		}
 		n := s.Nodes[ap.Node]
@@ -639,7 +648,12 @@ func (s *State) SealRequest(r *Request, t RequestText) error {
 	}
 	to := []string{req.Recipient}
 	for _, n := range s.Nodes {
-		if s.live(n) != nil && n.ID != req.ID && s.ApproverOK(r, n) == nil {
+		if s.live(n) == nil || n.ID == req.ID {
+			continue
+		}
+		// The gateway shows it on the approver's phone, where that is set up.
+		page := n.Kind == "gateway" && n.HasTag(res.Gateway) && slices.ContainsFunc(s.Policy.Phones, func(p policy.Phone) bool { return p.Gateway == res.Gateway })
+		if page || s.mayApprove(r, n) == nil {
 			to = append(to, n.Recipient)
 		}
 	}
@@ -658,6 +672,16 @@ type Grant struct {
 
 // ApproverOK applies the separation of duties rules.
 func (s *State) ApproverOK(r *Request, approver *Node) error {
+	if err := s.mayApprove(r, approver); err != nil {
+		return err
+	}
+	if s.Policy.Resource(r.Resource).Approval.SecurityKey && len(s.Policy.KeysOf(approver.User)) == 0 {
+		return errors.New("approvals here need a security key, and you have none in the policy")
+	}
+	return nil
+}
+
+func (s *State) mayApprove(r *Request, approver *Node) error {
 	res := s.Policy.Resource(r.Resource)
 	req := s.Nodes[r.Node]
 	switch {
@@ -671,8 +695,6 @@ func (s *State) ApproverOK(r *Request, approver *Node) error {
 		return errors.New("you cannot approve your own request")
 	case strings.EqualFold(approver.User, req.User) && res.Approval.NoSponsor:
 		return errors.New("the sponsor cannot approve its own agent here")
-	case res.Approval.SecurityKey && len(s.Policy.KeysOf(approver.User)) == 0:
-		return errors.New("approvals here need a security key, and you have none in the policy")
 	}
 	return nil
 }
@@ -697,8 +719,8 @@ func (s *State) Granted(node *Node, resource, action, op string, now time.Time) 
 		g := &Grant{Request: id}
 		denied := false
 		for _, ap := range s.Approvals[id] {
-			n := s.LiveNode(ap.Node)
-			if n == nil || s.ApproverOK(r, n) != nil {
+			n := s.Decider(r, ap)
+			if n == nil {
 				continue
 			}
 			if !ap.Approve {
@@ -814,10 +836,18 @@ func (l *Ledger) Check(e *Envelope) error {
 				return nil
 			}
 		}
+		if r, err := decode[Revocation](e); err == nil && l.phoneEver(st, e, r.Key) != "" {
+			return nil
+		}
 		return bad
 	default:
 		if len(e.Sigs) == 0 {
 			return bad
+		}
+		if e.Kind == KApproval {
+			if a, err := decode[Approval](e); err == nil && l.phone(st, e, a.Key) != nil {
+				return nil
+			}
 		}
 		// The remaining kinds are signed by a live node or by an admin.
 		if l.anyAdmin(e, st.Authority) {

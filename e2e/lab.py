@@ -37,7 +37,7 @@ PASS = "synthetic passphrase for the lab"
 AGENT_UID = "12345"
 MYSQL = pathlib.Path(os.environ.get("MYSQL_ROOT", "/opt/mysql84"))  # the unpacked mysql:8.4 image
 
-INET = {"ctl1": 10, "ctl2": 11, "relay3": 12, "ctldb": 15, "idp": 20}
+INET = {"ctl1": 10, "ctl2": 11, "relay3": 12, "ctldb": 15, "idp": 20, "phone": 30}
 SITES = {
     "natA": (101, "192.168.1", {"alice": 2, "bob": 3}),
     "natB": (102, "192.168.2", {"agent": 2}),
@@ -120,7 +120,13 @@ def network():
         sh("sysctl -qw net.ipv4.ip_forward=1", ns=nat)
         # natB gives every destination its own random port, which defeats hole punching.
         rnd = "random,fully-random" if nat == "natB" else ""
+        # The phone page of gw1 is reachable from the internet, like behind a firewall rule.
+        page = nat == "natC"
         rules = f"""table ip nat {{
+  chain incoming {{
+    type nat hook prerouting priority -100
+    {'iifname "wan" tcp dport 443 dnat to 10.10.0.2' if page else ''}
+  }}
   chain outgoing {{
     type nat hook postrouting priority 100
     oifname "wan" masquerade {rnd}
@@ -131,6 +137,7 @@ table ip filter {{
     type filter hook forward priority 0; policy drop;
     iifname "br0" accept
     ct state established,related accept
+    {'iifname "wan" ip daddr 10.10.0.2 tcp dport 443 accept' if page else ''}
   }}
   chain incoming {{
     type filter hook input priority 0; policy accept;
@@ -141,10 +148,25 @@ table ip filter {{
         subprocess.run(["ip", "netns", "exec", nat, "nft", "-f", "-"], input=rules, text=True, check=True)
         for h, i in hosts.items():
             plug(h, nat, "br0", f"{lan}.{i}", gw=f"{lan}.1")
-    for h in ("alice", "bob"):
+    for h in ("alice", "bob", "phone"):
         d = pathlib.Path(f"/etc/netns/{h}")
         d.mkdir(parents=True, exist_ok=True)
-        (d / "resolv.conf").write_text("nameserver 100.100.100.53\nsearch acme.internal\n")
+        if h != "phone":
+            (d / "resolv.conf").write_text("nameserver 100.100.100.53\nsearch acme.internal\n")
+        (d / "hosts").write_text(f"127.0.0.1 localhost\n::1 localhost\n203.0.113.103 {PHONE}\n")
+
+
+PHONE = "approve.acme.test"
+
+
+def phone_cert():
+    """A certificate for the phone page, from a private CA."""
+    c = RUN / "secret/phone"
+    sh(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -keyout {c}-ca.key -out {c}-ca.crt -subj /CN=lab-phone-ca")
+    sh(f"openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout {c}.key -out {c}.csr -subj /CN={PHONE}")
+    pathlib.Path(f"{c}.ext").write_text(f"subjectAltName=DNS:{PHONE}\nextendedKeyUsage=serverAuth\n")
+    sh(f"openssl x509 -req -in {c}.csr -CA {c}-ca.crt -CAkey {c}-ca.key -CAcreateserial -days 3 -extfile {c}.ext -out {c}.crt")
+    return pathlib.Path(f"{c}-ca.crt").read_text()
 
 
 def postgres(name, ns, ip):
@@ -574,6 +596,11 @@ secrets:
   - {{name: office-login, kind: password, gateway: "tag:gw"}}
   - {{name: old-login, kind: password, gateway: "tag:gw"}}
   - {{name: ops-login, kind: password, gateway: "tag:gw"}}
+phones:
+  - host: approve.acme.test
+    gateway: "tag:gw"
+    ca: |
+{phone_ca}
 routes:
   - {{name: datacenter, cidr: 10.10.0.0/24, via: "tag:router"}}
   - {{name: internet, cidr: 0.0.0.0/0, via: "tag:router"}}
@@ -652,7 +679,7 @@ def invite(name, *args):
 
 
 NODES = {
-    "gw1": ("gw1", []), "gw2": ("gw2", ["--userspace"]), "router": ("router", []), "alice": ("alice", ["--accept-routes"]), "bob": ("bob", ["--accept-routes"]),
+    "gw1": ("gw1", ["--phone-listen", ":443", "--phone-cert", RUN / "secret/phone.crt", "--phone-key", RUN / "secret/phone.key"]), "gw2": ("gw2", ["--userspace"]), "router": ("router", []), "alice": ("alice", ["--accept-routes"]), "bob": ("bob", ["--accept-routes"]),
     "agent": ("agent", ["--userspace", "--proxy", "127.0.0.1:1080"]),
 }
 
@@ -706,6 +733,7 @@ def up():
     web2 = sshd("web2", "10.10.0.13", ["lab-legacy"], key=(RUN / "secret/web2.pub").read_text().strip())
     start("api", "api", [sys.executable, "-I", ROOT / "target_api.py", "10.10.0.12", RUN / "secret/tickets-token"])
     ca = idp()
+    phone_ca = phone_cert()
 
     shop_ca = shop.result()
     crm.result()
@@ -721,7 +749,7 @@ def up():
     pin = wait("relay pin", lambda: [w for w in (RUN / "log/relay3.log").read_text().split() if w.startswith("pin=")])[0][4:]
     auditor = ld("keygen", "--out", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass").stdout.strip()
     (RUN / "policy.yaml").write_text(POLICY.format(c1=c1, c2=c2, r3=f"https://203.0.113.12:8443#{pin}", auditor=auditor, web1_key=web1, office_pin=office.result(), ops_pin=ops.result(), web2_key=web2,
-                                                   idp_ca=indent(ca.strip(), "    "), kube_ca=indent(kube_ca.result().strip(), "        "), shop_ca=indent(shop_ca.strip(), "        ")))
+                                                   idp_ca=indent(ca.strip(), "    "), phone_ca=indent(phone_ca.strip(), "      "), kube_ca=indent(kube_ca.result().strip(), "        "), shop_ca=indent(shop_ca.strip(), "        ")))
     print(admin("policy", "apply", RUN / "policy.yaml").stdout, end="")
     for g in ("gw1", "gw2"):
         invite(g, "--kind", "gateway", "--name", g, "--tags", "tag:gw")

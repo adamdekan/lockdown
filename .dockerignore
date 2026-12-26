@@ -11,3 +11,7 @@ ui/.nuxt
 ui/.output
 cmd/lockdown/web/*
 !cmd/lockdown/web/.keep
+ui/phone/.nuxt
+ui/phone/.output
+internal/phone/web/*
+!internal/phone/web/.keep

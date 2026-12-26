@@ -59,6 +59,7 @@ type Doc struct {
 	Resources []*Resource         `json:"resources,omitempty" yaml:"resources"`
 	Secrets   []*Secret           `json:"secrets,omitempty" yaml:"secrets"`
 	Routes    []*Route            `json:"routes,omitempty" yaml:"routes"`
+	Phones    []Phone             `json:"phones,omitempty" yaml:"phones"`
 	// SecurityKeys are the FIDO2 keys of people. Whoever has one here must use it for approvals and tasks.
 	SecurityKeys []SecurityKey `json:"security_keys,omitempty" yaml:"security_keys"`
 	Cedar        string        `json:"cedar" yaml:"cedar"`
@@ -93,12 +94,43 @@ type Auditor struct {
 	Recipient string `json:"recipient" yaml:"recipient"`
 }
 
+// Phone is a web address where a gateway lets people approve from a phone. A
+// phone's key is bound to this name, and what it approves counts only for
+// resources behind the same gateway tag. So the page can do no harm that the
+// gateway serving it could not do anyway.
+type Phone struct {
+	Host    string `json:"host" yaml:"host"` // name, with a port if it isn't 443
+	Gateway string `json:"gateway" yaml:"gateway"`
+	CA      string `json:"ca,omitempty" yaml:"ca"` // PEM, for certificates of a private CA
+}
+
+// Phone finds the entry of a host.
+func (d *Doc) Phone(host string) *Phone {
+	for i := range d.Phones {
+		if host != "" && d.Phones[i].Host == host {
+			return &d.Phones[i]
+		}
+	}
+	return nil
+}
+
+// PhoneKey finds a key that works on its own, from a phone.
+func (d *Doc) PhoneKey(id string) *SecurityKey {
+	for i := range d.SecurityKeys {
+		if k := &d.SecurityKeys[i]; k.ID == id && d.Phone(k.Phone) != nil {
+			return k
+		}
+	}
+	return nil
+}
+
 // SecurityKey is the public part of a FIDO2 key.
 type SecurityKey struct {
-	User string `json:"user" yaml:"user"`
-	Name string `json:"name" yaml:"name"`
-	ID   string `json:"id" yaml:"id"`   // credential id, base64url
-	Key  string `json:"key" yaml:"key"` // public key, SPKI in base64url
+	User  string `json:"user" yaml:"user"`
+	Name  string `json:"name" yaml:"name"`
+	ID    string `json:"id" yaml:"id"`                 // credential id, base64url
+	Key   string `json:"key" yaml:"key"`               // public key, SPKI in base64url
+	Phone string `json:"phone,omitempty" yaml:"phone"` // host of the phone page the key belongs to, empty for keys used at the computer
 }
 
 // Check tells whether the key can be used at all.
@@ -130,11 +162,11 @@ func (k *SecurityKey) Check() error {
 	return nil
 }
 
-// KeysOf lists a person's security keys.
+// KeysOf lists the security keys a person uses at the computer.
 func (d *Doc) KeysOf(user string) []SecurityKey {
 	var out []SecurityKey
 	for _, k := range d.SecurityKeys {
-		if user != "" && strings.EqualFold(k.User, user) {
+		if user != "" && strings.EqualFold(k.User, user) && k.Phone == "" {
 			out = append(out, k)
 		}
 	}
@@ -346,11 +378,26 @@ func (d *Doc) Normalize() error {
 			}
 		}
 	}
+	for _, p := range d.Phones {
+		if u, err := url.Parse("https://" + p.Host); err != nil || u.Host != p.Host || !strings.Contains(u.Hostname(), ".") || net.ParseIP(u.Hostname()) != nil || strings.ToLower(p.Host) != p.Host || u.Port() == "443" {
+			return fmt.Errorf("phone page %q: must be a host name in lower case, with a port if it isn't 443", p.Host)
+		}
+		if !ValidTag(p.Gateway) {
+			return fmt.Errorf("phone page %q: gateway must be a tag", p.Host)
+		}
+		if seen["ph/"+p.Host] {
+			return fmt.Errorf("phone page %q is listed twice", p.Host)
+		}
+		seen["ph/"+p.Host] = true
+	}
 	for i := range d.SecurityKeys {
 		k := &d.SecurityKeys[i]
 		k.User = strings.ToLower(k.User)
 		if err := k.Check(); err != nil {
 			return fmt.Errorf("security key %q of %q: %w", k.Name, k.User, err)
+		}
+		if k.Phone != "" && d.Phone(k.Phone) == nil {
+			return fmt.Errorf("security key %q of %q: there is no phone page %q", k.Name, k.User, k.Phone)
 		}
 		if seen["k/"+k.ID] {
 			return fmt.Errorf("security key %q of %q is listed twice", k.Name, k.User)

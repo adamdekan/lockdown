@@ -453,7 +453,7 @@ func (c *console) replay(ctx context.Context, q *consoleCall) (any, error) {
 		at, _ := ev[0].(float64)
 		k, t := fmt.Sprint(ev[1]), fmt.Sprint(ev[2])
 		if k != "o" { // terminal output goes to a terminal, the rest is shown as text
-			t = printable(t)
+			t = trust.Printable(t)
 		}
 		frames = append(frames, frame{at, k, t})
 	}

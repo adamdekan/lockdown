@@ -13,3 +13,8 @@ ui/.output/
 ui/dist
 /cmd/lockdown/web/*
 !/cmd/lockdown/web/.keep
+/internal/phone/web/*
+!/internal/phone/web/.keep
+ui/phone/.nuxt/
+ui/phone/.output/
+ui/phone/dist

@@ -22,7 +22,7 @@ export function useDraft() {
   const sections = computed(() => {
     if (!dirty.value) return []
     const a = (net.value?.policy || {}) as Record<string, unknown>, b = draft.value as unknown as Record<string, unknown>
-    const names: Record<string, string> = { resources: 'resources', groups: 'groups', secrets: 'vault', cedar: 'rules', tests: 'tests', routes: 'routes', security_keys: 'security keys', oidc: 'sign-on', dns: 'DNS', control: 'control servers', relays: 'relays', auditors: 'auditors', offline_max: 'offline limit' }
+    const names: Record<string, string> = { resources: 'resources', groups: 'groups', secrets: 'vault', cedar: 'rules', tests: 'tests', routes: 'routes', security_keys: 'security keys', phones: 'phone pages', oidc: 'sign-on', dns: 'DNS', control: 'control servers', relays: 'relays', auditors: 'auditors', offline_max: 'offline limit' }
     return Object.keys(names).filter(k => JSON.stringify(a[k]) !== JSON.stringify(b[k])).map(k => names[k]!)
   })
   function set(d: Doc) {

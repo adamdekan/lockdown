@@ -273,6 +273,9 @@ func cmdUp(ctx context.Context, args []string) error {
 	routes := f.Bool("accept-routes", false, "use subnet routes from policy")
 	dnsUp := f.String("dns-upstream", "", "resolvers for other names when policy names none")
 	passFile := f.String("passphrase-file", "", "file with the passphrase for your approval key (humans, first start)")
+	phone := f.String("phone-listen", "", "gateways: serve the page for approvals from a phone, for example :443")
+	phoneCert := f.String("phone-cert", "", "certificate chain for the phone page (PEM), read again when it changes")
+	phoneKey := f.String("phone-key", "", "private key for the phone page (PEM)")
 	debug := f.Bool("debug", false, "verbose log")
 	if err := f.parse(args); err != nil {
 		return err
@@ -293,7 +296,10 @@ func cmdUp(ctx context.Context, args []string) error {
 	if id.Node.Kind == "relay" {
 		return errors.New("use lockdown relay for relay identities")
 	}
-	o := node.Options{Dir: *dir, Userspace: *user, Interface: *iface, Port: uint16(*port), Proxy: *proxy, ExitNode: *exit, AcceptRoutes: *routes, Log: logger(*debug)}
+	if *phone != "" && id.Node.Kind != "gateway" {
+		return errors.New("only a gateway can serve the phone page")
+	}
+	o := node.Options{PhoneListen: *phone, PhoneCert: *phoneCert, PhoneKey: *phoneKey, Dir: *dir, Userspace: *user, Interface: *iface, Port: uint16(*port), Proxy: *proxy, ExitNode: *exit, AcceptRoutes: *routes, Log: logger(*debug)}
 	if *dnsUp != "" {
 		o.DNSUpstreams = strings.Split(*dnsUp, ",")
 	}

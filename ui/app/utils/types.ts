@@ -22,7 +22,8 @@ export interface Resource {
 export interface SecretDecl { name: string, kind: string, gateway: string, rotate_every?: string, resource?: string, tags?: string[] }
 export interface Route { name: string, cidr: string, via: string, tags?: string[] }
 export interface PolicyTest { as: string, tags?: string[], action: string, resource: string, with?: Record<string, unknown>, expect: string }
-export interface SecurityKey { user: string, name: string, id: string, key: string }
+export interface SecurityKey { user: string, name: string, id: string, key: string, phone?: string }
+export interface Phone { host: string, gateway: string, ca?: string }
 export interface KeyOffer { id: string, node: string, key: SecurityKey, created: string }
 export interface Doc {
   epoch: number
@@ -36,6 +37,7 @@ export interface Doc {
   resources?: Resource[]
   secrets?: SecretDecl[]
   routes?: Route[]
+  phones?: Phone[]
   security_keys?: SecurityKey[]
   cedar: string
   tests?: PolicyTest[]

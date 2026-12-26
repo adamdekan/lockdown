@@ -304,6 +304,7 @@ func (c *console) routes(m *http.ServeMux) {
 		return map[string]string{"id": id}, err
 	})
 	api("POST /api/securitykey", c.offerKey)
+	api("GET /api/phone", c.phoneJoined)
 	api("POST /api/revoke", func(ctx context.Context, q *consoleCall) (any, error) {
 		return nil, revoke(ctx, c.l, q.Kind, q.Name, q.Reason, c.key(q))
 	})

@@ -225,6 +225,8 @@ func requestRows(ctx context.Context, l *node.Local, st *trust.State, self *trus
 		for _, a := range st.Approvals[id] {
 			if ap := st.Nodes[a.Node]; ap != nil {
 				row.By = append(row.By, ap.User)
+			} else if k := st.Policy.PhoneKey(a.Key); k != nil {
+				row.By = append(row.By, k.User)
 			}
 			if !a.Approve {
 				row.State = "denied"
@@ -267,26 +269,12 @@ func cmdRequests(ctx context.Context, args []string) error {
 		return json.NewEncoder(os.Stdout).Encode(rows)
 	}
 	for _, r := range rows {
-		fmt.Printf("%s  %s  %s wants %s on %s (%s)\n    %s\n", r.ID, r.State, r.Who, r.Action, r.Resource, r.Created.Local().Format("15:04"), strings.ReplaceAll(printable(r.Summary), "\n", "\n    "))
+		fmt.Printf("%s  %s  %s wants %s on %s (%s)\n    %s\n", r.ID, r.State, r.Who, r.Action, r.Resource, r.Created.Local().Format("15:04"), strings.ReplaceAll(trust.Printable(r.Summary), "\n", "\n    "))
 		if r.Reason != "" {
-			fmt.Printf("    reason: %s\n", printable(r.Reason))
+			fmt.Printf("    reason: %s\n", trust.Printable(r.Reason))
 		}
 	}
 	return nil
-}
-
-// printable removes control characters, so that a requester cannot disguise
-// what an approver sees with terminal escape sequences.
-func printable(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r == '\n' {
-			return r
-		}
-		if r < 32 || (r >= 0x7f && r < 0xa0) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
-			return '\ufffd'
-		}
-		return r
-	}, s)
 }
 
 func approveKey(dir, passFile string) (*trust.Key, error) {
@@ -350,9 +338,9 @@ func decideCmd(ctx context.Context, name string, yes bool, args []string) error 
 	}
 	for _, r := range requestRows(ctx, l, led.State(), self) {
 		if r.ID == f.arg(0) {
-			fmt.Printf("%s (answers to %s) wants %s on %s\n%s\n", r.Who, r.User, r.Action, r.Resource, printable(r.Summary))
+			fmt.Printf("%s (answers to %s) wants %s on %s\n%s\n", r.Who, r.User, r.Action, r.Resource, trust.Printable(r.Summary))
 			if r.Reason != "" {
-				fmt.Println("reason:", printable(r.Reason))
+				fmt.Println("reason:", trust.Printable(r.Reason))
 			}
 		}
 	}

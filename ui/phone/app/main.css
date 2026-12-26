@@ -1,0 +1,6 @@
+@import "../../app/assets/main.css";
+@source "../";
+
+body { overscroll-behavior-y: contain; }
+.top { padding-top: max(0.75rem, env(safe-area-inset-top)); }
+.bottom { padding-bottom: max(0.5rem, env(safe-area-inset-bottom)); }

@@ -266,7 +266,7 @@ func cmdReplay(ctx context.Context, args []string) error {
 		if i == 0 || json.Unmarshal(line, &ev) != nil || len(ev) != 3 {
 			continue
 		}
-		fmt.Printf("%8.2fs %s %s\n", ev[0], ev[1], strings.TrimRight(printable(fmt.Sprint(ev[2])), "\n"))
+		fmt.Printf("%8.2fs %s %s\n", ev[0], ev[1], strings.TrimRight(trust.Printable(fmt.Sprint(ev[2])), "\n"))
 	}
 	return nil
 }

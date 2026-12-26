@@ -2,8 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -100,9 +107,12 @@ func (c *console) offerKey(ctx context.Context, q *consoleCall) (any, error) {
 	if self == nil || self.Kind != "human" {
 		return nil, errors.New("only a person's own device can do this")
 	}
-	k := policy.SecurityKey{User: strings.ToLower(self.User), Name: strings.TrimSpace(q.Name), ID: q.Fields["id"], Key: q.Fields["key"]}
+	k := policy.SecurityKey{User: strings.ToLower(self.User), Name: strings.TrimSpace(q.Name), ID: q.Fields["id"], Key: q.Fields["key"], Phone: q.Fields["phone"]}
 	if err := k.Check(); err != nil {
 		return nil, err
+	}
+	if st := led.State(); k.Phone != "" && (st.Policy == nil || st.Policy.Phone(k.Phone) == nil) {
+		return nil, errors.New("the policy has no such phone page")
 	}
 	key, err := c.key(q)()
 	if err != nil {
@@ -113,4 +123,56 @@ func (c *console) offerKey(ctx context.Context, q *consoleCall) (any, error) {
 		return nil, err
 	}
 	return nil, c.l.Call(ctx, "POST", "/put", e, nil)
+}
+
+// phoneJoined asks the phone page whether a phone has used the one-time code.
+// What comes back is only a proposal: the person compares it with the phone.
+func (c *console) phoneJoined(ctx context.Context, q *consoleCall) (any, error) {
+	led, _, err := c.l.Ledger(ctx)
+	if err != nil {
+		return nil, err
+	}
+	st := led.State()
+	if st.Policy == nil {
+		return nil, errors.New("no policy yet")
+	}
+	p := st.Policy.Phone(q.get("host"))
+	if p == nil {
+		return nil, errors.New("the policy has no such phone page")
+	}
+	t := &tls.Config{MinVersion: tls.VersionTLS13}
+	if p.CA != "" {
+		t.RootCAs = x509.NewCertPool()
+		if !t.RootCAs.AppendCertsFromPEM([]byte(p.CA)) {
+			return nil, errors.New("the CA of the phone page is not valid")
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+p.Host+"/api/join/"+url.PathEscape(q.get("ticket")), nil)
+	if err != nil {
+		return nil, err
+	}
+	tr := &http.Transport{TLSClientConfig: t, Proxy: http.ProxyFromEnvironment}
+	defer tr.CloseIdleConnections()
+	res, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("the phone page doesn't answer: %w", err)
+	}
+	defer res.Body.Close()
+	var k struct {
+		ID    string `json:"id"`
+		Key   string `json:"key"`
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 16<<10)).Decode(&k); err != nil {
+		return nil, errors.New("the phone page gave no usable answer")
+	}
+	if res.StatusCode == http.StatusNotFound {
+		return map[string]bool{"waiting": true}, nil
+	}
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("the phone page says: %s", trust.Printable(k.Error))
+	}
+	return map[string]string{"id": k.ID, "key": k.Key}, nil
 }

@@ -181,3 +181,105 @@ func TestSecurityKeyApprovals(t *testing.T) {
 		t.Fatal("an offered key works before an admin accepted it")
 	}
 }
+
+func TestPhoneApprovals(t *testing.T) {
+	w := newWorld(t)
+	alice := w.node("human", "alice", "alice@x.test", nil, nil)
+	bob := w.node("human", "bob", "bob@x.test", nil, nil)
+	w.node("agent", "bot", "bob@x.test", nil, nil)
+	gw := w.node("gateway", "gw", "", []string{"tag:gw"}, nil)
+	const here, elsewhere = "approve.x.test", "approve.y.test"
+	phone := func(user, name, host string) *token {
+		p, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		k := newToken(user, name, p)
+		k.Phone, k.rp, k.org = host, host, "https://"+host
+		return k
+	}
+	pb, pa, far, stray := phone("bob@x.test", "pb", here), phone("alice@x.test", "pa", here), phone("bob@x.test", "far", elsewhere), phone("bob@x.test", "stray", here)
+	w.phone = []policy.Phone{{Host: here, Gateway: "tag:gw"}, {Host: elsewhere, Gateway: "tag:other"}}
+	w.keys = []policy.SecurityKey{pb.SecurityKey, pa.SecurityKey, far.SecurityKey}
+	w.hw = true
+	w.policy(2)
+	r := w.request(alice, "db:write", "")
+	granted := func() bool { return w.l.State().Granted(alice.Node, "orders", "db:write", "", time.Now()) != nil }
+	decide := func(k *token, yes bool, mut func(*Approval, *Assertion)) error {
+		a := &Approval{ID: NewID(), Request: r.ID, RequestHash: w.l.Get(KRequest, r.ID).Env.Hash(), Approve: yes, Key: k.ID, Created: time.Now(), NotAfter: time.Now().Add(time.Hour)}
+		e, _ := Sign(w.net, KApproval, a)
+		x := k.touch(e.Challenge(w.net))
+		if mut != nil {
+			mut(a, x)
+			e, _ = Sign(w.net, KApproval, a)
+		}
+		e.AddAssertion(k.ID, x)
+		w.put(e)
+		return w.l.Check(e)
+	}
+	moved := *pb
+	moved.rp, moved.org = "approve.evil.test", "https://approve.evil.test"
+	port := *pb
+	port.org += ":8443"
+	for name, f := range map[string]func(){
+		"a phone page of another gateway": func() { decide(far, true, nil) },
+		"a phone not in the policy":       func() { decide(stray, true, nil) },
+		"the requester's own phone":       func() { decide(pa, true, nil) },
+		"a page with another name":        func() { decide(&moved, true, nil) },
+		"a page on another port":          func() { decide(&port, true, nil) },
+		"a touch for a refusal":           func() { decide(pb, false, func(a *Approval, _ *Assertion) { a.Approve = true }) },
+		"a gateway without any touch":     func() { decide(pb, true, func(_ *Approval, x *Assertion) { x.Sig = gw.key.Private().Seed() }) },
+		"a login touch": func() {
+			decide(pb, true, func(a *Approval, x *Assertion) { *x = *pb.touch(PhoneLogin(w.net, []byte("n"))) })
+		},
+	} {
+		f()
+		if granted() {
+			t.Fatal("granted by " + name)
+		}
+	}
+	if decide(stray, true, nil) == nil {
+		t.Error("the server takes statements of an unknown phone")
+	}
+	if err := decide(pb, true, nil); err != nil || !granted() {
+		t.Fatal("a valid approval from the phone is ignored", err)
+	}
+	decide(pb, false, nil)
+	if granted() {
+		t.Fatal("a refusal from the phone must win")
+	}
+
+	r = w.request(alice, "db:write", "")
+	decide(pb, true, nil)
+	stop := func(k *token, agent string) error {
+		e, _ := Sign(w.net, KRevoke, Revocation{ID: NewID(), Kind: "agent", Target: agent, Key: k.ID, At: time.Now()})
+		e.AddAssertion(k.ID, k.touch(e.Challenge(w.net)))
+		w.put(e)
+		return w.l.Check(e)
+	}
+	alive := func() bool { return w.l.State().ByName("bot") != nil }
+	stop(pa, "bot")
+	stop(stray, "bot")
+	if !alive() {
+		t.Fatal("stopped by someone who doesn't own the agent")
+	}
+	if err := stop(pb, "bot"); err != nil || alive() {
+		t.Fatal("the owner's phone can't stop the agent", err)
+	}
+	w.keys = nil
+	w.policy(3)
+	if alive() {
+		t.Fatal("the agent came back when the phone left the policy")
+	}
+	if granted() {
+		t.Fatal("an approval outlives its phone")
+	}
+	w.keys = []policy.SecurityKey{pb.SecurityKey}
+	w.policy(4)
+	if !granted() {
+		t.Fatal("setup")
+	}
+	e, _ := Sign(w.net, KRevoke, Revocation{ID: NewID(), Kind: "user", Target: "bob@x.test", At: time.Now()}, w.admin)
+	w.put(e)
+	if granted() {
+		t.Fatal("the phone of someone who left still approves")
+	}
+	_ = bob
+}

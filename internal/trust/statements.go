@@ -121,7 +121,8 @@ func (n *Node) HasTag(t string) bool {
 
 type Revocation struct {
 	ID     string    `json:"id"`
-	Kind   string    `json:"kind"` // node delegation user agent task approval
+	Kind   string    `json:"kind"`          // node delegation user agent task approval
+	Key    string    `json:"key,omitempty"` // the phone key that signs it
 	Target string    `json:"target"`
 	Reason string    `json:"reason"`
 	At     time.Time `json:"at"`
@@ -176,7 +177,8 @@ type Approval struct {
 	Request     string    `json:"request"`
 	RequestHash string    `json:"request_hash"`
 	Approve     bool      `json:"approve"`
-	Node        string    `json:"node"`
+	Node        string    `json:"node,omitempty"`
+	Key         string    `json:"key,omitempty"` // instead of Node: the phone key that alone signs it
 	Comment     string    `json:"comment,omitempty"`
 	Created     time.Time `json:"created"`
 	NotAfter    time.Time `json:"not_after"`

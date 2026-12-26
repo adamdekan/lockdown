@@ -41,8 +41,8 @@ const drop = (g: string) => edit((d) => { d.groups = Object.fromEntries(Object.e
     <PageHead title="People" text="Groups decide what a person can reach. Changes are collected and take effect when an admin signs them.">
       <UButton color="neutral" variant="subtle" icon="i-lucide-user-plus" @click="group = groups[0] || ''; adding = true">Add person</UButton><UButton v-if="net.admin.present" icon="i-lucide-send" @click="inviting = true">Invite device</UButton>
     </PageHead>
-    <Panel v-if="net.admin.present && offers.length" title="New security keys" text="Ask the person to read you the code from their settings page. Accept the key only if it is the same." class="mb-4">
-      <ul class="divide-y divide-default -my-3"><li v-for="o in offers" :key="o.id" class="py-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm"><UIcon name="i-lucide-usb" class="size-5 text-muted" /><div class="flex-1 min-w-48"><p class="font-medium break-all">{{ o.key.user }}</p><p class="text-muted">{{ o.key.name }}</p></div><KeyCode :of="o.key" /><UButton size="sm" variant="subtle" icon="i-lucide-check" @click="accept(o)">Add to draft</UButton></li></ul>
+    <Panel v-if="net.admin.present && offers.length" title="New security keys" text="Ask the person to read you the code from their settings page, or from the phone. Accept the key only if it is the same." class="mb-4">
+      <ul class="divide-y divide-default -my-3"><li v-for="o in offers" :key="o.id" class="py-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm"><UIcon :name="o.key.phone ? 'i-lucide-smartphone' : 'i-lucide-usb'" class="size-5 text-muted" /><div class="flex-1 min-w-48"><p class="font-medium break-all">{{ o.key.user }}</p><p class="text-muted">{{ o.key.name }}{{ o.key.phone ? ', approves on its own at ' + o.key.phone : '' }}</p></div><KeyCode :of="o.key" /><UButton size="sm" variant="subtle" icon="i-lucide-check" @click="accept(o)">Add to draft</UButton></li></ul>
     </Panel>
     <UTabs v-model="tab" :content="false" size="sm" class="mb-4 w-full sm:w-72" :items="[{ label: 'People', value: 'people', badge: people.length }, { label: 'Groups', value: 'groups', badge: groups.length }]" />
     <Panel v-if="tab === 'people'" flush>
@@ -79,7 +79,7 @@ const drop = (g: string) => edit((d) => { d.groups = Object.fromEntries(Object.e
             <p v-if="!cur.devices.length && !cur.agents.length" class="text-sm text-muted">None.</p>
           </section>
           <section v-if="keysOf(cur.u).length"><h3 class="text-sm font-medium mb-2">Security keys</h3>
-            <div v-for="k in keysOf(cur.u)" :key="k.id" class="flex items-center gap-3 py-1.5 text-sm"><UIcon name="i-lucide-usb" class="size-4 text-muted" /><span class="flex-1 truncate">{{ k.name }}</span><KeyCode :of="k" /><UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-x" :aria-label="'Remove security key ' + k.name" @click="dropKey(k.id)" /></div>
+            <div v-for="k in keysOf(cur.u)" :key="k.id" class="flex items-center gap-3 py-1.5 text-sm"><UIcon :name="k.phone ? 'i-lucide-smartphone' : 'i-lucide-usb'" class="size-4 text-muted" /><span class="flex-1 truncate">{{ k.name }}</span><KeyCode :of="k" /><UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-x" :aria-label="'Remove security key ' + k.name" @click="dropKey(k.id)" /></div>
           </section>
           <PersonAccess :who="cur.u" />
         </div>

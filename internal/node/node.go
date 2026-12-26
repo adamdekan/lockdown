@@ -24,6 +24,7 @@ import (
 	"github.com/adamdekan/lockdown/internal/control"
 	"github.com/adamdekan/lockdown/internal/gateway"
 	"github.com/adamdekan/lockdown/internal/mesh"
+	"github.com/adamdekan/lockdown/internal/phone"
 	"github.com/adamdekan/lockdown/internal/relay"
 	"github.com/adamdekan/lockdown/internal/trust"
 	"golang.org/x/crypto/ssh"
@@ -170,6 +171,9 @@ type Options struct {
 	DNSUpstreams []string
 	Proxy        string // local SOCKS5 and HTTP proxy address
 	Relay        *relay.Server
+	PhoneListen  string // gateways: serve the phone page here, with this certificate
+	PhoneCert    string
+	PhoneKey     string
 	Log          *slog.Logger
 }
 
@@ -183,6 +187,7 @@ type Node struct {
 	Mesh   *mesh.Engine
 	Audit  *audit.Log
 	GW     *gateway.Gateway
+	Phone  *phone.Server
 	Log    *slog.Logger
 
 	mu      sync.Mutex
@@ -250,6 +255,11 @@ func Run(ctx context.Context, opt Options, id *Identity) error {
 		if err := n.GW.Init(); err != nil {
 			return err
 		}
+		if opt.PhoneListen != "" {
+			n.Phone = &phone.Server{Self: id.Node, Identity: n.Age, Ledger: n.Ledger, Audit: n.Audit, Dir: opt.Dir, Log: opt.Log,
+				Put:    func(ctx context.Context, e *trust.Envelope) error { _, err := n.Ctl.Put(ctx, e); return err },
+				Listen: opt.PhoneListen, Cert: opt.PhoneCert, Key: opt.PhoneKey}
+		}
 		if _, err := os.Stat(cache); err == nil {
 			n.GW.LinkedAt(n.lastLink())
 		}
@@ -259,6 +269,9 @@ func Run(ctx context.Context, opt Options, id *Identity) error {
 		n.Mesh.Kick()
 		if n.GW != nil {
 			n.GW.Kick()
+		}
+		if n.Phone != nil {
+			n.Phone.Kick()
 		}
 		if opt.Relay != nil {
 			opt.Relay.Recheck()
@@ -323,6 +336,13 @@ func Run(ctx context.Context, opt Options, id *Identity) error {
 	if n.GW != nil {
 		wg.Go(func() {
 			if err := n.GW.Run(ctx); err != nil {
+				errc <- err
+			}
+		})
+	}
+	if n.Phone != nil {
+		wg.Go(func() {
+			if err := n.Phone.Run(ctx); err != nil {
 				errc <- err
 			}
 		})
