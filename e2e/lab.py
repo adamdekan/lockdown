@@ -324,8 +324,7 @@ def certificate(name, ip, *more):
 
 
 def rdp(name, ip):
-    """A desktop served by FreeRDP: with Network Level Authentication on port
-    3389, and on port 3390 with the older sign-in after TLS, checked by PAM."""
+    """A desktop served by FreeRDP, with Network Level Authentication."""
     d = RUN / name
     conf = d / ".config/freerdp/shadow"
     conf.mkdir(parents=True)
@@ -335,14 +334,86 @@ def rdp(name, ip):
     pw = (RUN / "secret" / name).read_text()
     h = sh("iconv -t UTF-16LE | openssl dgst -provider legacy -provider default -md4 -r", input=pw).stdout.split()[0]
     (d / "sam").write_text(f"operator:::{h}:::\n")
-    sh("useradd -M -s /usr/sbin/nologin lab-desk")
-    sh("chpasswd", input=f"lab-desk:{pw}")
     start(name + "-x", name, ["Xvfb", ":71", "-screen", "0", "1280x800x24", "-noreset", "-nolisten", "tcp"])
     session(name, ":71")
     e = {"DISPLAY": ":71", "HOME": str(d)}
     start(name + "-nla", name, ["freerdp-shadow-cli3", "/port:3389", f"/bind-address:{ip}", "/sec:nla", f"/sam-file:{d}/sam"], env=e)
-    start(name + "-tls", name, ["freerdp-shadow-cli3", "/port:3390", f"/bind-address:{ip}", "/sec:tls", "-sec-nla"], env=e)
+    xrdp(name, ip, pw)
     return pin
+
+
+def xrdp(name, ip, pw):
+    """xrdp on port 3390: the older sign-in after TLS, checked by PAM, a new
+    desktop for each user, with clipboard and drives."""
+    d = RUN / "xrdp"
+    d.mkdir()
+    c = RUN / "secret" / name
+    sh("useradd -m -s /bin/sh lab-desk")
+    sh("chpasswd", input=f"lab-desk:{pw}")
+    wm = d / "wm.sh"
+    wm.write_text("""#!/bin/sh
+xsetroot -solid '#3d2f5b'
+icewm &
+exec xterm -geometry 84x18+70+70 -fa 'DejaVu Sans Mono' -fs 11 -title Console -e env PS1='old$ ' sh
+""")
+    wm.chmod(0o755)
+    (d / "sesman.ini").write_text(f"""[Globals]
+ListenAddress=127.0.0.1
+ListenPort=3350
+EnableUserWindowManager=false
+DefaultWindowManager={wm}
+[Security]
+AllowRootLogin=false
+MaxLoginRetry=4
+[Sessions]
+X11DisplayOffset=40
+MaxSessions=5
+KillDisconnected=false
+[Logging]
+LogFile={d}/sesman.log
+LogLevel=INFO
+EnableSyslog=false
+[Xvnc]
+param=Xvnc
+param=-bs
+param=-nolisten
+param=tcp
+param=-localhost
+param=-dpi
+param=96
+[Chansrv]
+FuseMountName=drives
+""")
+    (d / "xrdp.ini").write_text(f"""[Globals]
+ini_version=1
+fork=true
+port=tcp://{ip}:3390
+tcp_nodelay=true
+security_layer=tls
+certificate={c}.crt
+key_file={c}.key
+ssl_protocols=TLSv1.2, TLSv1.3
+autorun=Xvnc
+allow_channels=true
+max_bpp=32
+use_fastpath=both
+[Logging]
+LogFile={d}/xrdp.log
+LogLevel=INFO
+EnableSyslog=false
+[Channels]
+rdpdr=true
+cliprdr=true
+[Xvnc]
+name=Xvnc
+lib=libvnc.so
+username=ask
+password=ask
+ip=127.0.0.1
+port=-1
+""")
+    start("sesman", name, ["xrdp-sesman", "--nodaemon", "--config", d / "sesman.ini"])
+    start("xrdp", name, ["xrdp", "--nodaemon", "--config", d / "xrdp.ini"])
 
 
 def vnc(name, ip):
@@ -528,8 +599,8 @@ cedar: |
   @id("bot-cluster-read") permit (principal == Agent::"triage-bot", action == Action::"k8s:read", resource == Resource::"cluster")
   when {{ context.task && context.namespace == "shop" }};
   @id("sre-office") permit (principal in Group::"sre", action in [Action::"desktop:view", Action::"desktop:control"], resource == Resource::"office-pc");
-  @id("leads-office-clipboard") permit (principal in Group::"leads", action == Action::"desktop:clipboard", resource == Resource::"office-pc");
-  @id("sre-old-pc") permit (principal in Group::"sre", action in Action::"desktop", resource == Resource::"old-pc");
+  @id("sre-old-pc") permit (principal in Group::"sre", action in [Action::"desktop:view", Action::"desktop:control"], resource == Resource::"old-pc");
+  @id("leads-old-pc") permit (principal in Group::"leads", action in Action::"desktop", resource == Resource::"old-pc");
   @id("sre-ops-watch") permit (principal in Group::"sre", action == Action::"desktop:view", resource == Resource::"ops-desk");
   @id("sre-ops-control") permit (principal in Group::"sre", action == Action::"desktop:control", resource == Resource::"ops-desk")
   when {{ context.approved }};
@@ -689,6 +760,7 @@ def down():
     for n in ["inet"] + list(INET) + list(SITES) + [h for s in SITES.values() for h in s[2]]:
         sh(f"ip netns del {n}", check=False)
         shutil.rmtree(f"/etc/netns/{n}", ignore_errors=True)
+    sh("pkill -KILL -u lab-desk", check=False)
     for u in ("lab-deploy", "lab-legacy", "lab-desk"):
         sh(f"userdel -r {u}", check=False)
     shutil.rmtree(RUN, ignore_errors=True)

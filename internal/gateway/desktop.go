@@ -72,6 +72,9 @@ func (d *desk) may(action string) bool {
 	if action == d.s.Access.Action {
 		return true // the session ends when this is withdrawn
 	}
+	if d.s.Access.Action == "desktop:view" {
+		return false // whoever came to watch does only that
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	p, seen := d.perms[action]
@@ -90,6 +93,17 @@ func (d *desk) may(action string) bool {
 		d.s.Note(strings.TrimPrefix(action, "desktop:"), map[bool]string{true: "allowed", false: "not allowed"}[p.ok])
 	}
 	return p.ok
+}
+
+// guard keeps a fault in one direction of one session from reaching others.
+func (d *desk) guard(res chan<- string, f func() string) {
+	defer func() {
+		if p := recover(); p != nil {
+			d.g.Log.Error("desktop session", "resource", d.s.Access.Resource, "panic", p)
+			res <- "the gateway couldn't follow the session"
+		}
+	}()
+	res <- f()
 }
 
 // screen records what the server sent.

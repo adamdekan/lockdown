@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import os
+import pathlib
 import re
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ from lab import BIN, NODES, PASS, RUN, ld, sh, start, status, stop, wait
 NODE = shutil.which("node")
 RESULTS = []
 T0 = time.time()
+GWPORT = 8200
 
 
 def section(t):
@@ -308,6 +310,119 @@ def kube_checks(ag):
     u = sh(["curl", "-sk", "-H", f"Authorization: Bearer {tok}", "https://10.10.0.16:6443/api/v1/namespaces/shop/pods"], ns="gw1").stdout
     v = sh(["curl", "-sk", "-H", f"Authorization: Bearer {tok}", "-H", "Impersonate-User: x", "-H", "Impersonate-Group: system:masters", "https://10.10.0.16:6443/api/v1/nodes"], ns="gw1").stdout
     check("the gateway's own token reads nothing and can't become cluster admin", '"code": 403' in u and '"code": 403' in v, json.loads(v)["message"])
+
+
+class Client:
+    """A native desktop client on somebody's own screen."""
+
+    def __init__(self, who, typ, res, *args):
+        self.who, self.d = who, {"alice": ":81", "bob": ":82"}[who]
+        if who + "-screen" not in lab.pids():
+            start(who + "-screen", who, ["Xvfb", self.d, "-screen", "0", "1300x900x24", "-noreset", "-nolisten", "tcp"])
+            wait("screen", pathlib.Path(f"/tmp/.X11-unix/X{self.d[1:]}").exists)
+        self.name = f"{who}-{typ}"
+        self.log = RUN / "log" / f"{self.name}.log"
+        self.log.unlink(missing_ok=True)
+        start(self.name, who, [lab.BIN, typ, "--dir", RUN / "node" / who, res, *args], env={"DISPLAY": self.d, "HOME": str(RUN / who)})
+
+    def x(self, *a, **kw):
+        return sh(list(a), ns=self.who, env={**os.environ, "DISPLAY": self.d}, check=False, timeout=10, **kw)
+
+    def colours(self):
+        """How many different pixels the client shows, one in 50 looked at."""
+        r = subprocess.run(["ip", "netns", "exec", self.who, "xwd", "-root", "-silent", "-display", self.d], capture_output=True).stdout[-1300 * 900 * 4:]
+        return len({r[i:i + 3] for i in range(0, len(r), 200)})
+
+    def ready(self):
+        wait(f"picture of {self.name}", lambda: self.colours() > 5, 12)
+        return self
+
+    def type(self, text):
+        self.x("xdotool", "mousemove", "300", "250", "click", "1")
+        self.x("sh", "-c", "xdotool windowfocus $(xdotool search --onlyvisible --name . | tail -1)")  # there is no window manager
+        time.sleep(0.3)
+        self.x("xdotool", "type", "--delay", "25", text)
+        self.x("xdotool", "key", "Return")
+
+    def text(self):
+        return self.log.read_text()
+
+    def close(self):
+        stop(self.name)
+
+
+def desktop_checks(ag):
+    section("Remote desktops: RDP and VNC with ordinary clients, the gateway signs in")
+    (RUN / "alice").mkdir(exist_ok=True)
+    (RUN / "bob").mkdir(exist_ok=True)
+    office, old, ops = RUN / "office", pathlib.Path("/home/lab-desk"), RUN / "ops"
+    c = Client("alice", "rdp", "office-pc").ready()
+    c.type("cd; touch from-Alice")
+    check("RDP with Network Level Authentication: alice works on the desktop and never sees the password", wait("the file", (office / "from-Alice").exists, 6))
+    for g in ("gw1", "gw2"):
+        api = f"http://{g}.acme.internal:{GWPORT}/v1/session"
+        for x in json.loads(sh(["curl", "-s", "--noproxy", "*", api + "s"], ns="bob").stdout) or []:
+            if x["resource"] == "office-pc":
+                sh(["curl", "-s", "--noproxy", "*", api + "/end", "-d", json.dumps({"id": x["id"], "reason": "test"})], ns="bob")
+    ended = wait("client gone", lambda: c.colours() < 3, 8)
+    check("a lead ends the session, the picture is gone at once", ended)
+    c.close()
+    c = Client("alice", "rdp", "office-pc", "--view").ready()
+    c.type("touch watched")
+    time.sleep(1)
+    check("with --view the gateway drops mouse and keyboard", not (office / "watched").exists() and c.colours() > 5)
+    c.close()
+
+    c = Client("bob", "rdp", "old-pc", "--", f"/drive:mine,{RUN}/bob", "+clipboard").ready()
+    (RUN / "bob/from-bob.txt").write_text("a synthetic file")
+    c.x("sh", "-c", "printf clip-from-bob | xclip -selection clipboard -i >/dev/null 2>&1")
+    c.type("cd; id -un > who; xclip -selection clipboard -o > clip; cat thinclient_drives/mine/from-bob.txt > file")
+    check("the older sign-in after TLS: the gateway puts the account in, PAM accepts it", wait("who", lambda: (old / "who").read_text().strip() == "lab-desk", 8))
+    check("bob may use the clipboard", wait("clipboard", lambda: (old / "clip").read_text() == "clip-from-bob", 5))
+    check("bob may share a folder", wait("drive", lambda: (old / "file").read_text() == "a synthetic file", 5))
+    c.close()
+    for f in ("clip", "file", "who"):
+        (old / f).unlink(missing_ok=True)
+    (RUN / "alice/secret-plan.txt").write_text("a synthetic file")
+    c = Client("alice", "rdp", "old-pc", "--", f"/drive:mine,{RUN}/alice", "+clipboard").ready()
+    c.x("sh", "-c", "printf clip-from-alice | xclip -selection clipboard -i >/dev/null 2>&1")
+    c.type("cd; timeout 2 xclip -selection clipboard -o > clip; ls thinclient_drives > file; id -un > who")
+    wait("who", (old / "who").exists, 8)
+    check("alice may not: neither clipboard nor folder reach the server", "alice" not in (old / "clip").read_text() and "mine" not in (old / "file").read_text(), (old / "clip").read_text())
+    c.close()
+
+    c = Client("alice", "vnc", "ops-desk", "--view").ready()
+    c.type("touch watched")
+    time.sleep(1)
+    check("VNC over checked TLS: alice may watch, input is dropped", not (ops / "watched").exists())
+    c.close()
+    c = Client("alice", "vnc", "ops-desk")
+    q = wait("refusal", lambda: next((r["id"] for r in json.loads(cli("bob", "requests", "--json").stdout) if r["resource"] == "ops-desk" and r["action"] == "desktop:control"), None), 8)
+    c.close()
+    approve("bob", q)
+    time.sleep(0.5)
+    c = Client("alice", "vnc", "ops-desk").ready()
+    c.type("cd; touch from-alice")
+    check("control needs approval, after that it works", wait("the file", (ops / "from-alice").exists, 6))
+    c.close()
+    pol = (RUN / "policy.yaml").read_text()
+    pin = next(l.split()[-1] for l in pol.splitlines() if "host_key: sha256:" in l)
+    (RUN / "policy.bad.yaml").write_text(pol.replace(pin, "sha256:" + "0" * 64))
+    lab.admin("policy", "apply", RUN / "policy.bad.yaml")
+    time.sleep(1)
+    c = Client("alice", "rdp", "office-pc")
+    said = wait("refusal", lambda: "refused the gateway" in c.text() and c.text(), 10)
+    c.close()
+    check("a server with another certificate gets no password", "shows the certificate" in "".join((RUN / f"log/{g}.log").read_text() for g in ("gw1", "gw2")), said)
+    lab.admin("policy", "apply", RUN / "policy.yaml")
+    hello = b"\x03\x00\x00\x29\x24\xe0\x00\x00\x00\x00\x00Cookie: lockdown=view\r\n\x01\x00\x08\x00\x01\x00\x00\x00"
+    hello = hello[:3] + bytes([len(hello), len(hello) - 5]) + hello[5:]
+    p = subprocess.Popen(["ip", "netns", "exec", "agent", BIN, "nc", "--dir", RUN / "node/agent", "office-pc", "3389"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    p.stdin.write(hello)
+    p.stdin.flush()
+    said = os.read(p.stdout.fileno(), 400).decode(errors="replace")
+    p.kill()
+    check("an agent without a rule gets no desktop", "denied by policy" in said, said)
 
 
 def tool_checks():
@@ -653,7 +768,7 @@ def admin_checks():
     ld("admin", "resign", *a2)
     lab.admin("authority", "--threshold", "2")
     ep = status("gw1")["Policy"]
-    r = lab.admin("policy", "apply", RUN / "policy.yaml")
+    r = lab.lab.admin("policy", "apply", RUN / "policy.yaml")
     new = int(re.search(r"policy (\d+) proposed", r.stdout).group(1))
     time.sleep(1.5)
     check("with two admins required, one signature changes nothing", status("gw1")["Policy"] != new, r.stdout)
@@ -686,6 +801,7 @@ def main():
         rotation_checks()
         mysql_checks(ag)
         kube_checks(ag)
+        desktop_checks(ag)
         if "--skip-failures" not in sys.argv:
             failure_checks()
             audit_checks()

@@ -47,7 +47,7 @@ const modes = computed(() => [...(can('desktop:control') ? [{ label: 'Control', 
 </script>
 
 <template>
-  <div ref="frame" class="rounded-lg ring ring-default bg-default overflow-hidden flex flex-col min-h-80 h-[calc(100dvh-15rem)]">
+  <div ref="frame" class="rounded-lg ring ring-default bg-default overflow-hidden flex flex-col min-h-80 h-[55dvh] sm:h-[calc(100dvh-15rem)]">
     <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-default">
       <UTabs v-if="modes.length > 1" v-model="mode" :items="modes" size="xs" :content="false" aria-label="Mode" @update:model-value="nextTick(connect)" />
       <span class="text-sm text-muted flex items-center gap-2 flex-1 min-w-32"><i class="size-2 rounded-full shrink-0" :class="{ 'bg-success': state === 'open', 'bg-warning animate-pulse': state === 'connecting', 'bg-accented': state === 'closed' }" /><span role="status">{{ state === 'open' ? 'Connected, recorded' : state === 'connecting' ? 'Connecting…' : 'Not connected' }}</span></span>
@@ -56,11 +56,11 @@ const modes = computed(() => [...(can('desktop:control') ? [{ label: 'Control', 
           <UButton size="sm" color="neutral" variant="subtle" icon="i-lucide-keyboard" class="sm:hidden" aria-label="Keyboard" @click="typing?.focus()" />
           <UDropdownMenu :items="combos.map(([k, label]) => ({ label, onSelect: () => link?.press(k) }))"><UButton size="sm" color="neutral" variant="subtle" icon="i-lucide-command" trailing-icon="i-lucide-chevron-down">Keys</UButton></UDropdownMenu>
         </template>
-        <UPopover v-if="can('desktop:clipboard')">
+        <UPopover v-if="mode === 'control' && can('desktop:clipboard')">
           <UButton size="sm" color="neutral" variant="subtle" icon="i-lucide-clipboard">Clipboard</UButton>
           <template #content>
             <div class="p-4 w-80 max-w-[90vw] space-y-4">
-              <div v-if="mode === 'control'" class="space-y-2"><label class="text-sm font-medium" for="clip-in">Send text to the desktop</label><UTextarea id="clip-in" v-model="mine" :rows="3" class="w-full" /><UButton size="sm" :disabled="!mine" @click="link?.paste(mine)">Send</UButton></div>
+              <div class="space-y-2"><label class="text-sm font-medium" for="clip-in">Send text to the desktop</label><UTextarea id="clip-in" v-model="mine" :rows="3" class="w-full" /><UButton size="sm" :disabled="!mine" @click="link?.paste(mine)">Send</UButton></div>
               <div class="space-y-2"><p class="text-sm font-medium">Copied on the desktop</p><pre v-if="theirs" class="mono text-xs whitespace-pre-wrap break-words bg-muted rounded-md p-2 max-h-40 overflow-y-auto">{{ theirs }}</pre><p v-else class="text-sm text-muted">Nothing yet. Text you copy there shows up here.</p><UButton v-if="theirs" size="sm" color="neutral" variant="subtle" icon="i-lucide-copy" @click="copy(theirs)">Copy here</UButton></div>
             </div>
           </template>

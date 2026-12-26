@@ -301,33 +301,26 @@ func (r *rdpRelay) allowed(channel string) bool {
 
 func (r *rdpRelay) run() string {
 	res := make(chan string, 2)
-	pump := func(dst net.Conn, src net.Conn, check func([]byte) ([]byte, error), side string) {
+	pump := func(dst net.Conn, src net.Conn, check func([]byte) ([]byte, error), end string) string {
 		br := bufio.NewReaderSize(src, 64<<10)
 		for {
 			b, err := readRDP(br)
 			if err != nil {
-				if side == "server" {
-					res <- "the desktop server ended the session"
-				} else {
-					res <- "closed"
-				}
-				return
+				return end
 			}
 			if b, err = check(b); err != nil {
-				res <- err.Error()
-				return
+				return err.Error()
 			}
 			if b == nil {
 				continue
 			}
 			if _, err := dst.Write(b); err != nil {
-				res <- "closed"
-				return
+				return "closed"
 			}
 		}
 	}
-	go pump(r.up, r.cl, r.fromClient, "client")
-	go pump(r.cl, r.up, r.fromServer, "server")
+	go r.d.guard(res, func() string { return pump(r.up, r.cl, r.fromClient, "closed") })
+	go r.d.guard(res, func() string { return pump(r.cl, r.up, r.fromServer, "the desktop server ended the session") })
 	return <-res
 }
 

@@ -351,21 +351,18 @@ func (r *vncRelay) run() string {
 		return "closed"
 	}
 	res := make(chan string, 2)
-	go func() {
-		err := r.fromClient()
-		if errors.Is(err, errVNC) || errors.Is(err, errPixels) {
-			res <- err.Error()
-			return
+	go r.d.guard(res, func() string {
+		if err := r.fromClient(); errors.Is(err, errVNC) || errors.Is(err, errPixels) {
+			return err.Error()
 		}
-		res <- "closed"
-	}()
-	go func() {
+		return "closed"
+	})
+	go r.d.guard(res, func() string {
 		if err := r.fromServer(); errors.Is(err, errVNC) {
-			res <- err.Error()
-			return
+			return err.Error()
 		}
-		res <- "the desktop server ended the session"
-	}()
+		return "the desktop server ended the session"
+	})
 	return <-res
 }
 
@@ -421,8 +418,8 @@ func (r *vncRelay) fromClient() error {
 			out := b[:4:4]
 			for i := range n {
 				e := int32(binary.BigEndian.Uint32(b[4+4*i:]))
-				// Photos inside Tight are JPEG, whose colours a replay can't swap.
-				if slices.Contains(vncEncodings, e) && !(sw && e == 21) || !sw && e >= -32 && e <= -23 || e >= -256 && e <= -247 {
+				// Tight and JPEG have an order of their own, which a replay must not swap.
+				if slices.Contains(vncEncodings, e) && !(sw && (e == 7 || e == 21)) || !sw && e >= -32 && e <= -23 || e >= -256 && e <= -247 {
 					out = binary.BigEndian.AppendUint32(out, uint32(e))
 				}
 			}
@@ -445,7 +442,7 @@ func (r *vncRelay) fromClient() error {
 				return errVNC
 			}
 			err = take(int(n))
-			pass = r.d.may("desktop:clipboard") && r.d.may("desktop:control")
+			pass = r.d.may("desktop:clipboard")
 		case 150:
 			err = take(9)
 		case 248:

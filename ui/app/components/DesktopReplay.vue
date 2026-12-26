@@ -58,7 +58,7 @@ const t = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).pad
   <div>
     <svg v-if="swapped" class="absolute size-0" aria-hidden="true"><filter id="swap" color-interpolation-filters="sRGB"><feColorMatrix values="0 0 1 0 0  0 1 0 0 0  1 0 0 0 0  0 0 0 1 0" /></filter></svg>
     <p v-if="error" role="alert" class="p-6 text-sm text-error">{{ error }}</p>
-    <div v-else class="bg-[#0d0f14] h-[min(34rem,60dvh)] relative"><div ref="box" class="absolute inset-0 flex items-center justify-center pointer-events-none" :style="swapped ? 'filter:url(#swap)' : ''" /></div>
+    <div v-else class="bg-[#0d0f14] h-64 sm:h-[min(34rem,60dvh)] relative"><div ref="box" class="absolute inset-0 flex items-center justify-center pointer-events-none" :style="swapped ? 'filter:url(#swap)' : ''" /></div>
     <div v-if="!live && !error" class="flex items-center gap-3 px-4 py-3 border-t border-default">
       <UButton :icon="playing ? 'i-lucide-pause' : 'i-lucide-play'" color="neutral" variant="subtle" :aria-label="playing ? 'Pause' : 'Play'" @click="toggle" />
       <input type="range" class="flex-1 accent-primary min-w-0" min="0" :max="end" step="any" :value="pos" aria-label="Position" @change="playing = false; seek(Number(($event.target as HTMLInputElement).value))">

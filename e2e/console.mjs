@@ -149,6 +149,10 @@ await check("only watching: the gateway drops mouse and keyboard", async () => {
   await alice.getByText("Connected, recorded").waitFor();
   await until("a picture", async () => await colours(alice) > 5);
   must(await btn(alice, "Keys").count() === 0, "keys are offered while watching");
+  await click(alice, 0.3, 0.3);
+  await alice.keyboard.type("cd; touch watched\n", { delay: 15 });
+  await alice.waitForTimeout(700);
+  must(!existsSync(`${RUN}/office/watched`), "input went through");
   await btn(alice, "Disconnect").click();
   await alice.getByText("Not connected").waitFor();
 });
@@ -585,7 +589,7 @@ await check("a policy with one signature waits, the other admin signs it, then i
 });
 
 // Every page, for both people, at both sizes and in both colour schemes.
-const pages = ["/", "/access", "/requests", "/sessions", "/agents", "/agents/triage-bot", "/devices", "/people", "/resources", "/resources/orders-db", "/connect/orders-db", "/connect/cluster", "/vault", "/network", "/policy", "/policy?tab=text", "/policy?tab=tests", "/policy?tab=history", "/review", "/audit", "/settings", "/settings/network", "/settings/admins", "/settings/invitations"];
+const pages = ["/", "/access", "/requests", "/sessions", "/agents", "/agents/triage-bot", "/devices", "/people", "/resources", "/resources/orders-db", "/connect/orders-db", "/connect/cluster", "/connect/office-pc", "/vault", "/network", "/policy", "/policy?tab=text", "/policy?tab=tests", "/policy?tab=history", "/review", "/audit", "/settings", "/settings/network", "/settings/admins", "/settings/invitations"];
 for (const [size, w, h] of [["desktop", 1440, 900], ["phone", 390, 844]]) for (const scheme of ["light", "dark"]) await check(`all ${pages.length} pages at ${size} size, ${scheme}: nothing sticks out, no accessibility violation`, async () => {
   const bad = [];
   for (const [p, who] of size === "phone" ? [[bob, "bob"], [alice, "alice"]] : [[bob, "bob"]]) {
