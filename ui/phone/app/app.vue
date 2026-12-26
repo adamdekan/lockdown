@@ -19,7 +19,7 @@ async function leave() { await call('logout', {}).catch(() => {}); await load() 
 </script>
 
 <template>
-  <UApp :toaster="{ position: 'top-center', duration: 3000 }">
+  <UApp :toaster="{ position: 'bottom-center', duration: 2500, max: 1, progress: false, ui: { viewport: 'bottom-[calc(5rem+env(safe-area-inset-bottom))]' } }">
     <AddPhone v-if="ticket" :ticket="ticket" @done="ticket = ''; load()" />
     <SignIn v-else-if="out" />
     <div v-else-if="!state" class="h-full grid place-items-center p-8 text-center"><p v-if="failure" role="alert" class="text-muted">{{ failure }}</p><UIcon v-else name="i-lucide-loader-circle" class="size-6 animate-spin text-muted" /></div>

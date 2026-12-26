@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lockdown
+Comment=Access to servers, databases and applications
+Exec=/usr/bin/lockdown-app
+Icon=lockdown
+Terminal=false
+Categories=Network;Security;
+StartupNotify=false

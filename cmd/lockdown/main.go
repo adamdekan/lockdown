@@ -60,11 +60,16 @@ func init() {
 		"audit":      {"audit verify|tail", "check and read the audit log", cmdAudit},
 		"replay":     {"replay SESSION --identity FILE", "decrypt a session recording", cmdReplay},
 		"console":    {"console", "open the local web console", cmdConsole},
+		"app":        {"app", "run the node and the console for one person, without a terminal", cmdApp},
 		"version":    {"version", "print the version", func(context.Context, []string) error { fmt.Println(mesh.Version); return nil }},
 	}
 }
 
 func main() {
+	// The icon on a desktop starts the program under this name.
+	if n := strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe"); n == "lockdown-app" {
+		os.Args = append([]string{os.Args[0], "app"}, os.Args[1:]...)
+	}
 	if len(os.Args) < 2 || os.Args[1] == "help" || os.Args[1] == "-h" || os.Args[1] == "--help" {
 		names := make([]string, 0, len(commands))
 		for n := range commands {

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Join, Lockdown</title>
+<link rel="icon" href="/icon.svg">
+<style>
+:root { --page: #f6f7f9; --card: #fff; --text: #18181b; --muted: #5b5b66; --line: #d4d4dc; --accent: #1f4bff; --on: #fff; --bad: #b91c1c }
+@media (prefers-color-scheme: dark) { :root { --page: #0b0b0e; --card: #141418; --text: #f4f4f5; --muted: #a1a1aa; --line: #3a3a44; --accent: #6d8bff; --on: #0b0b0e; --bad: #fca5a5 } }
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--page); color: var(--text); font: 15px/1.5 Inter, system-ui, sans-serif }
+main { width: 100%; max-width: 440px }
+img { width: 48px; height: 48px; display: block }
+h1 { font-size: 24px; line-height: 1.25; margin: 20px 0 6px }
+p { margin: 0; color: var(--muted) }
+form { margin-top: 24px; padding: 24px; display: grid; gap: 18px; background: var(--card); border: 1px solid var(--line); border-radius: 14px }
+label { display: grid; gap: 6px; font-weight: 500 }
+small { font-weight: 400; font-size: 13px; color: var(--muted) }
+input, textarea { font: inherit; font-weight: 400; color: inherit; background: var(--page); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; width: 100% }
+textarea { font: 13px/1.45 ui-monospace, monospace; height: 84px; resize: vertical; word-break: break-all }
+button { font: inherit; font-weight: 600; color: var(--on); background: var(--accent); border: 0; border-radius: 8px; padding: 11px; cursor: pointer }
+button:disabled { opacity: .6; cursor: default }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+#error { color: var(--bad) }
+#error:empty { display: none }
+</style>
+</head>
+<body>
+<main>
+<img src="/icon.svg" alt="">
+<h1>Add this computer</h1>
+<p>Your admin has sent you a join token. It works once.</p>
+<form>
+<label>Join token<textarea name="token" required autocomplete="off" spellcheck="false"></textarea></label>
+<label>Name of this computer<small>Leave it empty for the name in the token.</small><input name="name" maxlength="63" autocomplete="off" pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="Small letters, digits and hyphens"></label>
+<label>Passphrase for approvals<small>12 characters or more. It never leaves this computer, and nobody can reset it.</small><input name="passphrase" type="password" minlength="12" required autocomplete="new-password"></label>
+<label>Repeat the passphrase<input name="again" type="password" required autocomplete="new-password"></label>
+<p id="error" role="alert"></p>
+<button>Join</button>
+</form>
+</main>
+<script>
+const form = document.querySelector('form'), error = document.getElementById('error'), button = document.querySelector('button')
+form.addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const f = new FormData(form)
+  error.textContent = ''
+  if (f.get('passphrase') !== f.get('again')) { error.textContent = 'The passphrases differ.'; form.again.focus(); return }
+  button.disabled = true
+  button.textContent = 'Joining…'
+  try {
+    const r = await fetch('/join', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + location.hash.slice(1) },
+      body: JSON.stringify({ token: f.get('token'), name: f.get('name'), passphrase: f.get('passphrase') }) })
+    const j = await r.json()
+    if (!r.ok) throw new Error(j.error)
+    // The console takes over under the same address.
+    setTimeout(() => location.reload(), 1200)
+  } catch (x) {
+    error.textContent = x.message
+    button.disabled = false
+    button.textContent = 'Join'
+  }
+})
+</script>
+</body>
+</html>

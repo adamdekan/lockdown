@@ -4,7 +4,7 @@
 //
 // usage: console.mjs URL_BOB URL_ALICE SHOTS_DIR
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(process.env.PLAYWRIGHT || "/opt/node-tools/node_modules/playwright/");
@@ -568,6 +568,7 @@ await check("a refusal from the phone counts as well", async () => {
   must(!bot("http://tickets/tickets").includes("backups"), "it ran");
 });
 await check("the phone pages have no accessibility violation, light and dark", async () => {
+  await phone.waitForTimeout(3500); // the note about the last decision goes away
   for (const scheme of ["light", "dark"]) for (const tab of ["Requests", "AI agents"]) {
     await phone.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
     await phone.getByRole("navigation").getByRole("button", { name: tab }).click();
@@ -860,6 +861,60 @@ for (const [size, w, h] of [["desktop", 1440, 900], ["phone", 390, 844]]) for (c
   if (bad.length && process.env.VERBOSE) console.error([...new Set(bad)].join("\n"));
   must(!bad.length, `${bad.length} problems, first: ${bad[0]}`);
 });
+// The program that the desktop icon starts, for a person without a terminal and
+// without rights on the computer. A small script stands in for xdg-open.
+const home = execFileSync("mktemp", ["-d", "/tmp/lockdown-app-XXXX"], { encoding: "utf8" }).trim(), state = home + "/.config/lockdown";
+mkdirSync(home + "/bin");
+writeFileSync(home + "/bin/xdg-open", `#!/bin/sh\necho "$1" >> ${home}/opened\n`);
+chmodSync(home + "/bin/xdg-open", 0o755);
+execFileSync("chown", ["-R", "65534:65534", home]);
+const asUser = ["netns", "exec", "alice", "setpriv", "--reuid", "65534", "--regid", "65534", "--clear-groups", "env", "-i", `HOME=${home}`, `PATH=${home}/bin:/usr/bin:/bin`, BIN, "app"];
+let icon, appPage;
+const token = (...a) => execFileSync("ip", ["netns", "exec", "bob", BIN, "admin", "invite", ...a, "--admin-dir", RUN + "/net/admin", "--passphrase-file", RUN + "/secret/pass"], { encoding: "utf8" }).trim();
+await check("a person joins from the desktop icon, without a terminal and without root", async () => {
+  icon = spawn("ip", asUser, { stdio: "ignore" });
+  const file = await until("page file", () => existsSync(home + "/opened") && readFileSync(home + "/opened", "utf8").trim());
+  must(file === state + "/open.html" && (statSync(file).mode & 0o777) === 0o600, "others can read the link");
+  const link = readFileSync(file, "utf8").match(/http:[^"]+/)[0];
+  appPage = await alice.context().newPage();
+  await appPage.goto("file://" + file);
+  await appPage.getByRole("heading", { name: "Add this computer" }).waitFor();
+  await appPage.evaluate(axe);
+  const v = (await appPage.evaluate(() => window.axe.run(document, { runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] }))).violations;
+  must(!v.length, v.map(x => x.id).join());
+  await appPage.screenshot({ path: `${shots}/app-join.png` });
+  const fill = async (t, again = pass) => {
+    await appPage.getByLabel("Join token").fill(t);
+    await appPage.getByLabel("Name of this computer").fill("alice-laptop");
+    await appPage.getByLabel("Passphrase for approvals").fill(pass);
+    await appPage.getByLabel("Repeat the passphrase").fill(again);
+    await btn(appPage, "Join").click();
+  };
+  await fill("x", "something else");
+  await appPage.getByText("The passphrases differ.").waitFor();
+  await fill("nonsense");
+  await appPage.getByText("not a complete join token").waitFor();
+  await fill(token("--kind", "agent", "--name", "other-bot", "--user", "alice@acme.test"));
+  await appPage.getByText("not for a person's computer").waitFor();
+  must(ns("alice", "curl", "-s", "-X", "POST", "-d", "{}", new URL("/join", link).href).includes("open Lockdown"), "joins without the link");
+  await fill(token("--user", "alice@acme.test"));
+  await appPage.getByRole("heading", { name: "Overview" }).waitFor({ timeout: 15000 });
+});
+await check("the app reaches the network, and a second click opens the same page", async () => {
+  await appPage.goto(new URL("/access", appPage.url()).href);
+  await appPage.getByText("orders-db").first().waitFor();
+  const before = readFileSync(home + "/opened", "utf8");
+  execFileSync("ip", asUser, { timeout: 5000 });
+  must(readFileSync(home + "/opened", "utf8") === before + state + "/open.html\n", "not the same page");
+  icon.kill();
+  await until("clean end", () => !existsSync(state + "/open.html"));
+  icon = spawn("ip", [...asUser, "--background"], { stdio: "ignore" });
+  const link = (await until("again", () => existsSync(state + "/open.html") && readFileSync(state + "/open.html", "utf8"))).match(/http:[^"]+/)[0];
+  await appPage.goto(link);
+  await appPage.getByRole("heading", { name: "Overview" }).waitFor();
+  must(readFileSync(home + "/opened", "utf8").split("\n").length === 3, "the background start opened a page");
+});
+icon?.kill();
 await check("the browser reported no error, no blocked script and no request to another host", async () => { if (noise.length) console.log(noise.join("\n")); must(!noise.length, `${noise.length}, first: ${noise[0]}`); });
 joined?.kill();
 await bob.context().browser().close();
