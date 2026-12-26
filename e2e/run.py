@@ -308,8 +308,10 @@ def kube_checks(ag):
     check("the agent reads its namespace, deletes nothing and sees no other one", pod in r["body"] and x["status"] == y["status"] == 403, x["body"])
     tok = (RUN / "secret/k8s-token").read_text()
     u = sh(["curl", "-sk", "-H", f"Authorization: Bearer {tok}", "https://10.10.0.16:6443/api/v1/namespaces/shop/pods"], ns="gw1").stdout
-    v = sh(["curl", "-sk", "-H", f"Authorization: Bearer {tok}", "-H", "Impersonate-User: x", "-H", "Impersonate-Group: system:masters", "https://10.10.0.16:6443/api/v1/nodes"], ns="gw1").stdout
+    v = sh(["curl", "-sk", "-H", f"Authorization: Bearer {tok}", "-H", "Impersonate-User: lockdown:caller", "-H", "Impersonate-Group: system:masters", "https://10.10.0.16:6443/api/v1/nodes"], ns="gw1").stdout
     check("the gateway's own token reads nothing and can't become cluster admin", '"code": 403' in u and '"code": 403' in v, json.loads(v)["message"])
+    v = sh(["curl", "-sk", "-H", f"Authorization: Bearer {tok}", "-H", "Impersonate-User: system:kube-controller-manager", "https://10.10.0.16:6443/api/v1/secrets"], ns="gw1").stdout
+    check("nor one of the cluster's own components", '"code": 403' in v, json.loads(v).get("message", "it read every secret"))
 
 
 class Client:
@@ -349,6 +351,37 @@ class Client:
 
     def close(self):
         stop(self.name)
+
+
+def hardening_checks(ag):
+    section("Ways around the gateway that the security audit found")
+    evil = ["-H", "Host: evil.test", "-H", "Origin: http://evil.test"]
+    r = http("alice", "/tickets", "-H", "Origin: http://evil.test")
+    x = http("alice", "/tickets", "-H", "Host: evil.test")
+    check("a web page elsewhere can't use a person's access, also not under its own name", "disk" not in r.stdout + x.stdout, r.stdout + x.stdout)
+    r = sh(["curl", "-s", "--noproxy", "*", "-m", "8", *evil, "-d", '{"name":"tickets-token"}', f"http://gw1.acme.internal:{GWPORT}/v1/secret/reveal"], ns="bob", check=False)
+    check("nor reveal a secret from the vault", (RUN / "secret/tickets-token").read_text() not in r.stdout and r.stdout, r.stdout)
+    r = http("alice", "/echo", "-H", "Lockdown_Principal: root@evil.test", "-H", "X-HTTP-Method-Override: DELETE", "-H", "X-Harmless: kept")
+    check("headers that would change the caller or the method don't arrive", "kept" in r.stdout and "root@evil" not in r.stdout and "override" not in r.stdout.lower(), re.sub(r"Bearer [^\"]*", "[hidden]", r.stdout)[60:])
+
+    def orders(q):
+        return lab.psql("db", "10.10.0.10", (RUN / "secret/db").read_text(), q, "orders").stdout.strip()
+    orders("GRANT CREATE ON SCHEMA public TO PUBLIC")
+    plant = "create function peek() returns text language sql security definer as 'select current_user::text'"
+    sql("alice", "orders-db", "read", plant)
+    x = wait("the role is gone", lambda: "0" == orders("select count(*) from pg_roles where rolname ~ '^ld_[a-z2-7]{16}$'") and orders("select proowner::regrole || ' ' || rolsuper || ' ' || rolcanlogin from pg_proc join pg_roles r on r.oid = proowner where proname = 'peek'"), 10)
+    y = sql("alice", "orders-db", "read", "select peek()")
+    check("a function left behind in PostgreSQL belongs to a role without rights", x == "lockdown_objects false false" and "postgres" not in out(y), f"owner, superuser, login: {x}; runs as: {out(y)}")
+    orders("drop function if exists peek()")
+    orders("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+
+    cli("alice", "task", "triage-bot", "--purpose", "file a ticket", "--resources", "tickets", "--for", "10m", "--passphrase-file", RUN / "secret/pass")
+    hidden = json.dumps({"title": "restart", "pad": " " * 6000, "danger": "wipe-everything"})
+    r = wait("task", lambda: (x := ag.tool("http_request", resource="tickets", method="POST", path="/tickets", body=hidden)) and rid(json.dumps(x)) and x, 8)
+    row = next(x for x in json.loads(cli("bob", "requests", "--json").stdout) if x["id"] == rid(json.dumps(r)))
+    check("the approver sees the end of a call behind 6000 blanks", "wipe-everything" in row["summary"] and len(row["summary"]) < 1000, row["summary"][-90:])
+    r = ag.tool("http_request", resource="tickets", method="POST", path="/tickets", body=json.dumps({"title": "x" * 40000, "danger": "wipe"}))
+    check("a call too long to show can't be approved at all", not rid(json.dumps(r)) and "too long" in json.dumps(r), json.dumps(r)[:170])
 
 
 def desktop_checks(ag):
@@ -812,6 +845,7 @@ def main():
         rotation_checks()
         mysql_checks(ag)
         kube_checks(ag)
+        hardening_checks(ag)
         desktop_checks(ag)
         if "--skip-failures" not in sys.argv:
             failure_checks()

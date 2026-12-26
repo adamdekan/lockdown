@@ -17,9 +17,10 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 
 ## Limits you must know
 
-- **Withheld revocations.** A hostile or unreachable control server can keep a
-  revocation from a gateway. `offline_max` in the policy bounds this (24 hours by
-  default, set it lower for critical systems). After that the gateway refuses.
+- **Withheld revocations.** `offline_max` in the policy (24 hours by default, set it
+  lower for critical systems) ends access when a gateway reaches **no** control server.
+  It doesn't help against a **hostile** one that answers but leaves out a revocation. If you
+  suspect that, stop the gateway or remove the account at the target.
 - **Metadata isn't hidden** from the control server or from members. Every member
   can read the policy.
 - **Signatures are Ed25519**, which isn't post-quantum. Recorded traffic stays
@@ -33,6 +34,22 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 - **`ssh:shell` can't be limited by command.** Use `ssh:exec` with `context.simple`
   for agents, and least privilege on the target.
 - **Raw TCP resources** are neither recorded nor inspected.
+- **PostgreSQL.** Each session gets a temporary role that is removed afterwards. What it created stays
+  and then belongs to `lockdown_objects`, a role that can't sign in and has no rights. Views become
+  `security_invoker`, so they show each reader only what that reader may see.
+  - Don't grant `pg_read_all_data` to a profile. It includes `pg_authid`, with the password
+    verifiers of every database user. Grant SELECT on the tables that are needed.
+  - Before PostgreSQL 15 everyone may create objects in `public`. Take that right away.
+- **Browsers.** A resource and the gateway's API answer only under their own names and refuse calls
+  that come from a page of another origin. Two web apps behind Lockdown therefore can't call each other from the browser.
+- **Approving an exact call** isn't possible when the call is longer than the approver can be shown (16 KB).
+  Blanks are shortened and named, and so are headers that change the meaning.
+- **MCP servers** are reachable only at the address in the policy. Name the full path in `upstream`.
+- **Storage.** Recordings end a session at 4 GiB and are kept until you delete them. Watch the disk of
+  the database and set `max_session`. People's devices and agents may store 64 KiB/s each.
+- **Removed admins** can still revoke, but nothing else. That is on purpose: revoking must always work.
+- **Single sign-on** trusts the identity provider for the address. If it lets people enter an address that
+  it doesn't check, and doesn't send `email_verified`, name another claim in the policy.
 - **Keys are files**, locked with a passphrase. There is no TPM or HSM support. Protect the disk.
 - **Security keys** confirm approvals and tasks only. Admin and auditor keys don't use them yet.
   - A security key has no screen. Malware on the laptop can show you one request and have you
@@ -67,7 +84,9 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
     signs only a statement that says exactly what you tapped on. The text still comes from the gateway.
   - Tested in Chromium with the screen of an iPhone and a software passkey. **Not** tested on a
     real iPhone, and no notification has been sent through Apple's service yet.
-- **Kubernetes.** Whoever may create pods can mount secrets of that namespace. Grant
+- **Kubernetes.** Everyone is `lockdown:caller` in the cluster. The person or agent is in the extra field
+  `lockdown-caller` of the cluster's audit log, and rights come from the `lockdown:` groups. After an
+  update from an older version, apply `lockdown admin kube-setup` again. Whoever may create pods can mount secrets of that namespace. Grant
   `k8s:write` per namespace and with approval. What goes through a forwarded port isn't recorded.
 - **Remote desktops.** The gateway ends the connection on both sides and sees the screen.
   - Pin the certificate of the target. Windows renews its own about every six months, then the
@@ -95,7 +114,8 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 
 ## Status of assurance
 
-Tested by its own unit and end-to-end tests, and scanned with govulncheck. **Not**
+Tested by its own unit and end-to-end tests, and scanned with govulncheck. In December 2026
+Claude, which also wrote the code, audited it and fixed what it found. That isn't independent. **Not**
 done: independent review, penetration test, formal analysis of the protocol,
 long-term operation, load tests with many real nodes. Don't call it certified,
 and don't put it in front of critical systems before an outside review.
