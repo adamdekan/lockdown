@@ -213,3 +213,22 @@ func TestPrintable(t *testing.T) {
 		t.Error("changed ordinary text")
 	}
 }
+
+func TestRevocableTellsTheTruth(t *testing.T) {
+	w := newWorld(t)
+	a := w.node("human", "alice-pc", "alice@x.test", nil, nil)
+	w.node("agent", "bot", "alice@x.test", nil, nil)
+	st := w.l.State()
+	for _, x := range []struct {
+		kind, target, user string
+		ok                 bool
+	}{
+		{"node", a.ID, "", true}, {"node", a.ID, "Alice@x.test", true}, {"node", a.ID, "bob@x.test", false},
+		{"agent", "bot", "alice@x.test", true}, {"agent", "bto", "", false}, {"user", "ALICE@x.test", "", true},
+		{"user", "alise@x.test", "", false}, {"delegation", a.Delegation, "", true}, {"task", "x", "", false}, {"agent", "alice-pc", "", false},
+	} {
+		if err := st.Revocable(x.kind, x.target, x.user); (err == nil) != x.ok {
+			t.Errorf("%+v: %v", x, err)
+		}
+	}
+}

@@ -345,6 +345,9 @@ func (d *Doc) Normalize() error {
 			users[i] = strings.ToLower(users[i])
 		}
 	}
+	if d.OfflineMax < 0 || d.OIDC != nil && d.OIDC.MaxAge < 0 {
+		return errors.New("offline_max and max_age can't be negative")
+	}
 	if d.OfflineMax == 0 {
 		d.OfflineMax = Duration(24 * time.Hour)
 	}
@@ -507,6 +510,9 @@ func (d *Doc) Normalize() error {
 			}
 		default:
 			return e("unknown type %q", r.Type)
+		}
+		if r.Approval.Count < 0 || r.Approval.MaxWindow < 0 || r.Limits.Rows < 0 || r.Limits.PerMinute < 0 || r.Limits.MaxSession < 0 {
+			return e("approval and limits can't be negative")
 		}
 		if r.Approval.Count == 0 {
 			r.Approval.Count = 1

@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +38,7 @@ type lab struct {
 	rev   int64
 	alice *trust.Node
 	key   *trust.Key
+	gw    *trust.Key
 	s     *Server
 }
 
@@ -93,10 +95,11 @@ func newLab(t *testing.T) *lab {
 	x.alice, x.key, _ = x.node("human", "alice", "alice@x.test", nil)
 	x.node("human", "bob", "bob@x.test", nil)
 	x.node("human", "carol", "carol@x.test", nil)
-	gw, _, id := x.node("gateway", "gw", "", []string{"tag:gw"})
+	gw, gk, id := x.node("gateway", "gw", "", []string{"tag:gw"})
 	if p := x.l.State().Problems; len(p) > 0 {
 		t.Fatal(p)
 	}
+	x.gw = gk
 	x.s = &Server{Self: gw, Identity: id, Ledger: x.l, Log: slog.New(slog.DiscardHandler), Dir: t.TempDir()}
 	var err error
 	if x.s.push, err = newPusher(x.s); err != nil {
@@ -107,11 +110,11 @@ func newLab(t *testing.T) *lab {
 
 func (x *lab) request() {
 	st := x.l.State()
-	r := trust.Request{ID: trust.NewID(), Node: x.alice.ID, Resource: "api", Action: "http:write", Window: time.Hour, Created: time.Now()}
+	r := trust.Request{ID: trust.NewID(), Node: x.alice.ID, Resource: "api", Action: "http:write", Via: x.s.Self.ID, Window: time.Hour, Created: time.Now()}
 	if err := st.SealRequest(&r, trust.RequestText{Summary: "POST /\u202e secret"}); err != nil {
 		x.t.Fatal(err)
 	}
-	x.put(trust.KRequest, r, x.key)
+	x.put(trust.KRequest, r, x.gw)
 }
 
 // The page shows a request only to those who may decide it, and in clear.
@@ -278,4 +281,49 @@ func TestPushService(t *testing.T) {
 			t.Errorf("%s: %v", u, !want)
 		}
 	}
+}
+
+// A stranger who floods the page must not lock out people elsewhere.
+func TestStrangersDontLockOutOthers(t *testing.T) {
+	x := newLab(t)
+	h, err := x.s.handler()
+	if err != nil {
+		t.Skip(err)
+	}
+	call := func(ip, path, body string) int {
+		r := httptest.NewRequest("POST", "https://"+host+path, strings.NewReader(body))
+		r.RemoteAddr = ip
+		r.Header.Set("Origin", "https://"+host)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	last := 0
+	for i := range 200 {
+		last = call("[2001:db8::"+strconv.Itoa(i+1)+"]:1", "/api/login/start", "{}")
+	}
+	if last != http.StatusTooManyRequests {
+		t.Error("no limit:", last)
+	}
+	if c := call("192.0.2.7:1", "/api/login/start", "{}"); c != 200 {
+		t.Error("bob is locked out:", c)
+	}
+	k := x.l.State().Policy.SecurityKeys[0]
+	join := func(ip string) int {
+		b, _ := json.Marshal(joinCall{trust.NewID() + trust.NewID(), k.ID, k.Key})
+		return call(ip, "/api/join", string(b))
+	}
+	for range 15 {
+		last = join("192.0.2.8:1")
+	}
+	if last != http.StatusTooManyRequests || join("192.0.2.9:1") != 200 {
+		t.Error("one address takes all places for new phones")
+	}
+}
+
+type joinCall struct {
+	Join string `json:"join"`
+	ID   string `json:"id"`
+	Key  string `json:"key"`
 }

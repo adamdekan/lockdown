@@ -184,3 +184,11 @@ func TestSessionRoleNames(t *testing.T) {
 		t.Error(s[:40])
 	}
 }
+
+// A stolen token of the gateway must not turn into a component of the cluster.
+func TestKubeSetupFixesTheUser(t *testing.T) {
+	s := KubeSetup(&policy.Doc{})
+	if !strings.Contains(s, `resources: [users], verbs: [impersonate], resourceNames: ["`+kubeUser+`"]`) || !strings.Contains(s, "userextras/"+kubeExtra) {
+		t.Error(s)
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"regexp"
 	"sort"
@@ -43,6 +44,9 @@ const (
 	longest  = 8 * time.Hour
 	signTime = 2 * time.Minute
 	joinTime = 10 * time.Minute
+
+	perAddress = 40 // attempts at once from one address
+	maxJoins   = 10 // phones that wait, from one address
 )
 
 type Server struct {
@@ -59,7 +63,7 @@ type Server struct {
 
 	csp      string
 	index    []byte
-	limit    *rate.Limiter
+	limit    map[string]*rate.Limiter // per address
 	mu       sync.Mutex
 	sessions map[string]*session
 	nonces   map[string]time.Time // open sign-ins, by challenge
@@ -85,6 +89,7 @@ type join struct {
 	ID    string `json:"id"`
 	Key   string `json:"key"`
 	until time.Time
+	from  string
 }
 
 // Run serves the page until ctx ends.
@@ -164,7 +169,7 @@ func (s *Server) handler() (http.Handler, error) {
 		}
 	}
 	s.csp = "default-src 'none'; script-src 'self'" + src + "; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-	s.limit = rate.NewLimiter(10, 60)
+	s.limit = map[string]*rate.Limiter{}
 	s.sessions, s.nonces, s.joins = map[string]*session{}, map[string]time.Time{}, map[string]*join{}
 	if s.push, err = newPusher(s); err != nil {
 		return nil, err
@@ -276,7 +281,7 @@ func (s *Server) routes(m *http.ServeMux) {
 	// Whoever calls these is unknown.
 	public := func(pattern string, f func(w http.ResponseWriter, r *http.Request, q *call) (any, error)) {
 		open(pattern, func(w http.ResponseWriter, r *http.Request, q *call) (any, error) {
-			if !s.limit.Allow() {
+			if !s.allow(from(r)) {
 				return nil, &failure{http.StatusTooManyRequests, "too many attempts, wait a moment"}
 			}
 			return f(w, r, q)
@@ -309,6 +314,42 @@ func (s *Server) routes(m *http.ServeMux) {
 	private("POST /api/stop", s.stop)
 	private("POST /api/sign", s.sign)
 	private("POST /api/push", s.subscribe)
+}
+
+// from names the network a call comes from. A home has a whole /64 of IPv6.
+func from(r *http.Request) string {
+	a, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return ""
+	}
+	ip := a.Addr().Unmap()
+	if ip.Is6() {
+		p, _ := ip.WithZone("").Prefix(64)
+		return p.String()
+	}
+	return ip.String()
+}
+
+// allow limits attempts per address, so that a stranger can't lock others out.
+func (s *Server) allow(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.limit[ip]
+	if l == nil {
+		if len(s.limit) >= 10000 {
+			for k, x := range s.limit {
+				if x.Tokens() >= perAddress {
+					delete(s.limit, k)
+				}
+			}
+			if len(s.limit) >= 10000 {
+				return false
+			}
+		}
+		l = rate.NewLimiter(5, perAddress)
+		s.limit[ip] = l
+	}
+	return l.Allow()
 }
 
 // who resolves the session. The key and its owner are checked again on every
@@ -359,18 +400,21 @@ func (s *Server) join(_ http.ResponseWriter, r *http.Request, q *call) (any, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	mine, ip := 0, from(r)
 	for t, j := range s.joins {
 		if time.Now().After(j.until) {
 			delete(s.joins, t)
+		} else if j.from == ip {
+			mine++
 		}
 	}
 	if s.joins[q.Join] != nil {
 		return nil, errors.New("this code was used already, make a new one at your computer")
 	}
-	if len(s.joins) >= 200 {
+	if mine >= maxJoins || len(s.joins) >= 2000 {
 		return nil, &failure{http.StatusTooManyRequests, "too many phones wait, try again in ten minutes"}
 	}
-	s.joins[q.Join] = &join{r.Host, q.ID, q.Key, time.Now().Add(joinTime)}
+	s.joins[q.Join] = &join{r.Host, q.ID, q.Key, time.Now().Add(joinTime), ip}
 	return nil, nil
 }
 
@@ -396,7 +440,7 @@ func (s *Server) loginStart(http.ResponseWriter, *http.Request, *call) (any, err
 			delete(s.nonces, k)
 		}
 	}
-	if len(s.nonces) > 5000 {
+	if len(s.nonces) > 100000 {
 		return nil, &failure{http.StatusTooManyRequests, "too many attempts, wait a moment"}
 	}
 	s.nonces[c] = time.Now().Add(signTime)

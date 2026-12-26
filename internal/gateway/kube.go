@@ -184,8 +184,17 @@ func kubeRefuse(w http.ResponseWriter, code int, msg string) {
 	json.NewEncoder(w).Encode(map[string]any{"kind": "Status", "apiVersion": "v1", "metadata": map[string]any{}, "status": "Failure", "message": "lockdown: " + msg, "reason": reason, "code": code})
 }
 
-// kubeIdentity is who the cluster sees. Its own access rules apply on top of
-// the policy, and its own audit log names the person or agent.
+// Everyone has the same user name in the cluster. The person or agent is in an
+// extra field, which the cluster's audit log shows and which grants nothing. If
+// the gateway could choose the user name, whoever steals its token could become
+// one of the cluster's own components and read every secret.
+const (
+	kubeUser  = "lockdown:caller"
+	kubeExtra = "lockdown-caller"
+)
+
+// kubeIdentity is who the cluster sees. Its own access rules apply to the
+// groups, on top of the policy.
 func kubeIdentity(st *trust.State, n *trust.Node) (user string, groups []string) {
 	p := st.Principal(n)
 	if p.Kind == "human" {
@@ -239,7 +248,8 @@ func (g *Gateway) kubeHandler(name string) http.Handler {
 			user, groups := kubeIdentity(g.Ledger.State(), n)
 			h.Del("Cookie")
 			h.Set("Authorization", "Bearer "+f["token"])
-			h.Set("Impersonate-User", user)
+			h.Set("Impersonate-User", kubeUser)
+			h.Set("Impersonate-Extra-"+kubeExtra, user)
 			h["Impersonate-Group"] = groups
 		}
 		if k.action == "" {
@@ -477,8 +487,8 @@ func KubeSetup(d *policy.Doc) string {
 	slices.Sort(groups)
 	q, _ := json.Marshal(groups)
 	var b bytes.Buffer
-	fmt.Fprintf(&b, `# The gateway's identity. It has no rights of its own. It may only act for the
-# groups listed here, so it can't become a cluster admin.
+	fmt.Fprintf(&b, `# The gateway's identity. It has no rights of its own. It may only act as the one
+# user and for the groups listed here, so it can't become a cluster admin.
 apiVersion: v1
 kind: Namespace
 metadata: {name: lockdown}
@@ -496,7 +506,8 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: {name: lockdown-gateway}
 rules:
-- {apiGroups: [""], resources: [users], verbs: [impersonate]}
+- {apiGroups: [""], resources: [users], verbs: [impersonate], resourceNames: ["`+kubeUser+`"]}
+- {apiGroups: [authentication.k8s.io], resources: [userextras/`+kubeExtra+`], verbs: [impersonate]}
 - {apiGroups: [""], resources: [groups], verbs: [impersonate], resourceNames: %s}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

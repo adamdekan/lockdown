@@ -1069,3 +1069,35 @@ func (l *Ledger) Load(path string) error {
 	}
 	return nil
 }
+
+// Revocable tells before the signature whether a revocation would do anything.
+// A mistyped name must not look like success. An empty user stands for an admin.
+func (s *State) Revocable(kind, target, user string) error {
+	found, mine := false, false
+	see := func(owner string) {
+		found = true
+		mine = mine || user == "" || strings.EqualFold(owner, user)
+	}
+	for id, n := range s.Nodes {
+		if s.Dead["node/"+id] == "" && (kind == "node" && id == target || kind == "agent" && n.Kind == "agent" && n.Name == target ||
+			kind == "user" && n.User != "" && strings.EqualFold(n.User, target) || kind == "delegation" && n.Delegation == target) {
+			see(n.User)
+		}
+	}
+	for id, d := range s.Delegations {
+		if s.Dead["delegation/"+id] == "" && (kind == "delegation" && id == target || kind == "agent" && d.Kind == "agent" && d.Name == target ||
+			kind == "user" && d.User != "" && strings.EqualFold(d.User, target)) {
+			see(d.User)
+		}
+	}
+	if t := s.Tasks[target]; kind == "task" && t != nil {
+		see(s.Nodes[t.Node].User)
+	}
+	switch {
+	case !found:
+		return fmt.Errorf("there is no %s %q with access, nothing was revoked", kind, target)
+	case !mine:
+		return fmt.Errorf("%s %q isn't yours, only an admin can revoke it", kind, target)
+	}
+	return nil
+}

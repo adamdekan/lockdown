@@ -30,11 +30,50 @@ type flow struct {
 	seen    int64 // unix seconds
 }
 
-const blockFor = 30 // seconds
+const (
+	blockFor = 30  // seconds
+	maxFlows = 512 // that one peer can start, per shard
+)
 
 type shard struct {
 	sync.Mutex
-	m map[flowKey]*flow
+	m  map[flowKey]*flow
+	in map[netip.Addr]int // flows started from there
+}
+
+func (s *shard) remove(k flowKey) {
+	if fl := s.m[k]; fl != nil && !fl.out {
+		if s.in[k.remote.Addr()]--; s.in[k.remote.Addr()] <= 0 {
+			delete(s.in, k.remote.Addr())
+		}
+	}
+	delete(s.m, k)
+}
+
+// add stores a flow. A peer with too many loses an old one of its own, which
+// only means that its next packet goes through the policy again.
+func (s *shard) add(k flowKey, fl *flow) {
+	s.remove(k)
+	if a := k.remote.Addr(); !fl.out {
+		if s.in[a] >= maxFlows {
+			var old flowKey
+			n, seen := 0, int64(0)
+			for x, y := range s.m {
+				if y.out || x.remote.Addr() != a {
+					continue
+				}
+				if n == 0 || y.seen < seen {
+					old, seen = x, y.seen
+				}
+				if n++; n == 8 {
+					break
+				}
+			}
+			s.remove(old)
+		}
+		s.in[a]++
+	}
+	s.m[k] = fl
 }
 
 // Decider answers whether a peer may open a connection to this node.
@@ -55,7 +94,7 @@ type Filter struct {
 func NewFilter(d tun.Device, decide Decider) *Filter {
 	f := &Filter{Device: d, decide: decide, seed: maphash.MakeSeed()}
 	for i := range f.shards {
-		f.shards[i].m = map[flowKey]*flow{}
+		f.shards[i].m, f.shards[i].in = map[flowKey]*flow{}, map[netip.Addr]int{}
 	}
 	f.now.Store(time.Now().Unix())
 	return f
@@ -192,7 +231,7 @@ func (f *Filter) outbound(b []byte) bool {
 	// Only a connection attempt may open a TCP flow. Otherwise a late reply on
 	// a connection that policy just closed would open it again.
 	if p.proto != pTCP || p.syn {
-		s.m[k] = &flow{out: true, seen: now}
+		s.add(k, &flow{out: true, seen: now})
 	}
 	return true
 }
@@ -213,7 +252,7 @@ func (f *Filter) inbound(b []byte) bool {
 	s.Lock()
 	fl := s.m[k]
 	if fl != nil && now-fl.seen >= fl.ttl(p.proto) {
-		delete(s.m, k)
+		s.remove(k)
 		fl = nil
 	}
 	if fl != nil && fl.blocked && fl.gen == gen {
@@ -232,13 +271,13 @@ func (f *Filter) inbound(b []byte) bool {
 	if !f.decide(p.src, p.dst, p.proto, p.dport) {
 		s.Lock()
 		if x := s.m[k]; x == nil || !x.out {
-			s.m[k] = &flow{blocked: true, gen: gen, seen: now}
+			s.add(k, &flow{blocked: true, gen: gen, seen: now})
 		}
 		s.Unlock()
 		return false
 	}
 	s.Lock()
-	s.m[k] = &flow{gen: gen, seen: now}
+	s.add(k, &flow{gen: gen, seen: now})
 	s.Unlock()
 	return true
 }
@@ -252,7 +291,7 @@ func (f *Filter) Sweep() {
 	defer s.Unlock()
 	for k, fl := range s.m {
 		if now-fl.seen >= fl.ttl(k.proto) {
-			delete(s.m, k)
+			s.remove(k)
 		}
 	}
 }

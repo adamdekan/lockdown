@@ -427,7 +427,7 @@ func cmdKill(ctx context.Context, args []string) error {
 }
 
 func revoke(ctx context.Context, l *node.Local, kind, target, reason string, key func() (*trust.Key, error)) error {
-	led, _, err := l.Ledger(ctx)
+	led, n, err := l.Ledger(ctx)
 	if err != nil {
 		return err
 	}
@@ -436,6 +436,9 @@ func revoke(ctx context.Context, l *node.Local, kind, target, reason string, key
 		if n := st.ByName(target); n != nil {
 			target = n.ID
 		}
+	}
+	if err := st.Revocable(kind, target, n.User); err != nil {
+		return err
 	}
 	k, err := key()
 	if err != nil {

@@ -443,6 +443,9 @@ func (a *adminCtx) revoke(ctx context.Context, kind, target, reason string) erro
 	} else if !slices.Contains([]string{"user", "agent", "delegation", "task"}, kind) || target == "" {
 		return errors.New("usage: lockdown admin revoke node|user|agent|delegation|task NAME")
 	}
+	if err := a.st.Revocable(kind, target, ""); err != nil {
+		return err
+	}
 	return a.put(ctx, trust.KRevoke, trust.Revocation{ID: trust.NewID(), Kind: kind, Target: target, Reason: reason, At: time.Now()})
 }
 

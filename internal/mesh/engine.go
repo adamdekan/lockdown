@@ -420,7 +420,9 @@ func (e *Engine) apply() {
 				watch[n.ID] = true
 			}
 			if n := e.pick("route "+r.Name, rendezvous(self.ID, via)); n != nil {
-				allowed[n.ID] = append(allowed[n.ID], r.CIDR)
+				// Mesh addresses prove who sends. A router must never speak for
+				// one, nor receive what is meant for a node that is offline.
+				allowed[n.ID] = append(allowed[n.ID], without(r.CIDR, trust.Range4, trust.Prefix6(e.net))...)
 				routes = append(routes, r.CIDR)
 				exit = exit || r.Exit()
 			}
@@ -479,6 +481,24 @@ func (e *Engine) apply() {
 	if err := e.cfg.Stack.SetRoutes(routes, exit); err != nil {
 		e.log.Warn("routes", "err", err)
 	}
+}
+
+// without returns the parts of p that lie outside of the holes.
+func without(p netip.Prefix, holes ...netip.Prefix) []netip.Prefix {
+	for _, h := range holes {
+		if !p.Overlaps(h) {
+			continue
+		}
+		if p.Bits() >= h.Bits() {
+			return nil
+		}
+		low := netip.PrefixFrom(p.Addr(), p.Bits()+1)
+		b := p.Addr().AsSlice()
+		b[p.Bits()/8] |= 0x80 >> (p.Bits() % 8)
+		a, _ := netip.AddrFromSlice(b)
+		return append(without(low, holes...), without(netip.PrefixFrom(a, p.Bits()+1), holes...)...)
+	}
+	return []netip.Prefix{p}
 }
 
 func (e *Engine) drop(id string, p *Peer) {

@@ -27,7 +27,16 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const maxBody = 4 << 20
+const (
+	maxBody  = 4 << 20
+	bodyTime = time.Minute // to send a request
+	cramped  = 64 << 10    // largest body from an address with too many failed requests
+
+	// What one person's device or agent may send. Gateways and services carry
+	// recordings and the logs of others and have no such limit.
+	callRate, callBurst = 50, 500
+	byteRate, byteBurst = 64 << 10, 8 << 20
+)
 
 type Server struct {
 	Net      string
@@ -42,13 +51,36 @@ type Server struct {
 	nonces   map[string]time.Time
 	fails    map[string]*rate.Limiter
 	seen     map[string]time.Time // last request of each node
+	budgets  map[string]*budget
 	Requests atomic.Int64
 	Denied   atomic.Int64
 }
 
 func NewServer(net string, st *store.Store, log *slog.Logger) *Server {
 	return &Server{Net: net, Store: st, Ledger: trust.NewLedger(net), Log: log, changed: make(chan struct{}),
-		nonces: map[string]time.Time{}, fails: map[string]*rate.Limiter{}, seen: map[string]time.Time{}}
+		nonces: map[string]time.Time{}, fails: map[string]*rate.Limiter{}, seen: map[string]time.Time{}, budgets: map[string]*budget{}}
+}
+
+// budget is what a caller may still send.
+type budget struct {
+	calls, bytes *rate.Limiter
+	used         time.Time
+}
+
+// afford charges a caller for a request of this size.
+func (s *Server) afford(c *Caller, size int) bool {
+	if c.Admin || c.Node != nil && (c.Node.Kind == "gateway" || c.Node.Kind == "service") {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.budgets[c.Key]
+	if b == nil {
+		b = &budget{calls: rate.NewLimiter(callRate, callBurst), bytes: rate.NewLimiter(byteRate, byteBurst)}
+		s.budgets[c.Key] = b
+	}
+	b.used = time.Now()
+	return b.calls.Allow() && b.bytes.AllowN(b.used, size)
 }
 
 // catchUp folds everything other servers or requests have stored.
@@ -119,8 +151,26 @@ func (s *Server) Run(ctx context.Context) error {
 	return nil
 }
 
+// tidy forgets what no longer matters. Every server does it for itself.
+func (s *Server) tidy() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for n, t := range s.nonces {
+		if time.Since(t) > 5*time.Minute {
+			delete(s.nonces, n)
+		}
+	}
+	for k, b := range s.budgets {
+		if time.Since(b.used) > byteBurst/byteRate*time.Second { // full again
+			delete(s.budgets, k)
+		}
+	}
+	clear(s.fails)
+}
+
 // janitor drops finished access requests; the audit trail keeps the record.
 func (s *Server) janitor(ctx context.Context) {
+	s.tidy()
 	if ok, err := s.Store.Claim(ctx, "janitor", fmt.Sprintf("%p", s), 4*time.Minute); err != nil || !ok {
 		return
 	}
@@ -135,14 +185,6 @@ func (s *Server) janitor(ctx context.Context) {
 			s.Store.Put(ctx, trust.KKeyOffer, o.ID, nil, false)
 		}
 	}
-	s.mu.Lock()
-	for n, t := range s.nonces {
-		if time.Since(t) > 5*time.Minute {
-			delete(s.nonces, n)
-		}
-	}
-	clear(s.fails)
-	s.mu.Unlock()
 }
 
 // Caller is an authenticated client.
@@ -169,6 +211,27 @@ func authPayload(method, uri string, body []byte, ts, nonce string) []byte {
 	return []byte(strings.Join([]string{method, uri, hex.EncodeToString(h[:]), ts, nonce}, "\n"))
 }
 
+var errUnknown = errors.New("unknown, expired or revoked identity")
+
+// caller looks up who a key belongs to. It proves nothing yet.
+func (s *Server) caller(key string) *Caller {
+	st := s.Ledger.State()
+	c := &Caller{Key: key}
+	if st.Authority != nil {
+		c.Admin = slices.Contains(st.Authority.Keys(), key)
+	}
+	c.Node = st.LiveNode(trust.NodeID(key))
+	for _, d := range st.Delegations {
+		if d.Key == key && st.Dead["delegation/"+d.ID] == "" && time.Now().Before(d.NotAfter) {
+			c.Delegation = d
+		}
+	}
+	if !c.Admin && c.Node == nil && c.Delegation == nil {
+		return nil
+	}
+	return c
+}
+
 func (s *Server) authenticate(r *http.Request, body []byte) (*Caller, error) {
 	key, ts, nonce := r.Header.Get("Lockdown-Key"), r.Header.Get("Lockdown-Time"), r.Header.Get("Lockdown-Nonce")
 	sig, err := hex.DecodeString(r.Header.Get("Lockdown-Signature"))
@@ -182,23 +245,9 @@ func (s *Server) authenticate(r *http.Request, body []byte) (*Caller, error) {
 	if !trust.VerifyRaw(key, s.Net, "http", authPayload(r.Method, r.URL.RequestURI(), body, ts, nonce), sig) {
 		return nil, errors.New("bad signature")
 	}
-	st := s.Ledger.State()
-	c := &Caller{Key: key}
-	if st.Authority != nil {
-		for _, k := range st.Authority.Keys() {
-			c.Admin = c.Admin || k == key
-		}
-	}
-	if n := st.LiveNode(trust.NodeID(key)); n != nil {
-		c.Node = n
-	}
-	for _, d := range st.Delegations {
-		if d.Key == key && st.Dead["delegation/"+d.ID] == "" && time.Now().Before(d.NotAfter) {
-			c.Delegation = d
-		}
-	}
-	if !c.Admin && c.Node == nil && c.Delegation == nil {
-		return nil, errors.New("unknown, expired or revoked identity")
+	c := s.caller(key)
+	if c == nil {
+		return nil, errUnknown
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -242,11 +291,23 @@ func (s *Server) wrap(h handler) http.HandlerFunc {
 			w.WriteHeader(code)
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		}
+		// Strangers are refused before they can send anything. One bad client
+		// must not lock out the others behind the same address.
+		known, limit := s.caller(r.Header.Get("Lockdown-Key")) != nil, int64(maxBody)
 		if !s.allowFail(ip) {
-			fail(http.StatusTooManyRequests, errors.New("too many failed requests"))
+			if limit = cramped; !known || r.ContentLength > limit {
+				fail(http.StatusTooManyRequests, errors.New("too many failed requests"))
+				return
+			}
+		}
+		if !known {
+			s.Denied.Add(1)
+			s.noteFail(ip)
+			fail(http.StatusUnauthorized, errUnknown)
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+		http.NewResponseController(w).SetReadDeadline(time.Time{}) // a long poll goes on
 		if err != nil {
 			fail(http.StatusRequestEntityTooLarge, err)
 			return
@@ -256,6 +317,10 @@ func (s *Server) wrap(h handler) http.HandlerFunc {
 			s.Denied.Add(1)
 			s.noteFail(ip)
 			fail(http.StatusUnauthorized, err)
+			return
+		}
+		if !s.afford(c, len(body)) {
+			fail(http.StatusTooManyRequests, errors.New("too much at once, try again in a moment"))
 			return
 		}
 		v, code, err := h(r.Context(), c, r, body)
@@ -304,7 +369,10 @@ func (s *Server) Handler() http.Handler {
 		}
 		io.WriteString(w, "ready\n")
 	})
-	return m
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyTime))
+		m.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) put(ctx context.Context, c *Caller, r *http.Request, body []byte) (any, int, error) {
@@ -338,6 +406,10 @@ func (s *Server) put(ctx context.Context, c *Caller, r *http.Request, body []byt
 	}
 	b, _ := json.Marshal(e)
 	rev, err := s.Store.Put(ctx, e.Kind, id, b, create)
+	if errors.Is(err, store.ErrConflict) && s.catchUp(ctx) == nil && s.Ledger.Get(e.Kind, id) == nil {
+		// What is stored there was never accepted. It must not block the place.
+		rev, err = s.Store.Put(ctx, e.Kind, id, b, false)
+	}
 	if errors.Is(err, store.ErrConflict) {
 		return nil, http.StatusConflict, err
 	} else if err != nil {
