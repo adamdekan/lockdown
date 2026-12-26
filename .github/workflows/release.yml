@@ -1,0 +1,149 @@
+# Publishes a release for each file in releases/ that has no tag yet. The file
+# names the version and the commit, see releases/README.md. Runs only for a push
+# to main, so it can't be started from a fork or a pull request. Only the last
+# job can write, and it runs no code from the repository. Tags and releases that
+# exist are never changed.
+name: Release
+on:
+  push:
+    branches: [main]
+    paths: ['releases/v*.md']
+permissions: {}
+concurrency:
+  group: release
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  plan:
+    if: github.repository == 'adamdekan/lockdown'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      commit: ${{ steps.find.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: find
+        name: Find the version that isn't out yet
+        run: |
+          shopt -s nullglob
+          found=()
+          for f in releases/v*.md; do
+            tag=$(basename "$f" .md)
+            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$f is not named like v1.2.3.md"; exit 1; }
+            git show-ref -q --verify "refs/tags/$tag" || found+=("$tag")
+          done
+          if [ ${#found[@]} = 0 ]; then echo "Every version is out."; exit 0; fi
+          [ ${#found[@]} = 1 ] || { echo "::error::One version at a time, these have no tag: ${found[*]}"; exit 1; }
+          tag=${found[0]}
+          commit=$(sed -n '1s/^<!-- commit: \([0-9a-f]\{40\}\) -->$/\1/p' "releases/$tag.md")
+          [ -n "$commit" ] || { echo "::error::The first line of releases/$tag.md must name the commit"; exit 1; }
+          git merge-base --is-ancestor "$commit" HEAD || { echo "::error::$commit is not part of main"; exit 1; }
+          mkdir notes && tail -n +2 "releases/$tag.md" > notes/notes.md
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "$tag from $commit" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.find.outputs.tag
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes/
+          if-no-files-found: error
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      # No caches: what another run left behind must not get into a release.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.5
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.24.0
+          package-manager-cache: false
+      - name: Tools for the installers
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends wixl zip
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Programs and the list of components
+        run: scripts/release.sh "$TAG"
+      - name: Tests
+        run: |
+          test -z "$(gofmt -l cmd internal)"
+          go vet ./...
+          go test ./...
+          cd ui && npm run typecheck
+      - name: Installers
+        run: scripts/installers.sh "$TAG"
+      - name: Install, update and remove the packages
+        run: e2e/packages_test.sh
+      - name: Collect the files and their checksums
+        run: |
+          shopt -s nullglob
+          mkdir out
+          cp dist/*.deb dist/*.rpm dist/*.msi dist/Lockdown-*.zip dist/lockdown-verify-* dist/*.cdx.json out/
+          cd out && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS .
+          { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release # rules for it, such as an approval, are set in the repository's settings
+    permissions:
+      contents: write # tag and release
+      id-token: write # the attestation is signed with this run's identity
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Nothing exists yet, and the files are whole
+        run: |
+          (cd files && sha256sum --strict -c SHA256SUMS)
+          n=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq "[.[] | select(.ref == \"refs/tags/$TAG\")] | length")
+          [ "$n" = 0 ] || { echo "::error::The tag $TAG exists"; exit 1; }
+          n=$(gh api "repos/$GH_REPO/releases?per_page=100" --jq "[.[] | select(.tag_name == \"$TAG\")] | length")
+          [ "$n" = 0 ] || { echo "::error::There is a release or a draft for $TAG. Look at it and delete it by hand if it's a leftover."; exit 1; }
+      - name: Say where the files were built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: files/SHA256SUMS
+      - name: Publish
+        run: |
+          # A draft first, so that nobody sees a release with half of its files.
+          gh release create "$TAG" --draft --prerelease --target "$COMMIT" --title "Lockdown ${TAG#v}" --notes-file notes/notes.md files/*
+          if ! gh release edit "$TAG" --draft=false; then
+            gh release delete "$TAG" --yes # only the draft from the line above
+            exit 1
+          fi
+          at=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)
+          [ "$at" = "$COMMIT" ] || { echo "::error::The tag is on $at instead of $COMMIT"; exit 1; }
