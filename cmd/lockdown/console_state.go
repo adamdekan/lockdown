@@ -173,8 +173,10 @@ type uiAuthority struct {
 }
 
 type uiAdmin struct {
-	Name string `json:"name"`
-	Key  string `json:"key"`
+	Name         string               `json:"name"`
+	Key          string               `json:"key"`
+	SecurityKeys []policy.SecurityKey `json:"security_keys"`
+	Me           bool                 `json:"me"`
 }
 
 // state answers at once, or, when the caller names the revision it already
@@ -265,7 +267,7 @@ func (c *console) build(ctx context.Context) (*uiState, *uiLive, error) {
 		Authority: uiAuthority{Epoch: st.Authority.Epoch, Threshold: st.Authority.Threshold}}
 	live := &uiLive{RTT: map[string]string{}, Tx: map[string]int64{}, Rx: map[string]int64{}, Direct: s.Mesh.DirectTx, Relayed: s.Mesh.RelayTx, LastSeen: s.Link.At, Seen: c.seenAgo()}
 	for _, a := range st.Authority.Admins {
-		out.Authority.Admins = append(out.Authority.Admins, uiAdmin{a.Name, short(a.Key)})
+		out.Authority.Admins = append(out.Authority.Admins, uiAdmin{a.Name, short(a.Key), append([]policy.SecurityKey{}, a.SecurityKeys...), false})
 	}
 	c.loginMu.Lock()
 	out.Login = c.loginErr
@@ -276,6 +278,9 @@ func (c *console) build(ctx context.Context) (*uiState, *uiLive, error) {
 	mine := ""
 	if c.admin != nil {
 		ast, mine = c.admin.st, c.admin.key.Public()
+		for i, a := range st.Authority.Admins {
+			out.Authority.Admins[i].Me = a.Key == mine
+		}
 		out.Admin.Until, out.Admin.Name = c.adminTill.Truncate(time.Second), c.admin.file.Name
 	}
 	if c.auditor != nil {
@@ -407,9 +412,9 @@ func groupsOf(st *trust.State, user string) []string {
 func pending(l *trust.Ledger, st *trust.State, mine string) []uiPending {
 	out := []uiPending{}
 	add := func(kind string, it *trust.Item, title string, at time.Time) *uiPending {
-		p := uiPending{Kind: kind, ID: it.ID, Title: title, Signers: []string{}, Need: st.Authority.Threshold, Created: at, Mine: mine != "" && it.Env.SignedBy(st.Net, mine)}
+		p := uiPending{Kind: kind, ID: it.ID, Title: title, Signers: []string{}, Need: st.Authority.Threshold, Created: at, Mine: mine != "" && st.Authority.Signed(st.Net, it.Env, mine)}
 		for _, a := range st.Authority.Admins {
-			if it.Env.SignedBy(st.Net, a.Key) {
+			if st.Authority.Signed(st.Net, it.Env, a.Key) {
 				p.Signers = append(p.Signers, a.Name)
 			}
 		}
@@ -472,6 +477,20 @@ func findings(st, admin *trust.State, now time.Time) []uiFinding {
 	}
 	if st.Authority.Threshold < 2 {
 		add("high", "One admin key can change everything", "A single stolen admin key and its passphrase are enough to change the policy. Add a second admin and require two signatures.", "/settings/admins", "ISO 27001 A.8.2, A.5.3")
+	}
+	var unkeyed []string
+	for _, a := range st.Authority.Admins {
+		if len(a.SecurityKeys) == 0 {
+			unkeyed = append(unkeyed, a.Name)
+		}
+	}
+	if len(unkeyed) > 0 {
+		add("medium", "Admin keys without security keys", "The admin key file and its passphrase are enough to sign as "+strings.Join(unkeyed, ", ")+". With security keys, a stolen file can't change anything.", "/settings/admins", "ISO 27001 A.8.2, NIS2 Art. 21(2)(j)")
+	}
+	if len(unkeyed) < len(st.Authority.Admins) {
+		if old := olderThan(st, trust.NeedsAdminKeys); len(old) > 0 {
+			add("high", "Gateways that ignore the admins' security keys", strings.Join(old, ", ")+" still accept an admin key alone. Update them.", "/network", "ISO 27001 A.8.8")
+		}
 	}
 	d := st.Policy
 	if d == nil {

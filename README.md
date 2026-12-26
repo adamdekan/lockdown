@@ -204,6 +204,14 @@ with PIN or fingerprint, for exactly the statement shown. Every gateway checks t
 Refusing a request, revoking and the stop button work without it, so nobody is locked out in
 an emergency. The terminal can't talk to the key, so approve in the console then.
 
+### Admin keys with a hardware key
+
+Under Settings, Admins, an admin registers two or more FIDO2 keys. From then on everything this admin
+signs needs a touch: policy, invitations, credentials, other admins. Every node checks that itself, so a stolen
+admin key with its passphrase changes nothing, not even with a program of the thief's own. One touch also
+signs again what is in force, so nothing stops working. Such an admin works in the console. On
+the command line only `lockdown admin revoke` is left, because stopping has to work at any time.
+
 ### Approvals from a phone
 
 A gateway can serve a small page on which people decide with Face ID, a fingerprint or the

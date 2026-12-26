@@ -23,6 +23,7 @@ import (
 type touchError struct {
 	Challenge string   `json:"challenge"`
 	Keys      []string `json:"keys"`
+	What      string   `json:"what,omitempty"` // for the page, what is about to be signed
 }
 
 func (e *touchError) Error() string { return "touch your security key" }
@@ -37,6 +38,15 @@ type touchAnswer struct {
 
 type touchKey struct{}
 
+// ask is what a security key is to sign.
+type ask struct {
+	st   *trust.State
+	keys []policy.SecurityKey
+	envs []*trust.Envelope
+	what string
+	hard bool // for an admin, see trust.CheckHard
+}
+
 // confirm adds a security key's signature when the person has such a key.
 // Only the console can do that, because the browser talks to the hardware.
 func confirm(ctx context.Context, st *trust.State, user string, e *trust.Envelope) (*trust.Envelope, error) {
@@ -47,21 +57,26 @@ func confirm(ctx context.Context, st *trust.State, user string, e *trust.Envelop
 	if len(keys) == 0 {
 		return e, nil
 	}
-	f, _ := ctx.Value(touchKey{}).(func(*trust.State, []policy.SecurityKey, *trust.Envelope) (*trust.Envelope, error))
+	f, _ := ctx.Value(touchKey{}).(func(ask) ([]*trust.Envelope, error))
 	if f == nil {
 		return nil, errors.New("your decisions need your security key, use lockdown console for this")
 	}
-	return f(st, keys, e)
+	out, err := f(ask{st: st, keys: keys, envs: []*trust.Envelope{e}})
+	if err != nil {
+		return nil, err
+	}
+	return out[0], nil
 }
 
 type waiting struct {
-	env   *trust.Envelope
+	envs  []*trust.Envelope
+	batch *trust.Batch
 	until time.Time
 }
 
 // withTouch lets the calls below it ask for a security key.
 func (c *console) withTouch(ctx context.Context, q *consoleCall) context.Context {
-	return context.WithValue(ctx, touchKey{}, func(st *trust.State, keys []policy.SecurityKey, e *trust.Envelope) (*trust.Envelope, error) {
+	return context.WithValue(ctx, touchKey{}, func(a ask) ([]*trust.Envelope, error) {
 		c.touchMu.Lock()
 		defer c.touchMu.Unlock()
 		for k, w := range c.touch {
@@ -70,30 +85,34 @@ func (c *console) withTouch(ctx context.Context, q *consoleCall) context.Context
 			}
 		}
 		if q.Touch == nil {
-			t := &touchError{Challenge: base64.RawURLEncoding.EncodeToString(e.Challenge(st.Net))}
-			for _, k := range keys {
+			b := trust.NewBatch(a.st.Net, a.envs)
+			t := &touchError{Challenge: base64.RawURLEncoding.EncodeToString(b.Challenge), What: a.what}
+			for _, k := range a.keys {
 				t.Keys = append(t.Keys, k.ID)
 			}
-			c.touch[t.Challenge] = waiting{e, time.Now().Add(2 * time.Minute)}
+			c.touch[t.Challenge] = waiting{a.envs, b, time.Now().Add(2 * time.Minute)}
 			return nil, t
 		}
-		// What was touched is the statement of the first call, byte for byte.
+		// What was touched are the statements of the first call, byte for byte.
 		w, ok := c.touch[q.Touch.Challenge]
 		delete(c.touch, q.Touch.Challenge)
-		if !ok || w.env.Kind != e.Kind {
+		if !ok || len(w.envs) == 0 || w.envs[0].Kind != a.envs[0].Kind {
 			return nil, errors.New("this took too long, try again")
 		}
-		a := &trust.Assertion{AuthData: q.Touch.Auth, Client: q.Touch.Client, Sig: q.Touch.Sig}
-		for i := range keys {
-			if keys[i].ID == q.Touch.Key {
-				if err := trust.CheckAssertion(&keys[i], w.env.Challenge(st.Net), a); err != nil {
+		x := &trust.Assertion{AuthData: q.Touch.Auth, Client: q.Touch.Client, Sig: q.Touch.Sig}
+		check := trust.CheckAssertion
+		if a.hard {
+			check = trust.CheckHard
+		}
+		for i := range a.keys {
+			if a.keys[i].ID == q.Touch.Key {
+				if err := check(&a.keys[i], w.batch.Challenge, x); err != nil {
 					return nil, err
 				}
-				w.env.AddAssertion(keys[i].ID, a)
-				return w.env, nil
+				return w.batch.Confirm(a.keys[i].ID, x), nil
 			}
 		}
-		return nil, errors.New("this security key is not yours or not in the policy")
+		return nil, errors.New("this security key is not yours or not registered")
 	})
 }
 

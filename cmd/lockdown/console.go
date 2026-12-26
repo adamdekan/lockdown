@@ -24,6 +24,7 @@ import (
 	"filippo.io/age"
 	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/node"
+	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/adamdekan/lockdown/internal/trust"
 )
 
@@ -338,39 +339,40 @@ func (c *console) routes(m *http.ServeMux) {
 type consoleCall struct {
 	query map[string][]string
 
-	ID         string            `json:"id"`
-	Kind       string            `json:"kind"`
-	Name       string            `json:"name"`
-	Agent      string            `json:"agent"`
-	User       string            `json:"user"`
-	As         string            `json:"as"`
-	Resource   string            `json:"resource"`
-	Action     string            `json:"action"`
-	Reason     string            `json:"reason"`
-	Session    string            `json:"session"`
-	Profile    string            `json:"profile"`
-	SQL        string            `json:"sql"`
-	Method     string            `json:"method"`
-	Path       string            `json:"path"`
-	Body       string            `json:"body"`
-	YAML       string            `json:"yaml"`
-	Passphrase string            `json:"passphrase"`
-	Admin      string            `json:"admin"`
-	Touch      *touchAnswer      `json:"touch"`
-	Doc        json.RawMessage   `json:"doc"`
-	With       map[string]any    `json:"with"`
-	Fields     map[string]string `json:"fields"`
-	Tags       []string          `json:"tags"`
-	Resources  []string          `json:"resources"`
-	Minutes    int               `json:"minutes"`
-	Hours      int               `json:"hours"`
-	Days       int               `json:"days"`
-	Uses       int               `json:"uses"`
-	Limit      int               `json:"limit"`
-	Port       int               `json:"port"`
-	Threshold  int               `json:"threshold"`
-	Epoch      int64             `json:"epoch"`
-	Approve    bool              `json:"approve"`
+	ID         string               `json:"id"`
+	Kind       string               `json:"kind"`
+	Name       string               `json:"name"`
+	Agent      string               `json:"agent"`
+	User       string               `json:"user"`
+	As         string               `json:"as"`
+	Resource   string               `json:"resource"`
+	Action     string               `json:"action"`
+	Reason     string               `json:"reason"`
+	Session    string               `json:"session"`
+	Profile    string               `json:"profile"`
+	SQL        string               `json:"sql"`
+	Method     string               `json:"method"`
+	Path       string               `json:"path"`
+	Body       string               `json:"body"`
+	YAML       string               `json:"yaml"`
+	Passphrase string               `json:"passphrase"`
+	Admin      string               `json:"admin"`
+	Touch      *touchAnswer         `json:"touch"`
+	Doc        json.RawMessage      `json:"doc"`
+	With       map[string]any       `json:"with"`
+	Fields     map[string]string    `json:"fields"`
+	Tags       []string             `json:"tags"`
+	Keys       []policy.SecurityKey `json:"keys"`
+	Resources  []string             `json:"resources"`
+	Minutes    int                  `json:"minutes"`
+	Hours      int                  `json:"hours"`
+	Days       int                  `json:"days"`
+	Uses       int                  `json:"uses"`
+	Limit      int                  `json:"limit"`
+	Port       int                  `json:"port"`
+	Threshold  int                  `json:"threshold"`
+	Epoch      int64                `json:"epoch"`
+	Approve    bool                 `json:"approve"`
 }
 
 func (q *consoleCall) get(k string) string {

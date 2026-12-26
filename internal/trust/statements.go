@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/adamdekan/lockdown/internal/policy"
 )
 
 // Statement kinds. Ephemeral kinds may be deleted by the control server; for
@@ -31,6 +33,8 @@ type Admin struct {
 	Name      string `json:"name"`
 	Key       string `json:"key"`
 	Recipient string `json:"recipient"` // break-glass recovery recipient for secrets
+	// With security keys, a signature of Key counts only together with one of theirs.
+	SecurityKeys []policy.SecurityKey `json:"security_keys,omitempty"`
 }
 
 // Authority lists who may sign and how many must agree. Epoch 0 is the genesis;
@@ -44,6 +48,7 @@ type Authority struct {
 	Created   time.Time `json:"created"`
 	Nonce     string    `json:"nonce,omitempty"`
 	Range4    string    `json:"range4,omitempty"` // only the first one counts, see Addrs
+	Needs     int       `json:"needs,omitempty"`  // lowest policy.Format that knows all of this
 }
 
 func (a *Authority) Keys() []string {
@@ -53,6 +58,9 @@ func (a *Authority) Keys() []string {
 	}
 	return k
 }
+
+// Check tells whether nodes would take this authority.
+func (a *Authority) Check() error { return a.check() }
 
 func (a *Authority) check() error {
 	seen := map[string]bool{}
@@ -65,7 +73,7 @@ func (a *Authority) check() error {
 	if a.Threshold < 1 || a.Threshold > len(a.Admins) {
 		return errors.New("threshold out of range")
 	}
-	return nil
+	return a.checkKeys()
 }
 
 // Delegation lets the holder of Key enroll nodes, only with these properties.

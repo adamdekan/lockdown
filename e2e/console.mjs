@@ -787,6 +787,84 @@ await check("a signed backup can be downloaded, without a readable secret in it"
   must(t.length > 5000 && !t.includes(readFileSync(RUN + "/secret/tickets-token", "utf8")), "bad backup");
   return t.length + " bytes";
 });
+// The admin key itself. Its thief has the file, the passphrase and a program
+// that knows nothing of security keys.
+const root = ["--admin-dir", RUN + "/net/admin", "--passphrase-file", RUN + "/secret/pass"];
+const admins = async () => { await bob.go("/settings/admins", "Settings"); await btn(bob, /my security keys|Use security keys/, false).click(); return dialog(bob); };
+await check("bob protects the admin key with two security keys, one touch signs everything in force again", async () => {
+  const d = await admins();
+  const add = async (name) => { await d.getByLabel("Name of the key").fill(name); await btn(d, "Register").click(); await d.locator("li", { hasText: name }).getByText("New").waitFor(); };
+  await add("Key ring");
+  must(await btn(d, "Sign with a touch").isDisabled(), "a single key is accepted");
+  await usb.send("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId: blue, enabled: false });
+  const { authenticatorId: spare } = await usb.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "usb", hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
+  await add("Safe");
+  await usb.send("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId: spare, enabled: false });
+  await bob.screenshot({ path: `${shots}/admin-keys.png` });
+  await btn(d, "Sign with a touch").click();
+  const hint = await d.getByRole("status").textContent();
+  await bob.screenshot({ path: `${shots}/admin-keys-touch.png` });
+  await usb.send("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId: blue, enabled: true });
+  await bob.locator("li", { hasText: "with 2 security keys" }).getByText("Protected").waitFor();
+  must(lockdown("alice", "ssh", "lab-deploy@web1", "echo in") === "in\n", "access is gone");
+  return hint;
+});
+await check("a stolen admin key with its passphrase can't publish a policy or let anyone in", async () => {
+  const epoch = () => JSON.parse(lockdown("alice", "status", "--json")).Policy;
+  const before = epoch();
+  const now = ns("ctl1", BIN, "admin", "policy", "apply", RUN + "/policy.yaml", ...root);
+  must(/protected by security keys/.test(now), now);
+  const old = ns("ctl1", process.env.OLD, "admin", "policy", "apply", RUN + "/policy.yaml", "--force", ...root);
+  const token = ns("ctl1", process.env.OLD, "admin", "invite", "--kind", "agent", "--name", "thief-bot", "--user", "bob@acme.test", ...root);
+  for (const r of [old, token]) must(/does not authorize/.test(r), "taken: " + r);
+  must(before > 0 && epoch() === before, `policy ${before}, then ${epoch()}`);
+  return old;
+});
+await check("with a touch bob publishes and invites, a changed answer of the key counts for nothing", async () => {
+  await bob.go("/people?user=dave@acme.test");
+  await dialog(bob).getByRole("checkbox", { name: "leads" }).check();
+  await bob.keyboard.press("Escape");
+  await bob.route("**/api/admin/publish", async (r) => {
+    const b = r.request().postDataJSON();
+    if (b.touch) b.touch.sig = b.touch.sig.slice(0, 20) + (b.touch.sig[20] === "A" ? "B" : "A") + b.touch.sig.slice(21);
+    await r.continue({ postData: JSON.stringify(b) });
+  });
+  await publish(bob);
+  await dialog(bob).getByText(/not valid/).waitFor();
+  await bob.unroute("**/api/admin/publish");
+  await btn(dialog(bob), "Sign and publish").click();
+  await toast(bob, /is in force/);
+  await bob.go("/agents", "AI agents");
+  await btn(bob, "Add agent").click();
+  const d = dialog(bob);
+  await d.getByLabel("Person who answers for it").fill("alice@acme.test");
+  await d.getByLabel("Name", { exact: true }).fill("touched-bot");
+  await btn(d, "Create invitation").click();
+  await d.getByText("Invitation ready").waitFor();
+  writeFileSync(RUN + "/secret/ui2.token", (await d.getByText("Only the token").locator("xpath=..").textContent()).replace("Only the token", "").trim(), { mode: 0o600 });
+  await btn(d, "Done").click();
+  joined = spawn("ip", ["netns", "exec", "ctl2", BIN, "up", "--dir", RUN + "/node/ui-touched", "--userspace", "--name", "touched-bot", "--token-file", RUN + "/secret/ui2.token"], { stdio: "ignore" });
+  await bob.go("/devices", "Devices");
+  await bob.locator("tbody tr", { hasText: "touched-bot" }).getByText("Online").waitFor({ timeout: 40000 });
+});
+await check("stopping still works with the admin key alone", async () => {
+  const r = ns("ctl1", BIN, "admin", "revoke", "agent", "touched-bot", "--reason", "test", ...root);
+  await bob.locator("tbody tr", { hasText: "touched-bot" }).waitFor({ state: "detached" });
+  joined?.kill();
+  return r;
+});
+await check("the protection goes only with a touch of one of the keys", async () => {
+  const d = await admins();
+  await btn(d, "Remove Key ring").click();
+  await btn(d, "Remove Safe").click();
+  await usb.send("WebAuthn.setUserVerified", { authenticatorId: blue, isUserVerified: false });
+  await btn(d, "Remove the protection").click();
+  const pin = await d.getByRole("alert").textContent();
+  await usb.send("WebAuthn.setUserVerified", { authenticatorId: blue, isUserVerified: true });
+  await btn(d, "Remove the protection").click();
+  await bob.getByText("Passphrase only").first().waitFor();
+  return "without PIN: " + pin;
+});
 await check("locking wipes the admin key, the next change asks again", async () => {
   await bob.getByRole("button", { name: /key/ }).filter({ hasText: "open" }).click();
   await btn(bob, "Lock now").click();

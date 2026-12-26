@@ -12,6 +12,7 @@
 | A person's laptop and the passphrase, but not the security key | As above, and refuse, revoke and stop | Approve or start tasks, once the key is in the policy |
 | A gateway | Everything behind that gateway: it holds the credentials and sees sessions in clear. If it serves the phone page, also mislead people who decide there, see below | Change policy, reach resources of other gateway tags, approve or sign for anyone |
 | A person's unlocked phone, without face, finger or PIN | See requests while the page is signed in, at most 15 minutes after its last use | Approve, stop agents |
+| An admin key and its passphrase, but none of its security keys | Revoke, read the policy, open stored credentials in a backup or copy of the state | Change policy or admins, create join tokens, store credentials |
 | One admin key, with a quorum of two or more | Create ordinary join tokens, revoke | Change policy or admins, add gateways |
 
 The gateway is the most valuable target. Give each trust zone its own gateway tag.
@@ -70,7 +71,17 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   out, at most 10 an hour with the token alone, and can give nobody access. Revocations can't be undone,
   the people need a new invitation. Give this machine no other tag.
 - **Keys are files**, locked with a passphrase. There is no TPM or HSM support. Protect the disk.
-- **Security keys** confirm approvals and tasks only. Admin and auditor keys don't use them yet.
+- **Admin keys with security keys** (Settings, Admins). Then nothing an admin signs counts without the touch, on every
+  node. Only revoking stays possible with the admin key alone.
+  - The admin key file also opens the stored credentials, for emergencies without any server. A security key
+    doesn't change that. Keep the file offline, and after a theft rotate the credentials.
+  - Each admin registers at least two keys. Keep one in another place. If an admin loses all of them, enough other admins
+    to reach the quorum can take the protection off. Without them nobody can change the network any more.
+  - An admin without security keys stays the weakest way in. The console lists them.
+  - Versions up to 0.1.2 don't know the rule and would accept the admin key alone. The change is refused while a gateway or service
+    has one of them. Don't install an old version later. The console warns about it.
+  - Lockdown refuses passkeys that say they are synced to other devices. It doesn't check the maker of a key.
+- **Security keys** confirm approvals, tasks and what admins sign. Auditor keys don't use them.
   - A security key has no screen. Malware on the laptop can show you one request and have you
     touch for another. Use a second approver for the critical targets.
   - Accept a new key only after comparing its code by phone or in person. An attacker with

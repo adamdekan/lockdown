@@ -66,7 +66,7 @@ export interface NetState {
   self: { principal: string, user: string, device: string, kind: string, groups: string[], sso: boolean, sso_at?: string, no_node: boolean }
   net: string, net_id: string, domain: string, version: string, online: boolean, link_error?: string
   is_auditor: boolean, admin: KeyState, auditor: KeyState
-  authority: { epoch: number, threshold: number, admins: { name: string, key: string }[] }
+  authority: { epoch: number, threshold: number, admins: { name: string, key: string, security_keys: SecurityKey[], me: boolean }[] }
   policy: Doc | null
   access: Access[], requests: Request[], nodes: NetNode[], tasks: Task[], secrets: SecretInfo[], pending: Pending[], key_offers: KeyOffer[], tokens: Token[]
   findings: Finding[], problems: string[], forwards: Forward[], login_error?: string, services: Record<string, string[]>

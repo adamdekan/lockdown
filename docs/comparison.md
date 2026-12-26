@@ -24,7 +24,7 @@ code is there but no test covers it.
 | Check-in and check-out with exclusive use | Keeper | Low to medium |
 | AI analysis of sessions | Keeper | Low, events can go to a SIEM |
 | LLM gateway with cost control | Tailscale (Aperture) | Medium for agent platforms |
-| Keys sealed in a TPM, hardware keys for admins | Tailscale (TPM), Keeper | High for regulated use. FIDO2 covers approvals and tasks here, not yet the admin key |
+| Keys sealed in a TPM | Tailscale | Medium for regulated use. Admin signatures, approvals and tasks can require a FIDO2 key, device keys are files |
 | Rotation for Active Directory, cloud IAM and more | Keeper | High where used. Here: PostgreSQL, MySQL, MariaDB and SSH keys |
 | Funnel, file sharing, sharing between networks, HTTPS certificates | Tailscale | Low to medium |
 | Web interface that opens on a phone without a computer | Both | Low to medium. A phone can approve, deny and stop agents. The full interface runs on each person's computer, because no server may show a page that asks for admin keys |
@@ -46,7 +46,7 @@ code is there but no test covers it.
 | Kubernetes: kubectl, shell and logs in the browser, rules per namespace and verb, approval of the exact change | Proven with a real cluster |
 | RDP: password never leaves the gateway, watch only, clipboard and folders by rule, recording | Proven with FreeRDP (NLA) and xrdp. **Never tested against Windows itself** |
 | VNC: the same, over checked TLS | Proven with TigerVNC |
-| Hardware keys (FIDO2) for approvals and tasks, required per resource if wanted | Proven in Chromium with a software key. Not tried with a physical key |
+| Hardware keys (FIDO2) for approvals and tasks, required per resource if wanted, and for everything an admin signs | Proven in Chromium with a software key. Not tried with a physical key |
 | Approvals from a phone alone with a passkey (Face ID), deny, stop an agent, bound to one gateway tag | Proven in Chromium with an iPhone's screen and a software passkey. **Not tried on a real iPhone** |
 | Installers: deb, rpm, MSI, macOS app, with a page to join instead of a terminal | Proven on Debian, Fedora and, for the MSI, under Wine. **Never run on real Windows or macOS** |
 | Native iPhone app for approvals | Built as an Xcode project. Its signing code is proven against a real gateway, screens and Secure Enclave are **not tested** |

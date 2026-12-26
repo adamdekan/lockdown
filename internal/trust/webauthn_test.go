@@ -45,7 +45,7 @@ func (k *token) touch(challenge []byte) *Assertion {
 		h := sha256.Sum256(msg)
 		sig, _ = k.priv.Sign(rand.Reader, h[:], crypto.SHA256)
 	}
-	return &Assertion{auth, c, sig}
+	return &Assertion{AuthData: auth, Client: c, Sig: sig}
 }
 
 func TestAssertion(t *testing.T) {

@@ -74,7 +74,7 @@ func (l *Ledger) verified(e *Envelope, s Sig) bool {
 func (l *Ledger) quorum(e *Envelope, a *Authority) bool {
 	n := 0
 	for _, k := range a.Keys() {
-		if l.signedBy(e, k) {
+		if l.byAdmin(e, a, k) {
 			n++
 		}
 	}
@@ -82,7 +82,7 @@ func (l *Ledger) quorum(e *Envelope, a *Authority) bool {
 }
 
 func (l *Ledger) anyAdmin(e *Envelope, a *Authority) bool {
-	return slices.ContainsFunc(a.Keys(), func(k string) bool { return l.signedBy(e, k) })
+	return slices.ContainsFunc(a.Keys(), func(k string) bool { return l.byAdmin(e, a, k) })
 }
 
 func Ephemeral(kind string) bool {
@@ -323,7 +323,8 @@ func (l *Ledger) fold() *State {
 			break
 		}
 		n := parsed[Authority](l, it.Env)
-		if n == nil && l.quorum(it.Env, s.Authority) {
+		if (n == nil || n.Needs > policy.Format) && l.quorum(it.Env, s.Authority) {
+			n = nil
 			s.Unread = fmt.Sprintf("authority epoch %d can't be read", s.Authority.Epoch+1)
 		}
 		if n == nil || n.Prev != s.AuthHash || n.check() != nil || !l.quorum(it.Env, s.Authority) {
@@ -423,7 +424,7 @@ func (l *Ledger) fold() *State {
 		if r == nil {
 			continue
 		}
-		admin := slices.ContainsFunc(s.EverAdmin, func(k string) bool { return l.signedBy(it.Env, k) })
+		admin := l.anyAdminKey(it.Env, s.EverAdmin)
 		if !admin && (r.Kind == "user" || r.Kind == "login") {
 			admin = l.directoryEver(s, it.Env)
 		}
@@ -509,7 +510,7 @@ func (l *Ledger) fold() *State {
 		if decl == nil {
 			continue
 		}
-		ok := slices.Contains(auth.Keys(), sec.By) && l.signedBy(it.Env, sec.By)
+		ok := l.byAdmin(it.Env, auth, sec.By)
 		if n := s.Nodes[sec.By]; !ok && n != nil && n.Kind == "gateway" && n.HasTag(decl.Gateway) && l.signedBy(it.Env, n.SignKey) {
 			ok = true
 			for _, rv := range l.items[KRevoke] {
@@ -711,12 +712,12 @@ func (l *Ledger) standing(s *State, e *Envelope) (int, *Node) {
 			}
 		}
 	case KRevoke:
-		if r := parsed[Revocation](l, e); r != nil && (slices.ContainsFunc(s.EverAdmin, func(k string) bool { return l.signedBy(e, k) }) || len(l.signers(s, e, r)) > 0 || (r.Kind == "user" || r.Kind == "login") && l.directoryEver(s, e)) {
+		if r := parsed[Revocation](l, e); r != nil && (l.anyAdminKey(e, s.EverAdmin) || len(l.signers(s, e, r)) > 0 || (r.Kind == "user" || r.Kind == "login") && l.directoryEver(s, e)) {
 			return 1, nil
 		}
 	case KSecret:
 		if x := parsed[Secret](l, e); x != nil {
-			if slices.Contains(s.Authority.Keys(), x.By) && l.signedBy(e, x.By) {
+			if l.byAdmin(e, s.Authority, x.By) {
 				return 1, nil
 			}
 			if n := s.Nodes[x.By]; n != nil && n.Kind == "gateway" && s.Policy != nil {
@@ -1118,7 +1119,7 @@ func (l *Ledger) Check(e *Envelope) error {
 			}
 		}
 	case KRevoke:
-		if l.anyAdmin(e, st.Authority) {
+		if l.anyAdminKey(e, st.Authority.Keys()) {
 			return nil
 		}
 		for _, n := range st.Nodes {

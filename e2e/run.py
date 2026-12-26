@@ -760,7 +760,7 @@ def console_checks():
     got = [page("/api/state"), page("/api/state", "-b", "__Host-lockdown=x"), page("/api/decide", *post), page("/api/decide", *post, "-H", f"Origin: https://{lab.PHONE}"),
            page("/", "-H", "Host: evil.test"), page("/api/admin/publish", *post)]
     check("the phone page gives strangers nothing: no session, a made-up one, another site, another name, console calls", got == ["401", "401", "403", "401", "421", "405"], got)
-    env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/node22/bin", HOME="/root", LAB=str(RUN), BIN=str(BIN), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
+    env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/node22/bin", HOME="/root", LAB=str(RUN), BIN=str(BIN), OLD=str(released_011()), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
     if app := os.environ.get("LOCKDOWN_PHONE"):
         env["LOCKDOWN_PHONE"] = app
     else:
@@ -1351,15 +1351,21 @@ script -qc 'echo tty $(tty)' /dev/null""", *(["--ro", tool] if not str(tool).sta
     sh(f"pkill -KILL -u {OWNER}; userdel -r {OWNER}", check=False)
 
 
-def upgrade_checks():
-    """A network made with the released 0.1.1 moves to this version, one program at a time."""
-    section("Upgrade of a running network from the released 0.1.1")
-    root, new, old = lab.ROOT.parent, lab.BIN, pathlib.Path("/tmp/lockdown-v0.1.1/lockdown")
+def released_011():
+    """The released 0.1.1, built from its tag."""
+    old = pathlib.Path("/tmp/lockdown-v0.1.1/lockdown")
     if not old.exists():
         src = old.parent / "src"
         src.mkdir(parents=True)
-        sh(f"git archive v0.1.1 | tar x -C {src} && mkdir -p {src}/cmd/lockdown/web {src}/internal/phone/web && touch {src}/cmd/lockdown/web/.keep {src}/internal/phone/web/.keep", cwd=root)
+        sh(f"git archive v0.1.1 | tar x -C {src} && mkdir -p {src}/cmd/lockdown/web {src}/internal/phone/web && touch {src}/cmd/lockdown/web/.keep {src}/internal/phone/web/.keep", cwd=lab.ROOT.parent)
         sh(["go", "build", "-ldflags", "-X github.com/adamdekan/lockdown/internal/mesh.Version=v0.1.1", "-o", str(old), "./cmd/lockdown"], cwd=src)
+    return old
+
+
+def upgrade_checks():
+    """A network made with the released 0.1.1 moves to this version, one program at a time."""
+    section("Upgrade of a running network from the released 0.1.1")
+    new, old = lab.BIN, released_011()
     lab.BIN, lab.RANGE, lab.DNS = old, [], "100.100.100.53"
     lab.NODES["gw1"] = ("gw1", [])
     lab.up()

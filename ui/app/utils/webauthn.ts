@@ -10,14 +10,16 @@ export async function assertion(challenge: string, rpId: string, ids: string[] =
   return { id: b64url(c.rawId), touch: { auth: b64(r.authenticatorData), client: b64(r.clientDataJSON), sig: b64(r.signature) } }
 }
 
-export async function credential(rpId: string, user: string, have: string[], residentKey: ResidentKeyRequirement) {
+export async function credential(rpId: string, user: string, have: string[], residentKey: ResidentKeyRequirement, hard = false) {
   const c = await navigator.credentials.create({ publicKey: {
     rp: { id: rpId, name: 'Lockdown' }, user: { id: crypto.getRandomValues(new Uint8Array(16)), name: user, displayName: user },
     challenge: crypto.getRandomValues(new Uint8Array(32)), pubKeyCredParams: [-7, -8, -257].map(alg => ({ type: 'public-key' as const, alg })),
     authenticatorSelection: { userVerification: 'required', residentKey }, attestation: 'none', timeout: 100000,
     excludeCredentials: have.map(id => ({ type: 'public-key' as const, id: unb64(id) }))
   } }) as PublicKeyCredential
-  const key = (c.response as AuthenticatorAttestationResponse).getPublicKey()
+  const r = c.response as AuthenticatorAttestationResponse
+  if (hard && new Uint8Array(r.getAuthenticatorData())[32]! & 8) throw new Error('This is a passkey that can be copied to other devices. Use a key that stays in its hardware.')
+  const key = r.getPublicKey()
   if (!key) throw new Error('This key uses a kind of signature that Lockdown can\'t check.')
   return { id: b64url(c.rawId), key: b64url(key) }
 }

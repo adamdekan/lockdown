@@ -482,6 +482,9 @@ func (s *Server) put(ctx context.Context, c *Caller, r *http.Request, body []byt
 					m.Sigs = append(m.Sigs, x)
 				}
 			}
+			if c.Admin || s.returning(c) {
+				m.AddTouches(e)
+			}
 			if len(m.Sigs) == len(old.Env.Sigs) {
 				return map[string]int64{"rev": old.Rev}, 0, nil
 			}

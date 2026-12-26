@@ -28,6 +28,7 @@ func (c *console) adminRoutes(api func(string, func(context.Context, *consoleCal
 		if _, err := checkPolicy(d); err != nil {
 			return nil, err
 		}
+		ctx = c.withTouch(ctx, q)
 		return c.asAdmin(ctx, func(a *adminCtx) (any, error) {
 			if a.st.Policy != nil && a.st.Policy.Epoch != q.Epoch {
 				return nil, fmt.Errorf("policy %d was published meanwhile, your draft is based on %d. Review the difference first", a.st.Policy.Epoch, q.Epoch)
@@ -40,6 +41,7 @@ func (c *console) adminRoutes(api func(string, func(context.Context, *consoleCal
 		if q.Uses < 1 || q.Uses > 1000 || q.Hours < 1 || q.Hours > 24*30 || q.Days < 0 || q.Days > 3650 {
 			return nil, errors.New("a token works 1 to 1000 times, for up to 30 days")
 		}
+		ctx = c.withTouch(ctx, q)
 		return c.asAdmin(ctx, func(a *adminCtx) (any, error) {
 			t, id, err := a.invite(ctx, q.Kind, q.User, q.Name, q.Tags, q.Uses, time.Duration(q.Hours)*time.Hour, time.Duration(q.Days)*24*time.Hour)
 			need := 0
@@ -53,6 +55,7 @@ func (c *console) adminRoutes(api func(string, func(context.Context, *consoleCal
 		return c.asAdmin(ctx, func(a *adminCtx) (any, error) { return nil, a.revoke(ctx, q.Kind, q.Name, q.Reason) })
 	})
 	api("POST /api/admin/secret", func(ctx context.Context, q *consoleCall) (any, error) {
+		ctx = c.withTouch(ctx, q)
 		return c.asAdmin(ctx, func(a *adminCtx) (any, error) {
 			if a.st.Policy == nil || a.st.Policy.Secret(q.Name) == nil {
 				return nil, errors.New("this secret is not in the policy that is in force")
@@ -69,6 +72,7 @@ func (c *console) adminRoutes(api func(string, func(context.Context, *consoleCal
 		})
 	})
 	api("POST /api/admin/cosign", func(ctx context.Context, q *consoleCall) (any, error) {
+		ctx = c.withTouch(ctx, q)
 		return c.asAdmin(ctx, func(a *adminCtx) (any, error) {
 			if !slices.Contains([]string{trust.KPolicy, trust.KAuthority, trust.KDelegation}, q.Kind) {
 				return nil, errors.New("this can't be cosigned")
@@ -89,6 +93,7 @@ func (c *console) adminRoutes(api func(string, func(context.Context, *consoleCal
 				return nil, errors.New("this is not the admin.pub file of a new admin")
 			}
 		}
+		ctx = c.withTouch(ctx, q)
 		return c.asAdmin(ctx, func(a *adminCtx) (any, error) {
 			need := a.st.Authority.Threshold - 1
 			n, err := a.changeAuthority(ctx, add, q.Name, q.Threshold, false)
@@ -99,9 +104,23 @@ func (c *console) adminRoutes(api func(string, func(context.Context, *consoleCal
 		})
 	})
 	api("POST /api/admin/resign", func(ctx context.Context, q *consoleCall) (any, error) {
+		ctx = c.withTouch(ctx, q)
 		return c.asAdmin(ctx, func(a *adminCtx) (any, error) {
 			done, err := a.resign(ctx)
 			return map[string]int{"signed": len(done)}, err
+		})
+	})
+	api("POST /api/admin/keys", func(ctx context.Context, q *consoleCall) (any, error) {
+		ctx = c.withTouch(ctx, q)
+		return c.asAdmin(ctx, func(a *adminCtx) (any, error) {
+			need := a.st.Authority.Threshold - 1
+			var err error
+			if q.Name != "" {
+				_, err = a.unprotect(ctx, q.Name)
+			} else {
+				_, err = a.protect(ctx, q.Keys)
+			}
+			return map[string]any{"need": need}, err
 		})
 	})
 	raw("POST /api/admin/backup", func(w http.ResponseWriter, r *http.Request) {
@@ -397,7 +416,7 @@ func (c *console) history(ctx context.Context, _ *consoleCall) (any, error) {
 		}
 		v := version{Epoch: d.Epoch, Created: d.Created, Signers: []string{}, Active: it.Env.Hash() == st.PolicyHash, YAML: yamlText(d)}
 		for _, a := range st.Authority.Admins {
-			if it.Env.SignedBy(st.Net, a.Key) {
+			if st.Authority.Signed(st.Net, it.Env, a.Key) {
 				v.Signers = append(v.Signers, a.Name)
 			}
 		}

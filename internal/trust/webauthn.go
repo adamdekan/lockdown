@@ -31,6 +31,9 @@ type Assertion struct {
 	AuthData []byte `json:"auth"`
 	Client   []byte `json:"client"`
 	Sig      []byte `json:"sig"`
+	// Path leads from this statement to what was signed, when one touch stood
+	// for several. Only admins can do that, see Batch.
+	Path [][]byte `json:"path,omitempty"`
 }
 
 // KeyOffer is a person's wish to use a security key. It has no effect until an

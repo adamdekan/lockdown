@@ -12,5 +12,6 @@ useHead({ titleTemplate: t => t ? `${t} · ${net.value?.net || 'Lockdown'}` : 'L
     <SignDialog />
     <UnlockDialog />
     <PublishReview v-if="net" />
+    <TouchHint float />
   </UApp>
 </template>
