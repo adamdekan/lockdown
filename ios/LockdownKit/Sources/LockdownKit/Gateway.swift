@@ -32,6 +32,8 @@ public struct GatewayError: LocalizedError, Sendable {
     public let status: Int
     public let message: String
     public var errorDescription: String? { message }
+
+    public init(status: Int, message: String) { (self.status, self.message) = (status, message) }
 }
 
 /// The link in the code that the computer shows.
