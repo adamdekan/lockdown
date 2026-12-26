@@ -1,0 +1,11 @@
+# Lets "lockdown agent run" build the walls around an agent. It takes nothing
+# away from lockdown itself. What runs inside the walls can't make new ones or
+# mount anything, a filter for system calls sees to that.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile lockdown /usr/bin/lockdown flags=(unconfined) {
+  userns,
+
+  include if exists <local/lockdown>
+}

@@ -289,6 +289,49 @@
       "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
       "apiVersion": "2023-02-01",
       "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/ed9847bf-333d-5902-b038-8da1f2fddd55')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: A confined agent tries to reach many places it may not",
+        "description": "It may follow injected instructions or look for a way to send data out. Stop it with lockdown kill agent NAME and read what it was working on.",
+        "severity": "High",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType == \"agent.egress\" and Outcome == \"deny\"\n| summarize arg_max(TimeGenerated, *) by EventId\n| summarize Places = make_set(tostring(Detail[\"to\"]), 50), Sponsor = take_any(AccountableUser), TimeGenerated = max(TimeGenerated) by Principal\n| where array_length(Places) >= 5\n",
+        "queryFrequency": "PT15M",
+        "queryPeriod": "PT60M",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "Exfiltration",
+          "CommandAndControl"
+        ],
+        "techniques": [
+          "T1041"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Account",
+            "fieldMappings": [
+              {
+                "identifier": "Name",
+                "columnName": "Principal"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
       "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/389970be-0b17-51be-a903-c7eb52b66ef6')]",
       "dependsOn": [
         "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"

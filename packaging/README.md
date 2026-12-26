@@ -31,6 +31,12 @@ On Linux, `sudo lockdown up` as a service gives all programs access instead. Don
 The command line is `C:\Program Files\Lockdown\lockdown.exe` on Windows, which isn't added to PATH. On macOS link it once:
 `sudo ln -s /Applications/Lockdown.app/Contents/MacOS/lockdown-app /usr/local/bin/lockdown`
 
+## Confined agents on Ubuntu
+
+Ubuntu 23.10 and newer let a program build walls around another one only if it has an AppArmor profile. The package installs
+one for `/usr/bin/lockdown`. If you put the program elsewhere, copy [linux/apparmor](linux/apparmor) to `/etc/apparmor.d/lockdown`,
+change the path in it and run `sudo apparmor_parser -r /etc/apparmor.d/lockdown`. Other systems don't need this.
+
 ## For a server
 
 The Linux packages bring the services `lockdown` (node or gateway) and `lockdown-control`. Neither starts by itself.
@@ -54,4 +60,5 @@ except for the MSI, which carries a new ID each time.
 - Debian 13 and Fedora: install, update, remove. Control server and gateway as real services under systemd.
 - The MSI under Wine: silent install, start menu entry, the program, the page to join, removal.
 - The app itself in the end-to-end test, on Linux, as a user without rights.
-- **Not tested:** a real Windows, macOS, ARM packages.
+- The AppArmor profile compiles with the parser of Ubuntu 24.04. A kernel that enforces it wasn't available.
+- **Not tested:** a real Windows, macOS, ARM packages, confined agents on a real Ubuntu desktop.

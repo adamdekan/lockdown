@@ -58,6 +58,7 @@ Installers for Linux, Windows and macOS, and an icon that needs no terminal: [pa
 | Approve in the terminal | `lockdown approve ID` |
 | Give an agent a mandate | `lockdown task triage-bot --purpose "..." --resources orders-db --for 30m` |
 | Cut an agent off | `lockdown kill agent triage-bot` |
+| Start an AI agent so that it can't use your own access | `lockdown agent run -- COMMAND`, see [below](#run-an-agent-confined) |
 | Connect an AI agent | MCP server over stdio: `lockdown mcp` |
 | Check the log, replay a session | `lockdown audit verify`, `lockdown replay SESSION` |
 | Hand the log to Splunk, Sentinel or another SIEM | `lockdown audit forward`, see [deploy/siem](deploy/siem/README.md) |
@@ -114,6 +115,35 @@ lockdown control --dir server --recordings-key FILE \
 ```
 
 Tested with the Versity S3 gateway, not yet with AWS itself.
+
+### Run an agent confined
+
+An agent that you start on your laptop runs as you. It can read your SSH keys, use your open sessions and look at
+your other projects. This starts it without any of that:
+
+```sh
+lockdown admin invite --kind agent --name desk-bot --user you@example.com > bot.token
+cd ~/work/app
+lockdown agent run --token-file bot.token -- COMMAND        # the token only the first time
+```
+
+Inside it has:
+
+- **Files:** the project folder, a home of its own that stays between runs, and the installed programs to read only.
+  Name more folders with `--ro` or `--rw`. Files such as `.env` and `*.pem` look empty, more with `--hide`.
+- **Network:** resources of Lockdown under the agent's own identity, with tasks and approvals as always, and the
+  internet hosts that the signed policy names. There is no other way out.
+- **Nothing of yours:** no keys, no environment variables except those named with `--env`, no other processes.
+
+```yaml
+agent_hosts:
+  desk-bot: [api.example.com, "*.npmjs.org", "git.example.com:443"]   # "*" as the name means every agent
+```
+
+Start, end and each address it asked for are in the signed log. When it changed files that other programs run by
+themselves later, such as git hooks or `package.json`, you are told at the end. **Linux only so far.** It needs no root
+and doesn't start if a wall can't be built. On Ubuntu 24.04 the package brings the needed permission. What stays
+possible: it can damage the project folder, and send what it reads there to every host you allow.
 
 ### Beside Tailscale or another VPN
 
@@ -245,7 +275,7 @@ PostgreSQL, OpenSSH, nftables, iperf3 and tcpdump, plus Dex in `/opt/dex-bin`
 (or `DEX_BIN`), the root file system of the MySQL 8.4 image in `/opt/mysql84`, Docker with kind and
 kubectl, and the packages mariadb-server, freerdp3-x11, freerdp3-shadow-x11, xrdp,
 tigervnc-standalone-server, tigervnc-viewer, xvfb, icewm, xterm, xdotool and xclip. The browser part needs Node with Playwright
-and `npm ci` in `ui`. `e2e/demo.py` fills a running lab with activity to look at.
+and `npm ci` in `ui`. The section about Tailscale needs `tailscale`, `tailscaled`, `derper` and `headscale` in `/opt/tailscale`. `e2e/demo.py` fills a running lab with activity to look at.
 
 ## Layout
 

@@ -9,7 +9,7 @@ import (
 // that adds something to Doc, or that gives something there a new meaning.
 // Nodes say in their presence which one they can read. Version 0.1.1 and older
 // say nothing and count as 1.
-const Format = 3
+const Format = 4
 
 // since says which parts of a policy need a newer format than 1. A part is a
 // field, or a field and its value: "resources.type=mssql". A test fails when a
@@ -18,6 +18,7 @@ var since = map[string]int{
 	"needs":             2,
 	"recordings":        3,
 	"directory":         3,
+	"agent_hosts":       4,
 	"log_readers":       3,
 	"oidc.groups":       3,
 	"oidc.groups_age":   3,

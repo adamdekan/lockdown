@@ -14,6 +14,7 @@ code is there but no test covers it.
 | SQL Server, MongoDB, Oracle, Snowflake | Both, varying lists | High where used. Raw TCP works, without credential handling or recording |
 | Kubernetes operator | Tailscale | Medium. Access to the cluster API is there |
 | Signed installers with updates, tray icon, and a VPN app for phones | Both | High for a wide rollout. Unsigned installers are there, and approving from a phone works without an app |
+| Confining agents on macOS and Windows | Neither | Medium. `lockdown agent run` works on Linux only. Use a Linux container or virtual machine there |
 | Kernel mode on macOS and Windows | Tailscale | There it runs in user space with a local proxy, and only the build is checked |
 | Creating devices and rights from a directory | Both | Low to medium. Groups and leavers come from the identity provider, an invitation is still signed by an admin |
 | Device posture | Tailscale | Medium |

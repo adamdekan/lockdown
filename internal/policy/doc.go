@@ -73,6 +73,9 @@ type Doc struct {
 	// Directory are tags of services that take messages about leavers from the
 	// identity provider (SCIM). They can take access away and never give any.
 	Directory []string `json:"directory,omitempty" yaml:"directory"`
+	// AgentHosts are the addresses outside the network that a confined agent
+	// may reach, by agent name or "*" for all: host, *.host or host:port.
+	AgentHosts map[string][]string `json:"agent_hosts,omitempty" yaml:"agent_hosts"`
 	// Recordings limits how long recordings are kept.
 	Recordings *Recordings `json:"recordings,omitempty" yaml:"recordings"`
 	// LogReaders are tags of services that may read the log, but no recordings.
@@ -370,6 +373,16 @@ func (d *Doc) Normalize() error {
 			return err
 		}
 	}
+	for a, hs := range d.AgentHosts {
+		if a != "*" && !ValidName(a) {
+			return fmt.Errorf("agent_hosts: %q is not the name of an agent", a)
+		}
+		for _, h := range hs {
+			if !agentHost.MatchString(h) {
+				return fmt.Errorf("agent_hosts: %q must be a host name, *.name or either with :port", h)
+			}
+		}
+	}
 	for _, t := range slices.Concat(d.LogReaders, d.Directory) {
 		if !ValidTag(t) {
 			return fmt.Errorf("log_readers and directory: %q is not a tag", t)
@@ -583,6 +596,13 @@ func (d *Doc) Normalize() error {
 		}
 	}
 	return nil
+}
+
+var agentHost = regexp.MustCompile(`^(\*\.)?[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$`)
+
+// HostsOf lists what a confined agent may reach outside.
+func (d *Doc) HostsOf(agent string) []string {
+	return slices.Concat(d.AgentHosts["*"], d.AgentHosts[agent])
 }
 
 // ProvidedGroups turns the groups of the identity provider into ours.

@@ -18,6 +18,11 @@ auditors:
 # phones:
 #   - {host: approve.example.com, gateway: "tag:gw"}
 
+# Hosts on the internet that an agent may reach when it is started with
+# "lockdown agent run". Everything else is closed. Without a port, 443 is meant.
+# agent_hosts:
+#   helper: [api.example.com, "*.npmjs.org"]
+
 # An example you can switch on: a web service on this host, reached through the
 # gateway. Store its token with:
 #   lockdown admin secret put demo-token --value-file FILE

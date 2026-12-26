@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adamdekan/lockdown/internal/audit"
 	"github.com/adamdekan/lockdown/internal/mesh"
 	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/trust"
@@ -156,6 +157,20 @@ func (n *Node) serveLocal(ctx context.Context) error {
 			return
 		}
 		w.Write(b)
+	})
+	// What the walls around an agent notice. They stand outside of it, and
+	// the agent inside can't reach this path.
+	m.HandleFunc("POST /audit/agent", func(w http.ResponseWriter, r *http.Request) {
+		var e audit.Event
+		err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&e)
+		if err == nil && (n.ID.Node.Kind != "agent" || !strings.HasPrefix(e.Type, "agent.")) {
+			err = errors.New("only about an agent of this node")
+		}
+		if err == nil {
+			self := n.ID.Node
+			err = n.Audit.Append(&audit.Event{Type: e.Type, Outcome: e.Outcome, Action: e.Action, Session: e.Session, Detail: e.Detail, Principal: "agent:" + self.Name, User: self.User, Node: self.ID})
+		}
+		reply(w, map[string]bool{"ok": true}, err)
 	})
 	m.HandleFunc("GET /seen", func(w http.ResponseWriter, r *http.Request) {
 		v, err := n.Ctl.Seen(r.Context())

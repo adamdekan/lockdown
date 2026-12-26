@@ -862,7 +862,8 @@ def down():
         sh(f"ip netns del {n}", check=False)
         shutil.rmtree(f"/etc/netns/{n}", ignore_errors=True)
     sh("pkill -KILL -u lab-desk", check=False)
-    for u in ("lab-deploy", "lab-legacy", "lab-desk"):
+    sh("pkill -KILL -u lab-owner", check=False)
+    for u in ("lab-deploy", "lab-legacy", "lab-desk", "lab-owner"):
         sh(f"userdel -r {u}", check=False)
     shutil.rmtree(RUN, ignore_errors=True)
 

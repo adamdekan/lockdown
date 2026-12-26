@@ -32,6 +32,7 @@ export interface Doc {
   relays?: { url: string, stun?: string }[]
   oidc?: { issuer: string, client_id: string, claim?: string, max_age: string, ca?: string, redirect_port?: number, groups?: Record<string, string[]>, groups_age?: string }
   directory?: string[]
+  agent_hosts?: Record<string, string[]>
   dns: { upstreams?: string[], split?: Record<string, string> }
   groups?: Record<string, string[]>
   auditors?: { user: string, recipient: string }[]

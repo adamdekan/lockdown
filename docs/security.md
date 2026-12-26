@@ -7,6 +7,7 @@
 | Control server and its database | See names, addresses, policy text, who asked for what kind of access and when. Withhold or delay updates, including revocations. Stop new approvals | Forge policy, identities or approvals. Read secrets, request details, SQL, commands or recordings. Change or cut the log unnoticed, as long as gateways can be asked |
 | Relay | See which nodes talk, when and how much. Drop packets | Read or change traffic |
 | An AI agent, or its host | Use what its task and policy allow at that moment, once per approval where that is set | Get a credential, extend its task, approve, act for its sponsor |
+| An agent that you started confined | Use its own rights and the hosts allowed for it, change the project folder | Use your keys, sessions, other files and local services |
 | A person's laptop, without the passphrase | Use that person's standing access until revoked | Approve, start tasks, kill |
 | A person's laptop and the passphrase, but not the security key | As above, and refuse, revoke and stop | Approve or start tasks, once the key is in the policy |
 | A gateway | Everything behind that gateway: it holds the credentials and sees sessions in clear. If it serves the phone page, also mislead people who decide there, see below | Change policy, reach resources of other gateway tags, approve or sign for anyone |
@@ -17,6 +18,14 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 
 ## Limits you must know
 
+- **Confined agents** (`lockdown agent run`, Linux) share the kernel with you. A flaw in the kernel can be a way out. For
+  code that you must assume to be hostile, use a virtual machine of its own and run the agent's node there.
+  - An allowed host is a way for data to leave. Allow few, and none that accept uploads from anybody.
+  - The agent can change the project. What you run there afterwards runs as you: read the changes first. Git hooks,
+    the git configuration and editor settings that exist at the start can't be changed, others are named at the end.
+  - Hidden files are found by their name. A password in another file of the project is readable, also in the git history.
+  - Sockets inside the project folder can be used by the agent.
+  - An agent started in any other way than this one is not confined.
 - **Withheld revocations.** `offline_max` in the policy (24 hours by default, set it
   lower for critical systems) ends access when a gateway reaches **no** control server.
   It doesn't help against a **hostile** one that answers but leaves out a revocation. If you

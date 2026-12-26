@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	"github.com/adamdekan/lockdown"
+	"github.com/adamdekan/lockdown/internal/cage"
 	"github.com/adamdekan/lockdown/internal/mesh"
 	"golang.org/x/term"
 )
@@ -58,6 +59,7 @@ func init() {
 		"forward":    {"forward RESOURCE:PORT --listen ADDR", "forward a local port", cmdForward},
 		"nc":         {"nc HOST PORT", "connect stdin and stdout to a mesh address", cmdNC},
 		"run":        {"run -- COMMAND", "run a program with mesh access through the local proxy", cmdRun},
+		"agent":      {"agent run [--project DIR] -- COMMAND", "run an AI agent so that it can use only its own access", cmdAgent},
 		"secret":     {"secret reveal|rotate NAME", "use the vault", cmdSecret},
 		"mcp":        {"mcp", "serve agent tools over MCP on stdio", cmdMCP},
 		"audit":      {"audit verify|tail|forward", "check and read the audit log, or hand it to a SIEM", cmdAudit},
@@ -76,6 +78,17 @@ func main() {
 	// The icon on a desktop starts the program under this name.
 	if n := strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe"); n == "lockdown-app" {
 		os.Args = append([]string{os.Args[0], "app"}, os.Args[1:]...)
+	}
+	if len(os.Args) > 1 && (os.Args[1] == "cage-setup" || os.Args[1] == "cage-init") { // steps of "agent run", never typed by hand
+		f := cage.Setup
+		if os.Args[1] == "cage-init" {
+			f = cage.Init
+		}
+		if err := f(); err != nil {
+			fmt.Fprintln(os.Stderr, "lockdown:", err)
+			os.Exit(1)
+		}
+		return
 	}
 	if len(os.Args) < 2 || os.Args[1] == "help" || os.Args[1] == "-h" || os.Args[1] == "--help" {
 		names := make([]string, 0, len(commands))

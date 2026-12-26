@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../dist"
 D=$PWD
 docker run --rm -v "$D:/d:ro" debian:13-slim sh -ec 'dpkg -i /d/lockdown_*_amd64.deb >/dev/null; lockdown version; mkdir -p /var/lib/lockdown; echo x > /var/lib/lockdown/keep
   dpkg -r lockdown >/dev/null; test ! -e /usr/bin/lockdown; test -e /var/lib/lockdown/keep; echo "Debian: installed and removed, keys kept"'
+docker run --rm -v "$D:/d:ro" ubuntu:24.04 sh -ec 'mkdir -p /etc/apparmor.d/abi; touch /etc/apparmor.d/abi/4.0; dpkg -i /d/lockdown_*_amd64.deb >/dev/null; test -e /etc/apparmor.d/lockdown; dpkg -r lockdown >/dev/null; test ! -e /etc/apparmor.d/lockdown; echo "Ubuntu: profile for confined agents installed and removed"'
 docker run --rm -v "$D:/d:ro" fedora:latest sh -ec 'rpm -i --nosignature /d/lockdown-*.x86_64.rpm; lockdown version; rpm -V lockdown; rpm -U --force --nosignature /d/lockdown-*.x86_64.rpm
   rpm -e lockdown; test ! -e /usr/bin/lockdown; echo "Fedora: installed, updated and removed"'
 # This image of kind runs systemd, so the services are real.

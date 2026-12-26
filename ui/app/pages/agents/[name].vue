@@ -12,6 +12,7 @@ const { data: log } = usePoll(() => net.value.is_auditor ? api.get<{ events: Aud
 const { data: matrix } = usePoll(() => api.get<{ who: string, cells: Cell[] }[]>('matrix'), 0)
 const cells = computed(() => (matrix.value?.find(m => m.who === 'agent:' + name)?.cells || []).filter(c => c.outcome !== 'deny'))
 const tasking = ref()
+const hosts = computed(() => [...new Set([...(net.value.policy?.agent_hosts?.[name] || []), ...(net.value.policy?.agent_hosts?.['*'] || [])])])
 const mcp = computed(() => JSON.stringify({ mcpServers: { lockdown: { command: 'lockdown', args: ['mcp'] } } }, null, 2))
 </script>
 
@@ -48,6 +49,13 @@ const mcp = computed(() => JSON.stringify({ mcpServers: { lockdown: { command: '
             <li v-for="c in cells" :key="c.resource + c.action + c.login" class="flex items-center gap-2"><span class="flex-1 min-w-0 truncate">{{ actionName(c.action) }} <span class="text-muted">on {{ c.resource }}</span></span><Outcome :value="c.outcome" :limited="c.limited" /></li>
             <li v-if="matrix && !cells.length" class="text-muted">No rule gives it anything without a specific command, path or tool.</li>
           </ul>
+        </Panel>
+        <Panel title="Start it confined" text="On Linux">
+          <p class="text-sm text-muted mb-3">Run this in the project folder. The agent then sees that folder and its own access, nothing of yours: no keys, no sessions, no other files.</p>
+          <CopyBox text="lockdown agent run -- COMMAND" />
+          <p class="text-sm font-medium mt-4 mb-1.5">Internet hosts it may reach</p>
+          <div v-if="hosts.length" class="flex flex-wrap gap-1.5"><UBadge v-for="h in hosts" :key="h" color="neutral" variant="soft" size="sm" class="mono">{{ h }}</UBadge></div>
+          <p v-else class="text-sm text-muted">None. An admin can name some in the policy under <span class="mono">agent_hosts</span>.</p>
         </Panel>
         <Panel title="Connect it">
           <p class="text-sm text-muted mb-3">Add this to the MCP settings of the agent, on the machine where it runs as its own user.</p>

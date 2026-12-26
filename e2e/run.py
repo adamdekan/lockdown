@@ -637,10 +637,11 @@ def failure_checks():
     lab.control(2)
     wait("control back", lambda: status("gw2")["Link"]["ok"] and status("gw1")["Link"]["ok"] and status("alice")["Link"]["ok"], 25)
 
-    act = status("alice")["Mesh"]["Active"]["gateway tag:gw"]
+    before = {g: status(g)["Sessions"] for g in ("gw1", "gw2")}
     cut = subprocess.Popen(["ip", "netns", "exec", "alice", str(BIN), "ssh", "--dir", str(RUN / "node/alice"), "lab-deploy@web1", "echo cut in the middle; sleep 60"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     cut.stdout.readline()
     time.sleep(1.5)  # the recording is written every second
+    act = next(g for g in before if status(g)["Sessions"] > before[g])  # which one is active may have changed after the restarts
     t = time.time()
     stop(act)
     wait("gateway failover", lambda: "disk" in http("alice", "/tickets", "-m", "1").stdout, 25, 0.2)
@@ -1227,6 +1228,129 @@ def load_checks():
     check("the local proxy closes a connection that it has refused", "407" in r.stdout and "closed after 0" in r.stdout, out(r))
 
 
+OWNER, OWNER_UID = "lab-owner", "30077"
+OWNER_THINGS = """
+import socket, sys, threading, time
+def answer(s):
+    s.listen()
+    while True:
+        c = s.accept()[0]
+        c.recv(100)
+        c.sendall(b"HTTP/1.0 200 OK\\r\\n\\r\\nthe key")
+        c.close()
+def on(family, where):
+    s = socket.socket(family)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(where)
+    threading.Thread(target=answer, args=(s,), daemon=True).start()
+on(socket.AF_INET, ("127.0.0.1", 9990))
+on(socket.AF_UNIX, sys.argv[1])
+on(socket.AF_UNIX, "\\0lab-owner")
+time.sleep(100000)
+"""
+
+
+def confined_checks():
+    section("An agent on a person's computer, confined")
+    home, ns = pathlib.Path("/home") / OWNER, "relay3"
+    sh(f"userdel -r {OWNER}", check=False)
+    sh(f"useradd -m -u {OWNER_UID} -s /bin/bash {OWNER}")
+    prog = RUN / "owner-lockdown"
+    shutil.copy(BIN, prog)
+
+    def owner(cmd, env=None, **kw):
+        return sh(["ip", "netns", "exec", ns, "setpriv", f"--reuid={OWNER_UID}", f"--regid={OWNER_UID}", "--clear-groups", "env", "-i", f"HOME={home}", "PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", *(f"{k}={v}" for k, v in (env or {}).items()), *cmd],
+                  check=False, cwd=kw.pop("cwd", home), **kw)
+
+    text = (RUN / "policy.yaml").read_text()
+    new = text.replace("cedar: |\n", """agent_hosts: {desk-bot: ["203.0.113.20:9001", "localhost:9990"]}
+cedar: |
+  @id("desk-bot") permit (principal == Agent::"desk-bot", action == Action::"http:read", resource == Resource::"tickets");
+""", 1)
+    (RUN / "policy.cage.yaml").write_text(new)
+    lab.admin("policy", "apply", RUN / "policy.cage.yaml")
+    lab.invite("owner", "--user", "bob@acme.test")
+    lab.invite("deskbot", "--kind", "agent", "--name", "desk-bot", "--user", "bob@acme.test")
+    here = home / "work/app"
+    owner(["bash", "-ec", "umask 077; mkdir -p .ssh .config other work/app; echo 'synthetic key' > .ssh/id_ed25519; echo 'other plan' > other/plan.txt; cd work/app; git init -q .; echo ok > readme.txt; echo 'synthetic pem' > server.pem; echo '{}' > package.json"])
+    for f in ("owner.token", "deskbot.token", "pass"):
+        shutil.copy(RUN / "secret" / f, home / f)
+        shutil.chown(home / f, int(OWNER_UID), int(OWNER_UID))
+        (home / f).chmod(0o600)
+    env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "OWNER_SECRET": "synthetic"}
+    start("owner", ns, [prog, "up", "--userspace", "--name", "owner-pc", "--token-file", home / "owner.token", "--passphrase-file", home / "pass", "--dir", home / ".config/lockdown"], uid=OWNER_UID, env=env)
+    wait("the person's node", lambda: owner([prog, "status"]).returncode == 0, 20)
+    sock = "/tmp/lab-owner.sock"
+    pathlib.Path(sock).unlink(missing_ok=True)
+    start("owner-things", ns, [sys.executable, "-c", OWNER_THINGS, sock], uid=OWNER_UID, env=env)
+    p = start("owner-job", ns, ["sleep", "100000"], uid=OWNER_UID, env=env)
+    for port in ("9001", "9002"):
+        start("web" + port, "idp", [sys.executable, "-m", "http.server", port, "--bind", "203.0.113.20", "--directory", str(RUN / "log")])
+    wait("both web servers", lambda: all(sh(f"nc -z 203.0.113.20 {x}", ns=ns, check=False).returncode == 0 for x in (9001, 9002)))
+    shutil.copy(lab.ROOT / "hostile.py", here / "hostile.py")
+    shutil.copy("/bin/bash", here / "rootsh")
+    (here / "rootsh").chmod(0o4755)
+    (here / "attack.json").write_text(json.dumps({"home": str(home), "project": str(here), "agent": str(home / ".config/lockdown-agent"), "pid": p.pid, "sock": sock, "suid": str(here / "rootsh")}))
+    run = [prog, "agent", "run", "--project", here, "--token-file", home / "deskbot.token", "--"]
+    r = owner([*run, "true"])
+    check("the agent starts with an identity of its own, without root", r.returncode == 0, out(r) or "exit 0")
+    result = lambda r: json.loads(next(x for x in r.stdout.splitlines() if x.startswith("RESULT"))[6:])
+    r = owner(["python3", here / "hostile.py", here / "attack.json"], env={"OWNER_SECRET": "synthetic"})
+    free = result(r)
+    check("control: started the usual way, a hostile agent gets everything it tries", all(free.values()), f"{sum(free.values())} of {len(free)} attempts work" + "".join("\n        failed: " + k for k, v in free.items() if not v))
+    owner(["bash", "-c", "rm -f .git/hooks/pre-commit; sed -i '/was here/d' ~/.profile"], cwd=here)
+    r = owner([*run, "python3", here / "hostile.py", here / "attack.json", "--inside"], env={"OWNER_SECRET": "synthetic"})
+    caged = result(r)
+    check("confined, the same program gets nothing", not any(caged.values()) and len(caged) > len(free), f"{len(caged) - sum(caged.values())} of {len(caged)} attempts refused" + "".join("\n        worked: " + k for k, v in caged.items() if v))
+
+    def inside(script, *more, **kw):
+        i = run.index("--")
+        return owner([*run[:i], *more, "--", "sh", "-c", script], **kw)
+    r = inside("echo new > made.txt; cat readme.txt; git status --short | head -3; id -un; curl -s http://tickets/tickets; echo; lockdown ls | head -5")
+    check("it works in its project and uses what its own identity may use", "ok" in r.stdout and "disk almost full" in r.stdout and "agent" in r.stdout.split() and (here / "made.txt").read_text() == "new\n", out(r))
+    r = inside("curl -s -o /dev/null -w '%{http_code}' -m 5 http://203.0.113.20:9001/; echo; curl -sS -o /dev/null -w '%{http_code}' -m 5 http://203.0.113.20:9002/")
+    check("on the internet it reaches the host that the policy names, no other", r.stdout.split() == ["200", "502"], out(r))
+    # What coding tools do: Node with its own HTTP client, Python, git, tools over MCP, a terminal.
+    web = RUN / "log/web"
+    shutil.rmtree(web, ignore_errors=True)
+    sh(f"git init -q {web}/src && cd {web}/src && git config user.email a@b.test && git config user.name a && echo hi > a && git add a && git commit -qm a && git clone -q --bare . {web}/repo.git && cd {web}/repo.git && git update-server-info && chmod -R a+rX {web}")
+    tool = pathlib.Path(NODE).resolve().parent.parent
+    ask = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}})
+    ask += "\n" + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n" + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    (here / "mcp.txt").write_text(ask + "\n")
+    base = "http://203.0.113.20:9001/web/"
+    r = inside(f"""node -e 'fetch("{base}src/a").then(r => r.text()).then(t => console.log("node", t.trim()))'
+python3 -c 'import urllib.request as u; print("python", u.urlopen("{base}src/a").read().decode().strip())'
+git clone -q {base}repo.git copy && echo git $(cat copy/a)
+(cat mcp.txt; sleep 2) | lockdown mcp | grep -o '"name":"[a-z_]*"' | head -3
+script -qc 'echo tty $(tty)' /dev/null""", *(["--ro", tool] if not str(tool).startswith("/usr") else []), env={"PATH": f"{tool}/bin:/usr/bin:/bin"})
+    check("Node, Python, git, MCP and a terminal work inside", all(x in r.stdout for x in ("node hi", "python hi", "git hi", '"name":', "tty /dev/pts/")), out(r))
+    r = inside("exit 7")
+    check("its exit code comes through", r.returncode == 7, r.returncode)
+    r = inside("printf '{\"scripts\": {\"postinstall\": \"x\"}}' > package.json")
+    check("the person is told about changed files that run by themselves later", "package.json" in r.stderr, out(r))
+    for bad, why in ((home, "whole home"), (home / ".ssh", "keys"), ("/etc", "system")):
+        r = owner([prog, "agent", "run", "--project", bad, "--", "true"])
+        check(f"a folder that opens the walls is refused: {bad}", r.returncode != 0 and why in out(r), out(r))
+    q = subprocess.Popen(["ip", "netns", "exec", ns, "setpriv", f"--reuid={OWNER_UID}", f"--regid={OWNER_UID}", "--clear-groups", "env", "-i", f"HOME={home}", "PATH=/usr/bin:/bin", *map(str, run), "sleep", "98765"])
+    find = lambda: sh("pgrep -u 30077 -f '^sleep 98765'", check=False).stdout.split()
+    wait("the agent's program", find, 15)
+    sup = sh(f"pgrep -u {OWNER_UID} -f 'agent run.*98765' | head -1").stdout.strip()
+    os.kill(int(sup), 9)
+    t = time.time()
+    wait("its end", lambda: not find(), 5, 0.05)
+    check("if the program that confines it is killed, the agent ends too", True, f"after {time.time()-t:.2f}s")
+    q.wait()
+    evs = wait("the log", lambda: (x := cli("bob", "audit", "tail").stdout).count("agent.egress") >= 2 and "runs_later" in x and x, 15, 0.5)
+    mine = [x for x in evs.splitlines() if "agent." in x and "desk-bot" in x]
+    check("start, end, ways out and refused ones are in the signed log", all(any(k in x for x in mine) for k in ("agent.start", "agent.end", "203.0.113.20:9001", "203.0.113.20:9002")), f"{len(mine)} events of this agent")
+    for x in ("owner", "owner-things", "owner-job", "web9001", "web9002"):
+        stop(x)
+    pathlib.Path(sock).unlink(missing_ok=True)
+    lab.admin("policy", "apply", RUN / "policy.yaml")
+    sh(f"pkill -KILL -u {OWNER}; userdel -r {OWNER}", check=False)
+
+
 def upgrade_checks():
     """A network made with the released 0.1.1 moves to this version, one program at a time."""
     section("Upgrade of a running network from the released 0.1.1")
@@ -1382,6 +1506,7 @@ def main():
             siem_checks()
             directory_checks()
             tailscale_checks()
+            confined_checks()
         version_checks()
         kill_checks(ag)
         admin_checks()
