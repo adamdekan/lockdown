@@ -62,8 +62,9 @@ type Gateway struct {
 	lastLink  atomic.Int64
 	unread    string // as last logged, see trust.State
 	conns     connCount
-	bodies    netx.Budget     // calls that are still arriving, by node
-	used      map[string]bool // approvals for one exact call, already spent here
+	bodies    netx.Budget        // calls that are still arriving, by node
+	budgets   map[string]*budget // by task and kind of limit
+	used      map[string]bool    // approvals for one exact call, already spent here
 	kick      chan struct{}
 	recq      chan struct{}
 	resend    atomic.Bool
@@ -92,7 +93,7 @@ func (g *Gateway) Kick() {
 func (g *Gateway) Init() error {
 	g.sessions, g.listeners = map[string]*Session{}, map[string]*listener{}
 	g.limits, g.sso, g.cancels = map[string]*rate.Limiter{}, map[string]ssoResult{}, map[uint64]func(){}
-	g.streams, g.used = map[string]streamFail{}, map[string]bool{}
+	g.streams, g.used, g.budgets = map[string]streamFail{}, map[string]bool{}, map[string]*budget{}
 	g.conns.n = map[string]int{}
 	g.bodies.Share = maxBodies
 	g.kills, g.versions = map[string]myKill{}, map[string]string{}
@@ -258,6 +259,7 @@ type Access struct {
 	Op       string // digest of the exact operation, for per request approval
 	Summary  string // shown to approvers, sealed
 	cut      bool   // Summary leaves something out, see describe
+	plan     *plan  // only announced, as a step of it
 	Facts    policy.Facts
 }
 
@@ -322,7 +324,7 @@ func (g *Gateway) evaluate(a *Access, wait bool) (authz, error) {
 	if z.res.Approval.PerRequest {
 		op = a.Op
 	}
-	if z.grant = st.Granted(a.Node, a.Resource, a.Action, op, now); z.grant != nil {
+	if z.grant = st.Granted(a.Node, a.Resource, a.Action, op, now, g.wasUsed); z.grant != nil {
 		f.Approved, f.Approvals = true, len(z.grant.Approvers)
 	}
 	z.v = st.Engine.Decide(st.Principal(a.Node), a.Action, st.Engine.TargetFor(z.res), f)
@@ -340,6 +342,16 @@ func (g *Gateway) event(typ string, a *Access, z *authz) audit.Event {
 		if z.grant != nil {
 			ev.Detail["request"] = z.grant.Request
 			ev.Detail["approved_by"] = strings.Join(z.grant.Approvers, ",")
+			if r := st.Requests[z.grant.Request]; r != nil {
+				if r.Plan != "" {
+					ev.Detail["plan"], ev.Detail["step"] = r.Plan, fmt.Sprintf("%d of %d", r.Step, r.Of)
+				}
+				var after []string
+				for _, at := range z.grant.At {
+					after = append(after, fmt.Sprint(int(at.Sub(r.Created).Seconds())))
+				}
+				ev.Detail["decided_after"] = strings.Join(after, ",") // seconds, one for each approver
+			}
 		}
 	}
 	if a.Facts.Login != "" {
@@ -384,43 +396,50 @@ func (g *Gateway) admit(ctx context.Context, typ string, a *Access) (z authz, er
 			g.counts[1].Add(1)
 		}
 	}()
-	z, err = g.authorize(a)
-	if err != nil {
-		ev := g.event(typ, a, nil)
-		ev.Outcome, ev.Detail["reason"] = "deny", err.Error()
-		g.Audit.Write(ev)
-		return z, &DeniedError{policy.Deny, "", err.Error()}
-	}
-	if z.v.Outcome == policy.Allow && !g.rateOK(z.res, a.Node) {
-		z.v.Outcome = policy.Deny
-		ev := g.event(typ, a, &z)
-		ev.Detail["reason"] = "rate limit"
-		g.Audit.Write(ev)
-		return z, &DeniedError{policy.Deny, "", "rate limit reached for this resource"}
-	}
-	if z.v.Outcome == policy.Allow && z.grant != nil && z.res.Approval.PerRequest {
-		// The server keeps the record for all gateways. This gateway also
-		// remembers on its own, in case that server lies.
-		g.mu.Lock()
-		used := g.used[z.grant.Request]
-		g.used[z.grant.Request] = true
-		g.mu.Unlock()
-		ok, err := false, error(nil)
-		if !used {
-			ok, err = g.Ctl.Claim(ctx, "op/"+z.grant.Request, 0)
-			if err != nil {
-				g.mu.Lock()
-				delete(g.used, z.grant.Request)
-				g.mu.Unlock()
-			}
+	counted := false
+	for {
+		z, err = g.authorize(a)
+		if err != nil {
+			ev := g.event(typ, a, nil)
+			ev.Outcome, ev.Detail["reason"] = "deny", err.Error()
+			g.Audit.Write(ev)
+			return z, &DeniedError{policy.Deny, "", err.Error()}
 		}
-		if err != nil || !ok {
-			// Used up, or use cannot be recorded. Ask again.
-			z.v.Outcome, z.v.Needs = policy.NeedsApproval, []string{"approval"}
-			if err != nil {
-				return z, &DeniedError{policy.Deny, "", "approval cannot be redeemed while no control server is reachable"}
-			}
+		if z.v.Outcome != policy.Allow {
+			break
 		}
+		deny := func(reason, msg string) (authz, error) {
+			z.v.Outcome = policy.Deny
+			ev := g.event(typ, a, &z)
+			ev.Detail["reason"] = reason
+			g.Audit.Write(ev)
+			return z, &DeniedError{policy.Deny, "", msg}
+		}
+		if !counted {
+			if !g.rateOK(z.res, a.Node) {
+				return deny("rate limit", "rate limit reached for this resource")
+			}
+			if err := g.spendCall(ctx, z.task, a); err != nil {
+				return deny(err.Error(), err.Error())
+			}
+			counted = true
+		}
+		if z.grant == nil || !z.res.Approval.PerRequest {
+			break
+		}
+		if ok, err := g.stepsTaken(ctx, z.grant.After); err != nil {
+			return deny(err.Error(), "the plan can't go on while no control server is reachable")
+		} else if !ok {
+			return deny("out of order", "this is a later step of an approved plan. The step before it has not been taken, or was changed")
+		}
+		ok, err := g.redeem(ctx, z.grant.Request)
+		if err != nil {
+			return z, &DeniedError{policy.Deny, "", "approval cannot be redeemed while no control server is reachable"}
+		}
+		if ok {
+			break
+		}
+		// Used up. Another approval may be there, or this asks again.
 	}
 	de := &DeniedError{Outcome: z.v.Outcome}
 	switch z.v.Outcome {
@@ -455,6 +474,44 @@ func (g *Gateway) admit(ctx context.Context, typ string, a *Access) (z authz, er
 	return z, de
 }
 
+// redeem uses up an approval of one call. The server keeps the record for all
+// gateways. This gateway also remembers on its own, in case that server lies.
+func (g *Gateway) redeem(ctx context.Context, request string) (bool, error) {
+	g.mu.Lock()
+	used := g.used[request]
+	g.used[request] = true
+	g.mu.Unlock()
+	if used {
+		return false, nil
+	}
+	ok, err := g.Ctl.Claim(ctx, "op/"+request, 0)
+	if err != nil {
+		g.mu.Lock()
+		delete(g.used, request)
+		g.mu.Unlock()
+	}
+	return ok, err
+}
+
+func (g *Gateway) wasUsed(request string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.used[request]
+}
+
+// stepsTaken tells whether these approvals were redeemed, at any gateway.
+func (g *Gateway) stepsTaken(ctx context.Context, requests []string) (bool, error) {
+	for _, id := range requests {
+		if g.wasUsed(id) {
+			continue
+		}
+		if ok, err := g.Ctl.Claimed(ctx, "op/"+id); err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // fileRequest reuses an open request for the same access when there is one.
 func (g *Gateway) fileRequest(ctx context.Context, a *Access, res *policy.Resource) (string, error) {
 	st := g.Ledger.State()
@@ -467,13 +524,16 @@ func (g *Gateway) fileRequest(ctx context.Context, a *Access, res *policy.Resour
 	}
 	for id, r := range st.Requests {
 		if r.Node == a.Node.ID && r.Resource == a.Resource && r.Action == a.Action && r.Op == op &&
-			len(st.Approvals[id]) == 0 && time.Since(r.Created) < 30*time.Minute {
+			len(st.Approvals[id]) == 0 && time.Since(r.Created) < 30*time.Minute && a.plan.has(r) {
 			return id, nil
 		}
 	}
 	r := &trust.Request{ID: trust.NewID(), Node: a.Node.ID, Resource: a.Resource, Action: a.Action, Op: op,
 		Window: min(res.Approval.MaxWindow.D(), time.Hour), Created: time.Now(), Via: g.Self.ID}
 	t := trust.RequestText{Summary: a.Summary}
+	if a.plan != nil {
+		r.Plan, r.Step, r.Of, t.Title = a.plan.ID, a.plan.Step, a.plan.Of, a.plan.Title
+	}
 	if a.Facts.Purpose != "" {
 		t.Reason = a.Facts.Purpose
 	}
@@ -520,6 +580,7 @@ type Session struct {
 	cancel  context.CancelFunc
 	once    sync.Once
 	max     time.Duration
+	task    *trust.Task
 	reason  string
 	detail  map[string]string
 }
@@ -531,7 +592,7 @@ func (g *Gateway) open(ctx context.Context, a *Access, header any) (*Session, *a
 	if err != nil {
 		return nil, nil, err
 	}
-	s := &Session{ID: id, Access: a, Started: time.Now(), g: g, max: z.res.Limits.MaxSession.D(), detail: map[string]string{}}
+	s := &Session{ID: id, Access: a, Started: time.Now(), g: g, task: z.task, max: z.res.Limits.MaxSession.D(), detail: map[string]string{}}
 	s.Ctx, s.cancel = context.WithCancel(ctx)
 	if z.res.Type != "tcp" {
 		if s.Rec, err = g.newRecorder(id, header, func(err error) { s.End("recording failed: " + err.Error()) }); err != nil {

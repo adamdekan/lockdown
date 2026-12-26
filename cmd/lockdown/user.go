@@ -234,6 +234,10 @@ type requestRow struct {
 	Exact     bool      `json:"exact"`
 	Summary   string    `json:"summary,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
+	Plan      string    `json:"plan,omitempty"`
+	Step      int       `json:"step,omitempty"`
+	Of        int       `json:"of,omitempty"`
+	Title     string    `json:"title,omitempty"`
 	CanDecide bool      `json:"can_decide"`
 }
 
@@ -242,7 +246,7 @@ func requestRows(ctx context.Context, l *node.Local, st *trust.State, self *trus
 	for id, r := range st.Requests {
 		n := st.Nodes[r.Node]
 		row := requestRow{ID: id, Who: st.Principal(n).String(), User: n.User, Resource: r.Resource, Action: r.Action, Created: r.Created,
-			Window: r.Window.String(), State: "waiting", Exact: r.Op != "", CanDecide: st.ApproverOK(r, self) == nil}
+			Window: r.Window.String(), State: "waiting", Exact: r.Op != "", Plan: r.Plan, Step: r.Step, Of: r.Of, CanDecide: st.ApproverOK(r, self) == nil}
 		if res := st.Policy.Resource(r.Resource); res != nil {
 			row.Need = res.Approval.Count
 			row.Window = min(r.Window, res.Approval.MaxWindow.D()).String()
@@ -270,13 +274,18 @@ func requestRows(ctx context.Context, l *node.Local, st *trust.State, self *trus
 			if json.Unmarshal(b, &t) == nil {
 				row.Reason = t.Reason
 				if r.Via != "" { // the gateway's words, not the requester's
-					row.Summary = t.Summary
+					row.Summary, row.Title = t.Summary, t.Title
 				}
 			}
 		}
 		out = append(out, row)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
+	sort.Slice(out, func(i, j int) bool {
+		if a, b := out[i], out[j]; a.Plan != "" && a.Plan == b.Plan && a.Who == b.Who {
+			return a.Step < b.Step
+		}
+		return out[i].Created.After(out[j].Created)
+	})
 	return out
 }
 
@@ -301,6 +310,9 @@ func cmdRequests(ctx context.Context, args []string) error {
 		if r.Reason != "" {
 			fmt.Printf("    reason: %s\n", trust.Printable(r.Reason))
 		}
+		if r.Plan != "" {
+			fmt.Printf("    step %d of %d of plan %s: %s\n", r.Step, r.Of, r.Plan, trust.Printable(r.Title))
+		}
 	}
 	return nil
 }
@@ -323,20 +335,17 @@ func decideRequest(ctx context.Context, l *node.Local, id string, yes bool, comm
 		return err
 	}
 	st := led.State()
-	r := st.Requests[id]
-	if r == nil {
-		return errors.New("no such request")
-	}
-	if err := st.ApproverOK(r, self); err != nil {
+	steps, err := decisionOf(st, self, id)
+	if err != nil {
 		return err
 	}
 	k, err := key()
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	e, err := trust.Sign(st.Net, trust.KApproval, trust.Approval{ID: trust.NewID(), Request: id, RequestHash: st.ReqHash[id], Approve: yes,
-		Node: self.ID, Comment: comment, Created: now, NotAfter: now.Add(r.Window)}, k)
+	a := st.Approve(steps, yes, time.Now())
+	a.Node, a.Comment = self.ID, comment
+	e, err := trust.Sign(st.Net, trust.KApproval, a, k)
 	if err == nil && yes { // refusing takes nothing but the approval key
 		e, err = confirm(ctx, st, self.User, e)
 	}
@@ -357,15 +366,26 @@ func decideCmd(ctx context.Context, name string, yes bool, args []string) error 
 	l := node.NewLocal(*dir)
 	led, self, err := l.Ledger(ctx)
 	// The request may have been filed a moment ago and still be on its way.
-	for i := 0; i < 15 && err == nil && led.State().Requests[f.arg(0)] == nil; i++ {
+	known := func(st *trust.State) bool {
+		_, err := decisionOf(st, self, f.arg(0))
+		return st.Requests[f.arg(0)] != nil || err == nil
+	}
+	for i := 0; i < 15 && err == nil && !known(led.State()); i++ {
 		time.Sleep(200 * time.Millisecond)
 		led, self, err = l.Ledger(ctx)
 	}
 	if err != nil {
 		return err
 	}
+	plan := f.arg(0)
+	if r := led.State().Requests[plan]; r != nil && r.Plan != "" {
+		plan = r.Plan
+	}
 	for _, r := range requestRows(ctx, l, led.State(), self) {
-		if r.ID == f.arg(0) {
+		if r.ID == f.arg(0) || r.Plan == plan {
+			if r.Plan != "" {
+				fmt.Printf("Step %d of %d of the plan %q: ", r.Step, r.Of, trust.Printable(r.Title))
+			}
 			fmt.Printf("%s (answers to %s) wants %s on %s\n%s\n", r.Who, r.User, r.Action, r.Resource, trust.Printable(r.Summary))
 			if r.Reason != "" {
 				fmt.Println("reason:", trust.Printable(r.Reason))
@@ -389,20 +409,24 @@ func cmdTask(ctx context.Context, args []string) error {
 	purpose := f.String("purpose", "", "what the agent is supposed to do")
 	res := f.String("resources", "", "comma separated resources")
 	dur := f.Duration("for", time.Hour, "how long, at most 24h")
+	var lim trust.TaskLimits
+	f.Int64Var(&lim.Calls, "max-calls", 0, "most calls and database statements in total")
+	f.Int64Var(&lim.Rows, "max-rows", 0, "most rows it may read from databases in total")
+	f.Int64Var(&lim.Changes, "max-changes", 0, "most rows it may change in databases, plus calls that write to HTTP and Kubernetes APIs")
 	if err := f.parse(args); err != nil {
 		return err
 	}
 	if f.arg(0) == "" || *purpose == "" || *res == "" || *dur > 24*time.Hour {
-		return errors.New("usage: lockdown task AGENT --purpose TEXT --resources A,B [--for 1h]")
+		return errors.New("usage: lockdown task AGENT --purpose TEXT --resources A,B [--for 1h] [--max-calls N] [--max-rows N] [--max-changes N]")
 	}
-	id, err := giveTask(ctx, node.NewLocal(*dir), f.arg(0), *purpose, strings.Split(*res, ","), *dur, func() (*trust.Key, error) { return approveKey(*dir, *pass) })
+	id, err := giveTask(ctx, node.NewLocal(*dir), f.arg(0), *purpose, strings.Split(*res, ","), *dur, lim, func() (*trust.Key, error) { return approveKey(*dir, *pass) })
 	if err == nil {
 		fmt.Println(id)
 	}
 	return err
 }
 
-func giveTask(ctx context.Context, l *node.Local, agent, purpose string, resources []string, dur time.Duration, key func() (*trust.Key, error)) (string, error) {
+func giveTask(ctx context.Context, l *node.Local, agent, purpose string, resources []string, dur time.Duration, lim trust.TaskLimits, key func() (*trust.Key, error)) (string, error) {
 	led, self, err := l.Ledger(ctx)
 	if err != nil {
 		return "", err
@@ -412,12 +436,23 @@ func giveTask(ctx context.Context, l *node.Local, agent, purpose string, resourc
 	if n == nil || n.Kind != "agent" || !strings.EqualFold(n.User, self.User) {
 		return "", errors.New("you are not the sponsor of a live agent with this name")
 	}
+	if lim.Calls < 0 || lim.Rows < 0 || lim.Changes < 0 {
+		return "", errors.New("a limit can't be negative")
+	}
+	if lim != (trust.TaskLimits{}) {
+		if old := olderThan(st, trust.NeedsTaskLimits); len(old) > 0 {
+			return "", fmt.Errorf("%s would ignore the limits. Update them first, or give a task without limits", strings.Join(old, ", "))
+		}
+	}
 	k, err := key()
 	if err != nil {
 		return "", err
 	}
 	now := time.Now()
 	t := trust.Task{ID: trust.NewID(), Agent: n.Name, Node: self.ID, Purpose: purpose, Resources: resources, Created: now, NotAfter: now.Add(dur)}
+	if lim != (trust.TaskLimits{}) {
+		t.Limits = &lim
+	}
 	e, err := trust.Sign(st.Net, trust.KTask, t, k)
 	if err == nil {
 		e, err = confirm(ctx, st, self.User, e)

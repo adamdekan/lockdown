@@ -5,8 +5,9 @@ const { state, out, failure, load } = usePhone()
 const ticket = ref(location.hash.match(/^#add=([\w-]{22,64})$/)?.[1] || '')
 if (ticket.value) history.replaceState(null, '', '/')
 const tab = ref<'requests' | 'agents'>('requests'), look = ref<Req>()
-const waiting = computed(() => state.value?.requests.filter(r => r.state === 'waiting' && !r.mine) || [])
-const rest = computed(() => state.value?.requests.filter(r => !waiting.value.includes(r)).slice(0, 30) || [])
+const all = computed<Req[]>(() => bundle(state.value?.requests || []).map(x => x.steps ? { ...x.r, steps: x.steps, state: x.steps.find(s => s.state === 'waiting' || s.state === 'denied')?.state || x.r.state, readable: x.steps.length === x.r.of && x.steps.every(s => s.readable), mine: x.steps.every(s => s.mine) } : x.r))
+const waiting = computed(() => all.value.filter(r => r.state === 'waiting' && !r.mine))
+const rest = computed(() => all.value.filter(r => !waiting.value.includes(r)).slice(0, 30))
 let timer: ReturnType<typeof setTimeout>
 async function loop() {
   if (!ticket.value && document.visibilityState === 'visible' && !out.value) await load()

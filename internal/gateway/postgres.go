@@ -295,6 +295,13 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 		return
 	}
 	a := &Access{Node: n, Resource: name, Action: "db:" + profile, Summary: "database session on " + res.Database + " with profile " + profile}
+	var kb [8]byte
+	rand.Read(kb[:])
+	pid, key := binary.BigEndian.Uint32(kb[:4])&0x7fffffff, kb[4:]
+	if g.byStatement(a) {
+		g.pgStatements(ctx, c, be, n, res, profile, pid, key)
+		return
+	}
 	s, z, err := g.open(ctx, a, map[string]any{"type": "postgres", "database": res.Database, "profile": profile, "timestamp": time.Now().Unix()})
 	if err != nil {
 		pgFatal(be, "28000", err.Error())
@@ -330,9 +337,6 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 	fe := hj.Frontend
 	fe.SetMaxBodyLen(maxMessage)
 
-	var kb [8]byte
-	rand.Read(kb[:])
-	pid, key := binary.BigEndian.Uint32(kb[:4])&0x7fffffff, kb[4:]
 	ck := uint64(pid)<<32 | uint64(keyOf(key))
 	g.mu.Lock()
 	g.cancels[ck] = cancelReq
@@ -381,7 +385,11 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 					return nil
 				}
 				if runs {
-					stmts.Add(1)
+					if stmts.Add(1) > 1 { // opening the session was the first call
+						if err := s.spent("calls", 1); err != nil {
+							return err
+						}
+					}
 					if !g.rateOK(res, n) {
 						return errors.New("rate limit reached")
 					}
@@ -400,21 +408,29 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 				if err != nil {
 					return err
 				}
+				var over error
 				switch m := m.(type) {
 				case *pgproto3.DataRow, *pgproto3.CopyData:
 					if k := rows.Add(1); res.Limits.Rows > 0 && k > res.Limits.Rows {
 						return fmt.Errorf("row limit of %d reached", res.Limits.Rows)
 					}
+					if err := s.spent("rows", 1); err != nil {
+						return err
+					}
 				case *pgproto3.CommandComplete:
 					s.Rec.Add("r", string(m.CommandTag))
+					over = s.spent("changes", pgChanges(string(m.CommandTag)))
 				case *pgproto3.ErrorResponse:
 					s.Rec.Add("e", m.Code+" "+m.Message)
 				}
 				be.Send(m)
-				if fe.ReadBufferLen() == 0 {
+				if fe.ReadBufferLen() == 0 || over != nil {
 					if err := be.Flush(); err != nil {
 						return err
 					}
+				}
+				if over != nil {
+					return over // after the answer: it has happened
 				}
 			}
 		}()

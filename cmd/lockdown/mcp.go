@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adamdekan/lockdown/internal/gateway"
 	"github.com/adamdekan/lockdown/internal/mesh"
 	"github.com/adamdekan/lockdown/internal/node"
 	"github.com/adamdekan/lockdown/internal/trust"
@@ -75,11 +76,14 @@ func agentTools(l *node.Local) *mcp.Server {
 	type idIn struct {
 		Request string `json:"request"`
 	}
-	mcp.AddTool(s, &mcp.Tool{Name: "request_status", Description: "Check whether a human has decided on an access request."},
+	mcp.AddTool(s, &mcp.Tool{Name: "request_status", Description: "Check whether a human has decided on an access request or a plan."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in idIn) (*mcp.CallToolResult, idOut, error) {
 			led, self, err := l.Ledger(ctx)
 			if err != nil {
 				return nil, idOut{}, err
+			}
+			if s, ok := planState(led.State(), self, in.Request); ok {
+				return nil, idOut{in.Request, s}, nil
 			}
 			for _, r := range requestRows(ctx, l, led.State(), self) {
 				if r.ID == in.Request {
@@ -89,13 +93,35 @@ func agentTools(l *node.Local) *mcp.Server {
 			return nil, idOut{}, errors.New("unknown request")
 		})
 
+	type planIn struct {
+		Title string         `json:"title" jsonschema:"what the plan achieves, a human will read it"`
+		Steps []gateway.Call `json:"steps" jsonschema:"the exact calls in order. Database: resource, profile, sql. Server: resource, login, command. HTTP and Kubernetes: resource, method, path, headers, body. MCP: resource, tool, arguments"`
+	}
+	type planOut struct {
+		Plan  string        `json:"plan,omitempty"`
+		State string        `json:"state"`
+		Steps []plannedStep `json:"steps"`
+	}
+	mcp.AddTool(s, &mcp.Tool{Name: "propose_plan", Description: "Ask a human to approve several exact calls at once, before you make the first. Use it when more than one call needs an approval. " +
+		"Nothing runs yet. Once it is approved, make the same calls in the same order. A call that differs, or comes out of order, is refused."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in planIn) (*mcp.CallToolResult, planOut, error) {
+			id, steps, err := proposePlan(ctx, l, in.Title, in.Steps)
+			if err != nil {
+				return nil, planOut{}, err
+			}
+			if id == "" {
+				return nil, planOut{State: "no step needs an approval", Steps: steps}, nil
+			}
+			return nil, planOut{id, "waiting", steps}, nil
+		})
+
 	type dbIn struct {
 		Resource string `json:"resource"`
 		Profile  string `json:"profile" jsonschema:"access profile, for example read"`
 		SQL      string `json:"sql"`
 		MaxRows  int    `json:"max_rows,omitempty" jsonschema:"default 200, at most 1000"`
 	}
-	mcp.AddTool(s, &mcp.Tool{Name: "db_query", Description: "Run SQL on a database resource."},
+	mcp.AddTool(s, &mcp.Tool{Name: "db_query", Description: "Run SQL on a database resource. Where every statement needs an approval, send one statement at a time."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in dbIn) (*mcp.CallToolResult, dbResult, error) {
 			out, err := dbQuery(ctx, l, in.Resource, in.Profile, in.SQL, in.MaxRows)
 			if err != nil {

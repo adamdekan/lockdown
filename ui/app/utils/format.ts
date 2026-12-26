@@ -87,7 +87,7 @@ export function download(name: string, body: BlobPart, type = 'application/octet
 
 const events: Record<string, string> = {
   'session.request': 'Asked for', 'session.start': 'Session opened', 'session.end': 'Session closed', 'session.terminate': 'Session cut', 'recording.expire': 'Recording deleted, its time was over,', 'directory.user': 'Identity provider: person', 'directory.group': 'Identity provider: group, person', 'http.request': 'API call', 'http.response': 'API answer',
-  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', 'secret.rewrap': 'Re-encrypted for the current gateways:', flow: 'Connection', 'agent.start': 'Started confined', 'agent.end': 'Confined run ended', 'agent.egress': 'Way out', 'agent.signin': 'Assistant signed in'
+  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', 'secret.rewrap': 'Re-encrypted for the current gateways:', flow: 'Connection', 'agent.start': 'Started confined', 'agent.end': 'Confined run ended', 'agent.egress': 'Way out', 'agent.signin': 'Assistant signed in', 'plan.step': 'Planned'
 }
 export function eventText(e: { type: string, outcome?: string, action?: string, resource?: string, detail?: Record<string, string> }) {
   if (e.type === 'agent.egress') return `Way out to ${e.detail?.to}`
@@ -95,6 +95,7 @@ export function eventText(e: { type: string, outcome?: string, action?: string, 
   if (e.type === 'agent.start') return `Started confined: ${e.detail?.command} in ${e.detail?.project}`
   const on = e.resource ? ' ' + (e.type === 'flow' ? 'to ' : e.type.startsWith('secret') ? '' : 'on ') + e.resource : ''
   if (e.type === 'session.request') return actionName(e.action || '') + on
+  if (e.type === 'plan.step') return 'Planned: ' + actionName(e.action || '') + on
   if (e.type === 'flow') return `Connection ${e.action || ''}${on}`
   if (e.type === 'http.request') return actionName(e.action || '') + ' call' + on
   return (events[e.type] || e.type) + on
@@ -102,3 +103,19 @@ export function eventText(e: { type: string, outcome?: string, action?: string, 
 export const eventName = (t: string) => events[t] || t
 // Go prints 30 minutes as 30m0s and 8 hours as 8h0m0s.
 export const dur = (d: string) => d.replace(/(?<=[hm])0s$/, '').replace(/(?<=h)0m$/, '')
+
+export const isWaiting = (r: { state: string, have: number, need: number }) => r.state === 'waiting' || (r.state !== 'denied' && r.have < r.need)
+// Steps of one plan are shown and decided together.
+export function bundle<T extends { who: string, plan?: string, step?: number }>(rs: T[]): { r: T, steps?: T[] }[] {
+  const plans = new Map<string, T[]>(), out: { r: T, steps?: T[] }[] = []
+  for (const r of rs) {
+    if (!r.plan) { out.push({ r }); continue }
+    const k = r.who + ' ' + r.plan, seen = plans.get(k)
+    if (seen) { seen.push(r); continue }
+    const steps = [r]
+    plans.set(k, steps)
+    out.push({ r, steps })
+  }
+  for (const x of out) if (x.steps) { x.steps.sort((a, b) => a.step! - b.step!); x.r = x.steps[0]! }
+  return out
+}

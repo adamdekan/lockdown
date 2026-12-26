@@ -240,8 +240,7 @@ func (g *Gateway) kubeHandler(name string) http.Handler {
 			kubeRefuse(w, 400, err.Error())
 			return
 		}
-		a := &Access{Node: n, Resource: name, Action: k.action, Summary: k.String(),
-			Facts: policy.Facts{Method: r.Method, Path: r.URL.Path, Namespace: k.namespace, Kind: k.kind, Object: k.object, Verb: k.verb}}
+		a := kubeAccess(n, name, k, r.Method, r.URL, body)
 		head := func(h http.Header, f map[string]string) {
 			user, groups := kubeIdentity(g.Ledger.State(), n)
 			h.Del("Cookie")
@@ -262,8 +261,6 @@ func (g *Gateway) kubeHandler(name string) http.Handler {
 		}
 		up := strings.ToLower(r.Header.Get("Upgrade"))
 		stream := k.action == "k8s:exec" || strings.HasSuffix(k.kind, "/portforward")
-		a.Op = policy.Digest(r.Method, r.URL.RequestURI(), string(body))
-		a.describe(kubeText(k, r.URL.Query(), body))
 		if stream && up != "websocket" {
 			// kubectl tries this older protocol after a refusal, so the answer
 			// has to carry the reason again.
@@ -293,6 +290,16 @@ func (g *Gateway) kubeHandler(name string) http.Handler {
 		}
 		g.forward(w, r, body, a, &z, head)
 	})
+}
+
+func kubeAccess(n *trust.Node, name string, k kubeCall, method string, u *url.URL, body []byte) *Access {
+	a := &Access{Node: n, Resource: name, Action: k.action, Summary: k.String(),
+		Facts: policy.Facts{Method: method, Path: u.Path, Namespace: k.namespace, Kind: k.kind, Object: k.object, Verb: k.verb}}
+	if k.action != "" {
+		a.Op = policy.Digest(method, u.RequestURI(), string(body))
+		a.describe(kubeText(k, u.Query(), body))
+	}
+	return a
 }
 
 type streamFail struct {

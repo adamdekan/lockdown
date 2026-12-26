@@ -143,6 +143,13 @@ func exitWith(ch ssh.Channel, code uint32) {
 	ch.Close()
 }
 
+func (a *Access) command(login, cmd string) {
+	a.Action = "ssh:exec"
+	a.describe(login + "$ " + cmd)
+	a.Facts.Command, a.Facts.Simple = cmd, simpleRE.MatchString(cmd)
+	a.Op = policy.Digest("ssh:exec", login, cmd)
+}
+
 func (g *Gateway) sshSession(ctx context.Context, n *trust.Node, name, login string, ch ssh.Channel, rq <-chan *ssh.Request) {
 	defer ch.Close()
 	var pty *ptyReq
@@ -176,10 +183,7 @@ func (g *Gateway) sshSession(ctx context.Context, n *trust.Node, name, login str
 				}
 				a.Action, sub, a.Summary = "ssh:sftp", v.S, "file transfer as "+login
 			} else {
-				a.Action = "ssh:exec"
-				a.describe(login + "$ " + v.S)
-				a.Facts.Command, a.Facts.Simple = v.S, simpleRE.MatchString(v.S)
-				a.Op = policy.Digest("ssh:exec", login, v.S)
+				a.command(login, v.S)
 			}
 			r.Reply(true, nil)
 		default:

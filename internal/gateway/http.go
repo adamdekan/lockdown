@@ -18,6 +18,7 @@ import (
 	"github.com/adamdekan/lockdown/internal/mesh"
 	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/policy"
+	"github.com/adamdekan/lockdown/internal/trust"
 )
 
 const maxCall = 2 << 20
@@ -114,20 +115,7 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 				return
 			}
 		} else {
-			a.Action = "http:write"
-			if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
-				a.Action = "http:read"
-			}
-			inject := ""
-			if res.Inject != nil {
-				inject = res.Inject.Header
-			}
-			head := strings.Join(append([]string{r.Method + " " + r.URL.RequestURI()}, callHeaders(r.Header, inject)...), "\n")
-			a.Op = policy.Digest(head, string(body))
-			if len(body) > 0 {
-				head += "\n\n" + string(body)
-			}
-			a.describe(head)
+			a = httpAccess(n, res, r, body)
 		}
 		z, err := g.admit(r.Context(), "http.request", a)
 		if err != nil {
@@ -144,6 +132,24 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 		}
 		g.forward(w, r, body, a, &z, nil)
 	})
+}
+
+func httpAccess(n *trust.Node, res *policy.Resource, r *http.Request, body []byte) *Access {
+	a := &Access{Node: n, Resource: res.Name, Action: "http:write", Facts: policy.Facts{Method: r.Method, Path: r.URL.Path}}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		a.Action = "http:read"
+	}
+	inject := ""
+	if res.Inject != nil {
+		inject = res.Inject.Header
+	}
+	head := strings.Join(append([]string{r.Method + " " + r.URL.RequestURI()}, callHeaders(r.Header, inject)...), "\n")
+	a.Op = policy.Digest(head, string(body))
+	if len(body) > 0 {
+		head += "\n\n" + string(body)
+	}
+	a.describe(head)
+	return a
 }
 
 // forward passes an admitted call on. head may set more headers, it gets the

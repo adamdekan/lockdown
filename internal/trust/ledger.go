@@ -541,12 +541,17 @@ func (l *Ledger) fold() *State {
 	}
 	for _, it := range l.sorted(KApproval) {
 		ap := parsed[Approval](l, it.Env)
-		if ap == nil || s.ReqHash[ap.Request] == "" || s.ReqHash[ap.Request] != ap.RequestHash {
+		if ap == nil || !s.covers(ap) {
 			continue
+		}
+		file := func() {
+			for _, x := range ap.Steps() {
+				s.Approvals[x.Request] = append(s.Approvals[x.Request], ap)
+			}
 		}
 		if ap.Key != "" {
 			if k := l.phone(s, it.Env, ap.Key); k != nil && ap.Node == "" && !s.withdrawn("approval", ap.ID, k.User) {
-				s.Approvals[ap.Request] = append(s.Approvals[ap.Request], ap)
+				file()
 			}
 			continue
 		}
@@ -557,7 +562,7 @@ func (l *Ledger) fold() *State {
 		if s.withdrawn("approval", ap.ID, n.User) {
 			continue
 		}
-		s.Approvals[ap.Request] = append(s.Approvals[ap.Request], ap)
+		file()
 	}
 	for _, it := range l.sorted(KTask) {
 		t := parsed[Task](l, it.Env)
@@ -602,6 +607,65 @@ func (l *Ledger) fold() *State {
 		}
 	}
 	return s
+}
+
+// covers checks that an approval names requests exactly as they are. If one step
+// of a plan differs, the signature is good for none of them.
+func (s *State) covers(ap *Approval) bool {
+	steps, seen := ap.Steps(), map[string]bool{}
+	if len(steps) > MaxOpenRequests || steps[0] != (PlanStep{ap.Request, ap.RequestHash}) {
+		return false
+	}
+	for _, x := range steps {
+		r := s.Requests[x.Request]
+		if r == nil || s.ReqHash[x.Request] != x.Hash || seen[x.Request] || r.Node != s.Requests[ap.Request].Node {
+			return false
+		}
+		seen[x.Request] = true
+	}
+	return true
+}
+
+// PlanOf returns the steps of the plan that a request belongs to, in order, or
+// nothing when some are missing or the plan contradicts itself.
+func (s *State) PlanOf(r *Request) []*Request {
+	if r.Plan == "" || r.Of < 1 || r.Of > MaxOpenRequests {
+		return nil
+	}
+	out := make([]*Request, r.Of)
+	for _, x := range s.Requests {
+		if x.Plan != r.Plan || x.Node != r.Node {
+			continue
+		}
+		if x.Of != r.Of || x.Step < 1 || x.Step > r.Of || out[x.Step-1] != nil || x.Via == "" || x.Op == "" {
+			return nil
+		}
+		out[x.Step-1] = x
+	}
+	if slices.Contains(out, nil) {
+		return nil
+	}
+	return out
+}
+
+// Approve writes the decision about a request, or about the whole plan when
+// steps has more than one. The caller fills in who decides.
+func (s *State) Approve(steps []*Request, yes bool, now time.Time) Approval {
+	r := steps[0]
+	a := Approval{ID: NewID(), Request: r.ID, RequestHash: s.ReqHash[r.ID], Approve: yes, Created: now}
+	for _, x := range steps {
+		until := now.Add(x.Window)
+		if res := s.Policy.Resource(x.Resource); res != nil {
+			until = now.Add(min(x.Window, res.Approval.MaxWindow.D()))
+		}
+		if a.NotAfter.Before(until) {
+			a.NotAfter = until // each step has its own limit on top
+		}
+		if len(steps) > 1 {
+			a.Plan = append(a.Plan, PlanStep{x.ID, s.ReqHash[x.ID]})
+		}
+	}
+	return a
 }
 
 // filer is the node that has to sign a request: the gateway that saw the exact
@@ -947,7 +1011,10 @@ func (s *State) Approvers(r *Request) []string {
 type Grant struct {
 	Request   string
 	Approvers []string
+	At        []time.Time // when each of them signed
 	Until     time.Time
+	After     []string // earlier steps of the plan that must have been taken
+	step      int
 }
 
 // ApproverOK applies the separation of duties rules.
@@ -979,8 +1046,9 @@ func (s *State) mayApprove(r *Request, approver *Node) error {
 	return nil
 }
 
-// Granted looks for enough distinct approvals for this exact access.
-func (s *State) Granted(node *Node, resource, action, op string, now time.Time) *Grant {
+// Granted looks for enough distinct approvals for this exact access. used tells
+// which requests have been redeemed already.
+func (s *State) Granted(node *Node, resource, action, op string, now time.Time, used ...func(request string) bool) *Grant {
 	if s.Policy == nil {
 		return nil
 	}
@@ -993,7 +1061,7 @@ func (s *State) Granted(node *Node, resource, action, op string, now time.Time) 
 		if r.Node != node.ID || r.Resource != resource || r.Action != action || r.Op != op {
 			continue
 		}
-		if res.Approval.PerRequest && r.Op == "" {
+		if res.Approval.PerRequest && r.Op == "" || slices.ContainsFunc(used, func(f func(string) bool) bool { return f(id) }) {
 			continue
 		}
 		g := &Grant{Request: id}
@@ -1014,12 +1082,18 @@ func (s *State) Granted(node *Node, resource, action, op string, now time.Time) 
 			if now.After(until) || now.Before(ap.Created.Add(-2*time.Minute)) || slices.Contains(g.Approvers, strings.ToLower(n.User)) {
 				continue
 			}
-			g.Approvers = append(g.Approvers, strings.ToLower(n.User))
+			g.Approvers, g.At = append(g.Approvers, strings.ToLower(n.User)), append(g.At, ap.Created)
+			if i := slices.IndexFunc(ap.Plan, func(x PlanStep) bool { return x.Request == id }); i > 0 {
+				g.step = max(g.step, i)
+				if p := ap.Plan[i-1].Request; !slices.Contains(g.After, p) {
+					g.After = append(g.After, p)
+				}
+			}
 			if g.Until.IsZero() || until.Before(g.Until) {
 				g.Until = until
 			}
 		}
-		if !denied && len(g.Approvers) >= res.Approval.Count && (best == nil || g.Until.After(best.Until)) {
+		if !denied && len(g.Approvers) >= res.Approval.Count && (best == nil || g.step < best.step || g.step == best.step && g.Until.After(best.Until)) {
 			best = g
 		}
 	}

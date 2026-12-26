@@ -204,6 +204,7 @@ type call struct {
 	Key       string           `json:"key"`
 	Agent     string           `json:"agent"`
 	Approve   bool             `json:"approve"`
+	Plan      bool             `json:"plan"` // the page shows all steps of the plan
 	Comment   string           `json:"comment"`
 	Challenge string           `json:"challenge"`
 	Endpoint  string           `json:"endpoint"`
@@ -439,6 +440,10 @@ type request struct {
 	Readable bool      `json:"readable"`
 	Summary  string    `json:"summary"`
 	Reason   string    `json:"reason"`
+	Plan     string    `json:"plan,omitempty"`
+	Step     int       `json:"step,omitempty"`
+	Of       int       `json:"of,omitempty"`
+	Title    string    `json:"title,omitempty"`
 }
 
 type agent struct {
@@ -466,11 +471,11 @@ func (s *Server) state(_ context.Context, _ *session, k *policy.SecurityKey, _ *
 		}
 		res := st.Policy.Resource(r.Resource)
 		x := request{ID: id, Who: st.Principal(n).String(), User: n.User, Agent: n.Kind == "agent", Resource: r.Resource, Type: res.Type, Action: r.Action, Created: r.Created,
-			Window: int(min(r.Window, res.Approval.MaxWindow.D()).Seconds()), State: "waiting", Need: res.Approval.Count, Exact: r.Op != ""}
+			Window: int(min(r.Window, res.Approval.MaxWindow.D()).Seconds()), State: "waiting", Need: res.Approval.Count, Exact: r.Op != "", Plan: r.Plan, Step: r.Step, Of: r.Of}
 		if t, err := s.text(r); err == nil {
 			x.Readable, x.Reason = true, trust.Printable(t.Reason)
 			if r.Via != "" { // the gateway's words, not the requester's
-				x.Summary = trust.Printable(t.Summary)
+				x.Summary, x.Title = trust.Printable(t.Summary), trust.Printable(t.Title)
 			}
 		}
 		for _, a := range st.Approvals[id] {
@@ -538,25 +543,33 @@ func (s *Server) decide(_ context.Context, x *session, k *policy.SecurityKey, q 
 	if r == nil {
 		return nil, errors.New("this request is gone")
 	}
-	if err := st.PhoneOK(r, k); err != nil {
-		return nil, err
+	steps := []*trust.Request{r}
+	if r.Plan != "" {
+		if !q.Plan {
+			return nil, errors.New("this is one step of a plan, decide about the whole plan at your computer")
+		}
+		if steps = st.PlanOf(r); steps == nil {
+			return nil, errors.New("this plan isn't complete, some of its steps are missing")
+		}
 	}
-	if _, err := s.text(r); err != nil && q.Approve {
-		return nil, errors.New("this gateway can't read the request, so approve it at your computer")
+	for _, x := range steps {
+		if err := st.PhoneOK(x, k); err != nil {
+			return nil, err
+		}
+		if _, err := s.text(x); err != nil && q.Approve {
+			return nil, errors.New("this gateway can't read the request, so approve it at your computer")
+		}
 	}
 	if len(q.Comment) > 500 {
 		return nil, errors.New("the comment is too long")
 	}
-	now, window := time.Now(), r.Window
-	if res := st.Policy.Resource(r.Resource); res != nil { // never longer than what the page shows
-		window = min(window, res.Approval.MaxWindow.D())
-	}
+	a := st.Approve(steps, q.Approve, time.Now())
+	a.Key, a.Comment = k.ID, q.Comment
 	word := "deny"
 	if q.Approve {
 		word = "approve"
 	}
-	return s.offer(x, trust.KApproval, trust.Approval{ID: trust.NewID(), Request: r.ID, RequestHash: st.ReqHash[r.ID], Approve: q.Approve, Key: k.ID,
-		Comment: q.Comment, Created: now, NotAfter: now.Add(window)}, k,
+	return s.offer(x, trust.KApproval, a, k,
 		audit.Event{Action: word, Resource: r.Resource, Detail: map[string]string{"request": r.ID, "phone": k.Name}})
 }
 

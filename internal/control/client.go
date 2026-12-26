@@ -185,6 +185,15 @@ func (c *Client) Claim(ctx context.Context, key string, ttl time.Duration) (bool
 	return r.OK, err
 }
 
+// Claimed tells whether a one-time token has been consumed, without doing so.
+func (c *Client) Claimed(ctx context.Context, key string) (bool, error) {
+	var r struct {
+		OK bool `json:"ok"`
+	}
+	err := c.call(ctx, "POST", "/v1/claimed", map[string]any{"key": key}, &r)
+	return r.OK, err
+}
+
 func (c *Client) PutAudit(ctx context.Context, envs []*trust.Envelope) error {
 	return c.call(ctx, "POST", "/v1/audit", envs, nil)
 }

@@ -11,11 +11,11 @@ const { data: ses } = usePoll(() => api.get<{ sessions: Session[] }>('sessions')
 const open = computed(() => (ses.value?.sessions || []).filter(s => s.live))
 const alive = computed(() => net.value.nodes.filter(n => !n.dead))
 const count = (k: string) => alive.value.filter(n => n.kind === k).length
-const waiting = computed(() => net.value.requests.filter(r => r.state === 'waiting' && r.can_decide && now.value - Date.parse(r.created) < 864e5))
+const waiting = computed(() => bundle(net.value.requests.filter(r => r.state === 'waiting' && r.can_decide && now.value - Date.parse(r.created) < 864e5)))
 const tasks = computed(() => net.value.tasks.filter(t => Date.parse(t.not_after) > now.value))
 const tiles = computed(() => [
   { to: '/sessions', label: 'Open sessions', n: open.value.length, sub: ins.value ? plural(ins.value.sessions, 'session') + (hours.value === 24 ? ' today' : ' in this period') : 'yours and your agents\'' },
-  { to: '/requests', label: 'Waiting for you', n: waiting.value.length, sub: waiting.value.length ? 'oldest ' + ago(waiting.value.at(-1)!.created, now.value) : 'nothing to decide', hot: waiting.value.length > 0 },
+  { to: '/requests', label: 'Waiting for you', n: waiting.value.length, sub: waiting.value.length ? 'oldest ' + ago(waiting.value.at(-1)!.r.created, now.value) : 'nothing to decide', hot: waiting.value.length > 0 },
   { to: '/agents', label: 'AI agents', n: count('agent'), sub: plural(tasks.value.length, 'running task') },
   { to: '/devices', label: 'Devices', n: count('human') + count('service'), sub: `${alive.value.filter(n => presence(n).on).length} of ${alive.value.length} online, ${plural(new Set(alive.value.filter(n => n.kind === 'human').map(n => n.user)).size, 'person', 'people')}` }
 ])
@@ -42,7 +42,7 @@ const all = ref(false)
     <div class="grid lg:grid-cols-3 gap-4 mt-4 items-start">
       <div class="lg:col-span-2 space-y-4 min-w-0">
         <Panel v-if="waiting.length" title="Waiting for your decision" flush>
-          <div class="divide-y divide-default border-t border-default"><RequestCard v-for="r in waiting.slice(0, 3)" :key="r.id" :r="r" /></div>
+          <div class="divide-y divide-default border-t border-default"><RequestCard v-for="x in waiting.slice(0, 3)" :key="x.r.id" :r="x.r" :steps="x.steps" /></div>
           <NuxtLink v-if="waiting.length > 3" to="/requests" class="block border-t border-default px-5 py-3 text-sm font-medium text-primary">All {{ waiting.length }} requests</NuxtLink>
         </Panel>
         <Panel v-if="net.is_auditor" title="Access decisions" text="Every attempt that reached a gateway or device, from the signed log">

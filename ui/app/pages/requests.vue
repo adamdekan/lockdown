@@ -5,8 +5,9 @@ const { net, now } = useNet()
 const api = useApi()
 const toast = useToast()
 const tab = ref('open')
-const waiting = computed(() => net.value.requests.filter(r => (r.state === 'waiting' || (r.state !== 'denied' && r.have < r.need)) && now.value - Date.parse(r.created) < 864e5))
-const done = computed(() => net.value.requests.filter(r => !waiting.value.includes(r)))
+const all = computed(() => bundle(net.value.requests))
+const waiting = computed(() => all.value.filter(x => (x.steps || [x.r]).some(isWaiting) && now.value - Date.parse(x.r.created) < 864e5))
+const done = computed(() => all.value.filter(x => !waiting.value.includes(x)))
 const shown = computed(() => tab.value === 'open' ? waiting.value : done.value)
 const look = ref<Pending>(), busy = ref(false), error = ref('')
 async function cosign() {
@@ -34,7 +35,7 @@ async function cosign() {
     </Panel>
     <Panel flush>
       <div class="px-4 lg:px-5 pt-3"><UTabs v-model="tab" size="sm" variant="link" :content="false" :items="[{ label: 'Waiting', value: 'open', badge: waiting.length || undefined }, { label: 'Decided', value: 'done' }]" /></div>
-      <div v-if="shown.length" class="divide-y divide-default"><RequestCard v-for="r in shown.slice(0, 100)" :key="r.id" :r="r" /></div>
+      <div v-if="shown.length" class="divide-y divide-default"><RequestCard v-for="x in shown.slice(0, 100)" :key="x.r.id" :r="x.r" :steps="x.steps" /></div>
       <Nothing v-else icon="i-lucide-inbox" :title="tab === 'open' ? 'Nothing is waiting' : 'No decisions yet'" :text="tab === 'open' ? 'New requests from people and AI agents appear here at once.' : ''" />
     </Panel>
     <UModal :open="!!look" :title="look?.title" description="Compare before you sign. Your signature is added on this device." :ui="{ content: 'max-w-3xl' }" @update:open="v => { if (!v) look = undefined }">

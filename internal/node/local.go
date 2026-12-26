@@ -120,6 +120,7 @@ func (n *Node) serveLocal(ctx context.Context) error {
 			}
 			if err = json.Unmarshal(b, &q); err == nil {
 				q.Request.ID, q.Request.Node, q.Request.Via, q.Request.Op, q.Request.Created = trust.NewID(), n.ID.Node.ID, "", "", time.Now()
+				q.Request.Plan, q.Request.Step, q.Request.Of = "", 0, 0
 				st := n.Ledger.State()
 				if st.Policy == nil {
 					err = errors.New("no policy yet")

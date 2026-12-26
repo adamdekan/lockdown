@@ -710,6 +710,18 @@ func (g *Gateway) serveMySQL(ctx context.Context, c net.Conn, n *trust.Node, nam
 		return
 	}
 	a := &Access{Node: n, Resource: name, Action: "db:" + h.user, Summary: "database session on " + res.Database + " with profile " + h.user}
+	welcome := func() error {
+		if h.plugin == "caching_sha2_password" && h.hasPasswd {
+			cl.write([]byte{1, 3})
+		}
+		return cl.send(myOK)
+	}
+	if g.byStatement(a) {
+		if c.SetDeadline(time.Time{}); welcome() == nil {
+			g.myStatements(ctx, cl, n, res, h, hi.thread)
+		}
+		return
+	}
 	s, z, err := g.open(ctx, a, map[string]any{"type": "mysql", "database": res.Database, "profile": h.user, "timestamp": time.Now().Unix()})
 	if err != nil {
 		refuse(1045, "28000", err.Error())
@@ -735,32 +747,9 @@ func (g *Gateway) serveMySQL(ctx context.Context, c net.Conn, n *trust.Node, nam
 	defer up.c.Close()
 	c.SetDeadline(time.Time{})
 
-	k := myKill{n.ID, func(whole bool) {
-		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if a, err := g.myAdmin(kctx, res); err == nil {
-			defer a.Close()
-			a.exec(kctx, fmt.Sprintf("KILL %s%d", map[bool]string{false: "QUERY "}[whole], thread))
-		}
-	}}
-	ids := []string{fmt.Sprintf("%s/%d", name, hi.thread), fmt.Sprintf("%s/%d", name, thread)}
-	g.mu.Lock()
-	for _, id := range ids {
-		g.kills[id] = k
-	}
-	g.mu.Unlock()
-	defer func() {
-		g.mu.Lock()
-		for _, id := range ids {
-			delete(g.kills, id)
-		}
-		g.mu.Unlock()
-	}()
+	defer g.myKillable(n, res, thread, hi.thread)()
 
-	if h.plugin == "caching_sha2_password" && h.hasPasswd {
-		cl.write([]byte{1, 3})
-	}
-	if cl.send(myOK) != nil {
+	if welcome() != nil {
 		return
 	}
 	defer context.AfterFunc(s.Ctx, func() {
@@ -805,6 +794,7 @@ type myRelay struct {
 	cl, up      *myConn
 	prepared    map[uint32]string
 	rows, stmts int64
+	over        error
 	torn        bool // a packet to the client is incomplete
 }
 
@@ -854,7 +844,11 @@ func (r *myRelay) run() error {
 			continue
 		}
 		if text != "" {
-			r.stmts++
+			if r.stmts++; r.stmts > 1 { // opening the session was the first call
+				if err := r.s.spent("calls", 1); err != nil {
+					return myStop(err.Error())
+				}
+			}
 			r.s.Rec.Add("q", text)
 			if !r.g.rateOK(r.res, r.node) {
 				return myStop("rate limit reached")
@@ -884,7 +878,21 @@ func (r *myRelay) run() error {
 		if err := r.flush(); err != nil {
 			return err
 		}
+		if r.over != nil {
+			return myStop(r.over.Error())
+		}
 	}
+}
+
+var myDDL = regexp.MustCompile(`(?i)^\s*(create|drop|alter|truncate|rename|grant|revoke)\b`)
+
+// myDefines counts statements that change what the database consists of. MySQL
+// reports no changed rows for them.
+func myDefines(q string) int64 {
+	if myDDL.MatchString(q) {
+		return 1
+	}
+	return 0
 }
 
 // intercept handles KILL for a thread number the gateway gave out. The client
@@ -996,6 +1004,9 @@ func (r *myRelay) data() (status uint16, failed bool, err error) {
 			n := int(p[0]) | int(p[1])<<8 | int(p[2])<<16
 			if !(p[4] == 0xff || p[4] == 0xfe && n < 9) || n == 0 {
 				r.rows++
+				if err := r.s.spent("rows", 1); err != nil {
+					return 0, false, myStop(err.Error())
+				}
 			}
 		}
 		b, err := r.next()
@@ -1056,6 +1067,9 @@ func (r *myRelay) answer(cmd byte, text string) error {
 					status = binary.LittleEndian.Uint16(rest)
 				}
 				r.s.Rec.Add("r", fmt.Sprintf("OK, %d rows changed", n))
+				if err := r.s.spent("changes", max(int64(n), myDefines(text))); err != nil {
+					r.over = err // it has happened, so the client gets its answer
+				}
 			case 0xfb:
 				return errors.New("the database asked for a file of the client")
 			default:

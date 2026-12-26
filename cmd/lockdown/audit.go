@@ -1,6 +1,9 @@
 package main
 
 import (
+	"text/tabwriter"
+	"slices"
+	"maps"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -65,6 +68,8 @@ func cmdAudit(ctx context.Context, args []string) error {
 	client := f.String("client-id", "", "forward to Sentinel: application or managed identity")
 	state := f.String("state", "", "forward: file that remembers the place (default: one for each address in the state directory)")
 	metricsAddr := f.String("metrics", "", "forward: address for Prometheus metrics")
+	days := f.Int("days", 30, "approvals: how far to look back")
+	js := f.Bool("json", false, "approvals: JSON output")
 	once := f.Bool("once", false, "forward: send what is new and stop")
 	if err := f.parse(args); err != nil {
 		return err
@@ -143,6 +148,25 @@ func cmdAudit(ctx context.Context, args []string) error {
 			return errors.New("the audit log was changed or is incomplete")
 		}
 		return nil
+	case "approvals":
+		evs, _, err := chains(ctx, l, st)
+		if err != nil {
+			return err
+		}
+		rows := approvalSpeed(slices.Collect(maps.Values(evs)), time.Now().AddDate(0, 0, -*days))
+		if *js {
+			return json.NewEncoder(os.Stdout).Encode(rows)
+		}
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintf(w, "APPROVER\tDECISIONS\tMEDIAN\tUNDER %d S\t\n", quickSeconds)
+		for _, r := range rows {
+			note := ""
+			if r.Rubber {
+				note = "mostly too fast to have read it"
+			}
+			fmt.Fprintf(w, "%s\t%d\t%s\t%d\t%s\n", trust.Printable(r.Who), r.Decisions, time.Duration(r.Median)*time.Second, r.Quick, note)
+		}
+		return w.Flush()
 	case "tail":
 		seen := map[string]int{}
 		enc := json.NewEncoder(os.Stdout)
@@ -186,7 +210,7 @@ func cmdAudit(ctx context.Context, args []string) error {
 			}
 		}
 	}
-	return errors.New("usage: lockdown audit verify|tail|forward")
+	return errors.New("usage: lockdown audit verify|approvals|tail|forward")
 }
 
 func post(ctx context.Context, url string, e audit.Event) error {

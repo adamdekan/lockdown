@@ -277,6 +277,7 @@ func (c *console) routes(m *http.ServeMux) {
 	api("GET /api/state", c.state)
 	api("GET /api/sessions", c.sessions)
 	api("GET /api/insights", c.insights)
+	api("GET /api/approvals", c.approvals)
 	api("GET /api/audit", c.audit)
 	raw("GET /api/audit/export", c.export)
 	api("GET /api/matrix", c.matrix)
@@ -320,7 +321,7 @@ func (c *console) routes(m *http.ServeMux) {
 		if strings.TrimSpace(q.Reason) == "" || len(q.Resources) == 0 || q.Minutes < 1 || q.Minutes > 24*60 {
 			return nil, errors.New("a task needs a purpose, at least one resource and a duration of up to 24 hours")
 		}
-		id, err := giveTask(c.withTouch(ctx, q), c.l, q.Agent, q.Reason, q.Resources, time.Duration(q.Minutes)*time.Minute, c.key(q))
+		id, err := giveTask(c.withTouch(ctx, q), c.l, q.Agent, q.Reason, q.Resources, time.Duration(q.Minutes)*time.Minute, q.Limits, c.key(q))
 		return map[string]string{"id": id}, err
 	})
 	api("POST /api/securitykey", c.offerKey)
@@ -373,6 +374,7 @@ type consoleCall struct {
 	Threshold  int                  `json:"threshold"`
 	Epoch      int64                `json:"epoch"`
 	Approve    bool                 `json:"approve"`
+	Limits     trust.TaskLimits     `json:"limits"`
 }
 
 func (q *consoleCall) get(k string) string {

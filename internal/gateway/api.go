@@ -24,6 +24,7 @@ func (g *Gateway) serveAPI(ctx context.Context) error {
 	m.HandleFunc("POST /v1/secret/rotate", g.vaultCall("rotate", func(ctx context.Context, n *trust.Node, name string) (any, error) {
 		return map[string]string{"status": "rotated"}, g.Rotate(ctx, name, "requested by "+g.Ledger.State().Principal(n).String())
 	}))
+	m.HandleFunc("POST /v1/plan", g.planStep)
 	m.HandleFunc("GET /v1/sessions", g.listSessions)
 	m.HandleFunc("POST /v1/session/end", g.endSession)
 	m.HandleFunc("GET /v1/whoami", func(w http.ResponseWriter, r *http.Request) {

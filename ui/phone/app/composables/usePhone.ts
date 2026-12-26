@@ -3,6 +3,7 @@ import type { assertion as Assertion } from '../../../app/utils/webauthn'
 export interface Req {
   id: string, who: string, user: string, agent: boolean, resource: string, type: string, action: string, created: string, window: number
   state: 'waiting' | 'approved' | 'denied' | 'over', have: number, need: number, mine: boolean, exact: boolean, readable: boolean, summary: string, reason: string
+  plan?: string, step?: number, of?: number, title?: string, steps?: Req[]
 }
 export interface Agent { name: string, purpose?: string, until?: string }
 export interface State { user: string, phone: string, net: string, gateway: string, requests: Req[], agents: Agent[], now: string, push: string }

@@ -8,8 +8,9 @@ import (
 // Format counts the forms a policy can have. It grows by one with each version
 // that adds something to Doc, or that gives something there a new meaning.
 // Nodes say in their presence which one they can read. Version 0.1.1 and older
-// say nothing and count as 1.
-const Format = 4
+// say nothing and count as 1. Format 5 added nothing here, it says that a
+// gateway knows the limits of tasks (trust.NeedsTaskLimits).
+const Format = 5
 
 // since says which parts of a policy need a newer format than 1. A part is a
 // field, or a field and its value: "resources.type=mssql". A test fails when a

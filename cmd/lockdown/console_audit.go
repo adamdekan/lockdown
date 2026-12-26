@@ -306,6 +306,23 @@ type uiCount struct {
 	Count int    `json:"count"`
 }
 
+// approvals reports how fast people decide.
+func (c *console) approvals(ctx context.Context, q *consoleCall) (any, error) {
+	_, logs, err := c.refreshLogs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	days, _ := strconv.Atoi(q.get("days"))
+	if days < 1 || days > 366 {
+		days = 30
+	}
+	var all [][]audit.Event
+	for _, x := range logs {
+		all = append(all, x.events)
+	}
+	return approvalSpeed(all, time.Now().AddDate(0, 0, -days)), nil
+}
+
 // insights counts what happened, for the overview.
 func (c *console) insights(ctx context.Context, q *consoleCall) (any, error) {
 	_, logs, err := c.refreshLogs(ctx)

@@ -6,6 +6,9 @@ const { net } = useNet()
 const api = useApi()
 const { data } = usePoll(() => api.get<Row[]>('matrix'), 10000)
 watch(() => net.value.policy?.epoch, () => api.get<Row[]>('matrix').then((r) => { data.value = r }))
+interface Approver { who: string, decisions: number, median: number, quick: number, rubber: boolean, resources: string[] }
+const { data: speed } = usePoll(() => net.value.is_auditor ? api.get<Approver[]>('approvals?days=30') : Promise.resolve([] as Approver[]), 30000)
+const secs = (n: number) => n < 90 ? `${n} s` : n < 5400 ? `${Math.round(n / 60)} min` : `${Math.round(n / 3600)} h`
 const q = ref(''), kind = ref('all'), look = ref<{ row: Row, res: string }>()
 const cols = computed(() => [...new Set((data.value || []).flatMap(r => r.cells.map(c => c.resource)))])
 const rows = computed(() => (data.value || []).filter(r => (kind.value === 'all' || r.kind === kind.value) && r.who.toLowerCase().includes(q.value.toLowerCase())))
@@ -36,6 +39,12 @@ function save() {
       <div class="md:hidden border-t border-default divide-y divide-default"><details v-for="r in rows" :key="r.kind + r.who" class="px-4"><summary class="py-3 text-sm font-medium flex items-center gap-2 cursor-pointer"><span class="flex-1 break-all">{{ r.who }}</span><span class="text-xs text-muted num">{{ cols.filter(c => sum(r, c) !== 'none').length }} of {{ cols.length }}</span><UIcon name="i-lucide-chevron-down" class="size-4" /></summary>
         <ul class="pb-3 space-y-1.5"><li v-for="c in cols.filter(c => sum(r, c) !== 'none')" :key="c"><button type="button" class="w-full flex items-center gap-2 text-sm text-left" @click="look = { row: r, res: c }"><i class="size-6 rounded grid place-items-center" :class="marks[sum(r, c)]![1]"><UIcon :name="marks[sum(r, c)]![0]" class="size-3.5" /></i>{{ c }}</button></li></ul></details></div>
       <USkeleton v-if="!data" class="h-64 m-4" />
+    </Panel>
+    <Panel v-if="speed?.length" title="How fast people approve" class="mt-4" flush>
+      <p class="px-4 lg:px-5 pb-3 text-sm text-muted">Used approvals of the last 30 days. Whoever mostly takes less than 5 seconds for a call has probably stopped reading.</p>
+      <ul class="border-t border-default divide-y divide-default">
+        <li v-for="a in speed" :key="a.who" class="px-4 lg:px-5 py-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm"><span class="flex-1 min-w-48"><b class="font-medium break-all">{{ a.who }}</b><span class="block text-xs text-muted">{{ a.resources.join(', ') }}</span></span><span class="num">{{ plural(a.decisions, 'decision') }}</span><span class="num text-muted">typically {{ secs(a.median) }}</span><UBadge :color="a.rubber ? 'warning' : 'neutral'" variant="subtle">{{ a.quick ? `${a.quick} under 5 s` : 'none under 5 s' }}</UBadge></li>
+      </ul>
     </Panel>
     <UModal :open="!!look" :title="look?.row.who" :description="look?.res" @update:open="v => { if (!v) look = undefined }"><template #body><ul v-if="look" class="space-y-3 text-sm"><li v-for="c in of(look.row, look.res)" :key="c.action + c.login" class="flex items-center gap-3"><span class="flex-1"><b class="font-medium">{{ actionName(c.action) }}{{ c.login ? ' as ' + c.login : '' }}</b><span v-if="c.rules?.length" class="block text-xs text-muted mono">{{ c.rules.join(', ') }}</span></span><Outcome :value="c.outcome" :limited="c.limited" /></li></ul></template></UModal>
   </div>

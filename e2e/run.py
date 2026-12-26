@@ -1521,6 +1521,96 @@ agents:
     lab.admin("policy", "apply", RUN / "policy.yaml")
 
 
+def approval_checks(ag):
+    section("Approvals: one exact statement, one signature for a plan, and limits for a task")
+    text = (RUN / "policy.yaml").read_text()
+    text = text.replace('approval: {by: ["group:leads"], max_window: 30m}\n    limits: {rows: 500}', 'approval: {by: ["group:leads"], max_window: 30m, per_request: true}\n    limits: {rows: 500}')
+    check("the test changes two databases", text.count("30m, per_request: true}") == 2)
+    text = text.replace("cedar: |\n", """cedar: |
+  @id("bot-db-write") permit (principal == Agent::"triage-bot", action == Action::"db:write", resource) when { context.task && context.approved };
+""", 1).replace('{as: "agent:triage-bot@alice@acme.test", action: "db:write", resource: orders-db, with: {task: true, approved: true}, expect: deny}', '{as: "agent:triage-bot@alice@acme.test", action: "db:write", resource: orders-db, with: {task: true}, expect: approval}')
+    (RUN / "policy.exact.yaml").write_text(text)
+    e = json.loads(ld("status", "--dir", RUN / "node/gw1", "--json", ns="gw1").stdout)["Policy"]
+    lab.admin("policy", "apply", RUN / "policy.exact.yaml")
+    wait("the policy at both gateways", lambda: all(json.loads(ld("status", "--dir", RUN / "node" / g, "--json", ns=g).stdout)["Policy"] > e for g in ("gw1", "gw2")))
+    p = ["--passphrase-file", RUN / "secret/pass"]
+    item = lambda i: sql("alice", "orders-db", "read", f"select item from orders where id = {i}").stdout
+
+    one = "update orders set item = 'exact' where id = 2"
+    r = sql("alice", "orders-db", "write", one)
+    q = rid(out(r))
+    check("a statement that changes data waits, over plain psql", bool(q), out(r))
+    o = out(cli("bob", "requests"))
+    check("the approver reads the statement itself", one in o, o.split(q)[1][:200] if q in o else o)
+    approve("bob", q)
+    r = sql("alice", "orders-db", "write", one.replace("id = 2", "id > 2"))
+    check("another statement isn't covered", rid(out(r)) not in ("", q), out(r))
+    r = wait("the approval", lambda: (x := sql("alice", "orders-db", "write", one)) and x.returncode == 0 and x, 6)
+    check("the approved one runs", "exact" in item(2) and "exact" not in item(3), out(r) or "UPDATE")
+    r = sql("alice", "orders-db", "write", one)
+    check("and only once", rid(out(r)) not in ("", q), out(r))
+    r = sql("alice", "orders-db", "write", "create temp table orders as select 1 as id, 'x' as item")
+    check("what could change its meaning needs an approval as well", bool(rid(out(r))), out(r))
+    r = mysql("alice", "shop-db", "write", "update orders set item = 'exact' where id = 2")
+    q = rid(out(r))
+    approve("bob", q)
+    r = wait("the approval", lambda: (x := mysql("alice", "shop-db", "write", "update orders set item = 'exact' where id = 2")) and x.returncode == 0 and x, 6)
+    r2 = mysql("alice", "shop-db", "write", "update orders set item = 'exact' where id = 3")
+    check("the same with MySQL", "exact" in mysql("alice", "shop-db", "read", "select item from orders where id = 2").stdout and rid(out(r2)) not in ("", q), out(r2))
+
+    cli("alice", "task", "triage-bot", "--purpose", "clean up orders", "--resources", "orders-db,shop-db,tickets", "--for", "20m", *p)
+    wait("task", lambda: "rows" in ag.tool("db_query", resource="orders-db", profile="read", sql="select 1"), 6)
+    def step(i):
+        if i % 5 == 0:
+            return dict(resource="tickets", method="POST", path="/tickets", body=json.dumps({"title": f"step {i}"}))
+        return dict(resource="shop-db" if i % 5 == 1 else "orders-db", profile="write", sql=f"update orders set item = 'plan {i}' where id = {100 + i}")
+    steps = [step(i) for i in range(1, 21)]
+    def make(s):
+        r = ag.tool("http_request", **s) if "path" in s else ag.tool("db_query", **s)
+        return r.get("error") or (r["body"] if r.get("status", 200) >= 400 else "")
+    r = ag.tool("propose_plan", title="Rename 20 orders", steps=[dict(resource="orders-db", profile="read", sql="select 1"), *steps])
+    plan = r.get("plan", "")
+    check("the agent announces 21 calls, one of them free", bool(plan) and [x["needs"] for x in r["steps"]] == ["nothing"] + ["approval"] * 20, r)
+    check("nothing has run", "plan" not in item(102), item(102))
+    r = make(steps[0])
+    check("nothing runs before the approval", "approval required" in r, r)
+    o = out(cli("bob", "approve", plan, *p))
+    check("one person signs once for all 20 steps, and has read each", all(f"plan {i}'" in o or f"step {i}\"" in o for i in range(1, 21)) and o.count("Step ") == 20, o[-600:])
+    wait("the approval", lambda: ag.tool("request_status", request=plan).get("state") == "approved", 8)
+    r = make(steps[2])
+    check("a later step can't come first", "later step" in r, r)
+    rs = [make(s) for s in steps[:13]]
+    check("13 steps run in order, over two gateways, two databases and an API", not any(rs) and "plan 13" in item(113), [x for x in rs if x] or item(113))
+    r = make(dict(steps[13], sql=steps[13]["sql"].replace("id = 114", "id >= 114")))
+    check("a changed step 14 is refused", "approval required" in r and "plan 14" not in item(114) + item(115), r)
+    r = make(steps[14])
+    check("and the plan stops there", "later step" in r, r)
+    rs = [make(s) for s in steps[13:]]
+    check("with the step as it was approved, the rest runs", not any(rs) and "plan 19" in item(119), [x for x in rs if x] or item(119))
+    r = make(steps[3])
+    check("no step runs twice", "approval required" in r, r)
+    r = ag.tool("propose_plan", title="A plan that can't work", steps=[steps[0], dict(resource="orders-db", profile="read", sql=""), steps[1]])
+    n = out(cli("bob", "requests")).count("A plan that can't work")
+    check("a plan with a bad step bothers nobody", "step 2" in r.get("error", "") and n == 0, r)
+
+    r = cli("alice", "task", "triage-bot", "--purpose", "a small look", "--resources", "orders-db", "--for", "2h", "--max-calls", "4", "--max-rows", "50", *p)
+    check("a task can have limits", r.returncode == 0, out(r))
+    read = lambda n: ag.tool("db_query", resource="orders-db", profile="read", sql=f"select id from orders limit {n}")
+    wait("the new task", lambda: "small look" in out(cli("alice", "status", "--json")) or True, 1)
+    rs = [read(10) for _ in range(8)]
+    ok = [x for x in rs if "rows" in x]
+    check("after 4 calls it is over", len(ok) == 4 and "limit of 4 calls" in rs[-1].get("error", ""), [x.get("error", "ok") for x in rs])
+    cli("alice", "task", "triage-bot", "--purpose", "rows", "--resources", "orders-db", "--for", "3h", "--max-rows", "50", *p)
+    time.sleep(1.5)
+    rs = [read(20) for _ in range(4)]
+    check("50 rows in total, over all calls", sum(len(x["rows"]) for x in rs if "rows" in x) == 40 and "limit of 50 rows" in rs[2].get("error", "") + rs[3].get("error", ""), [x.get("error", "ok") for x in rs])
+
+    rows = json.loads(cli("bob", "audit", "approvals", "--json").stdout)
+    b = next(x for x in rows if x["who"] == "bob@acme.test")
+    check("the report says how fast people approve", b["decisions"] >= 3 and b["quick"] >= 1, rows)
+    lab.admin("policy", "apply", RUN / "policy.yaml")
+
+
 def upgrade_checks():
     """A network made with the released 0.1.1 moves to this version, one program at a time."""
     section("Upgrade of a running network from the released 0.1.1")
@@ -1673,6 +1763,7 @@ def main():
             tailscale_checks()
             confined_checks()
             hosted_checks()
+            approval_checks(ag)
         version_checks()
         kill_checks(ag)
         admin_checks()

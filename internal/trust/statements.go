@@ -171,7 +171,10 @@ type Request struct {
 	Sealed   []byte        `json:"sealed,omitempty"` // RequestText for approvers and requester only
 	Window   time.Duration `json:"window"`
 	Created  time.Time     `json:"created"`
-	Via      string        `json:"via,omitempty"` // gateway that filed it for the node
+	Via      string        `json:"via,omitempty"`  // gateway that filed it for the node
+	Plan     string        `json:"plan,omitempty"` // several exact calls that belong together
+	Step     int           `json:"step,omitempty"` // from 1
+	Of       int           `json:"of,omitempty"`
 }
 
 // RequestText is what an approver reads. It can contain commands or SQL, so it
@@ -179,6 +182,7 @@ type Request struct {
 type RequestText struct {
 	Summary string `json:"summary"`
 	Reason  string `json:"reason,omitempty"`
+	Title   string `json:"title,omitempty"` // what the whole plan is for
 }
 
 type Approval struct {
@@ -191,6 +195,22 @@ type Approval struct {
 	Comment     string    `json:"comment,omitempty"`
 	Created     time.Time `json:"created"`
 	NotAfter    time.Time `json:"not_after"`
+	// Plan makes one signature cover several exact calls, in this order. The
+	// first is Request. Nodes that don't know plans see only that one.
+	Plan []PlanStep `json:"plan,omitempty"`
+}
+
+type PlanStep struct {
+	Request string `json:"request"`
+	Hash    string `json:"hash"`
+}
+
+// Steps lists what an approval is about.
+func (a *Approval) Steps() []PlanStep {
+	if len(a.Plan) > 0 {
+		return a.Plan
+	}
+	return []PlanStep{{a.Request, a.RequestHash}}
 }
 
 // Task is a purpose and time bound mandate a sponsor gives to an agent.
@@ -202,6 +222,28 @@ type Task struct {
 	Resources []string  `json:"resources"`
 	Created   time.Time `json:"created"`
 	NotAfter  time.Time `json:"not_after"`
+	// Limits bound what the agent does in total. A gateway that doesn't know
+	// them would ignore them, see NeedsTaskLimits.
+	Limits *TaskLimits `json:"limits,omitempty"`
+}
+
+// TaskLimits holds the most a task may do, 0 means no limit.
+type TaskLimits struct {
+	Calls   int64 `json:"calls,omitempty"`
+	Rows    int64 `json:"rows,omitempty"`    // read from databases
+	Changes int64 `json:"changes,omitempty"` // rows changed in databases, and calls that write
+}
+
+// NeedsTaskLimits is what a gateway must be able to read, see policy.Format,
+// before a task with limits may rely on it.
+const NeedsTaskLimits = 5
+
+// Limit returns one of the limits by its name.
+func (t *Task) Limit(kind string) int64 {
+	if t.Limits == nil {
+		return 0
+	}
+	return map[string]int64{"calls": t.Limits.Calls, "rows": t.Limits.Rows, "changes": t.Limits.Changes}[kind]
 }
 
 type Presence struct {

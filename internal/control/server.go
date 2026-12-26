@@ -433,6 +433,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /v1/put", s.wrap(s.put))
 	m.HandleFunc("GET /v1/sync", s.wrap(s.sync))
 	m.HandleFunc("POST /v1/claim", s.wrap(s.claim))
+	m.HandleFunc("POST /v1/claimed", s.wrap(s.claimed))
 	m.HandleFunc("POST /v1/audit", s.wrap(s.auditPost))
 	m.HandleFunc("GET /v1/audit", s.wrap(s.auditGet))
 	m.HandleFunc("GET /v1/seen", s.wrap(s.seenGet))
@@ -621,12 +622,42 @@ func (s *Server) claim(ctx context.Context, c *Caller, _ *http.Request, body []b
 	}
 	// After a restore nobody knows which approvals had been used up since the
 	// backup. All from before count as used, people are asked once more.
-	if id, ok := strings.CutPrefix(q.Key, "op/"); ok && !s.Store.Restored.IsZero() {
-		if x := s.Ledger.State().Requests[id]; x == nil || x.Created.Before(s.Store.Restored) {
+	// The same goes for what tasks had used up of their limits.
+	if !s.Store.Restored.IsZero() {
+		st, made := s.Ledger.State(), time.Now()
+		if id, ok := strings.CutPrefix(q.Key, "op/"); ok {
+			made = time.Time{}
+			if x := st.Requests[id]; x != nil {
+				made = x.Created
+			}
+		} else if id, ok := strings.CutPrefix(q.Key, "task/"); ok {
+			made = time.Time{}
+			if x := st.Tasks[strings.SplitN(id, "/", 2)[0]]; x != nil {
+				made = x.Created
+			}
+		}
+		if made.Before(s.Store.Restored) {
 			return map[string]bool{"ok": false}, 0, nil
 		}
 	}
 	ok, err := s.Store.Claim(ctx, "gw/"+q.Key, c.Node.ID, q.TTL)
+	if err != nil {
+		return internal(err)
+	}
+	return map[string]bool{"ok": ok}, 0, nil
+}
+
+func (s *Server) claimed(ctx context.Context, c *Caller, _ *http.Request, body []byte) (any, int, error) {
+	if c.Node == nil || c.Node.Kind != "gateway" {
+		return forbidden("gateways only")
+	}
+	var q struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(body, &q); err != nil || q.Key == "" || len(q.Key) > 200 {
+		return nil, 0, errors.New("bad claim")
+	}
+	ok, err := s.Store.Claimed(ctx, "gw/"+q.Key)
 	if err != nil {
 		return internal(err)
 	}

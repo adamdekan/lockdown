@@ -228,6 +228,12 @@ func (s *Store) Since(ctx context.Context, rev int64, limit int) ([]Rec, error) 
 	return out, rows.Err()
 }
 
+// Claimed tells whether somebody holds a claim.
+func (s *Store) Claimed(ctx context.Context, key string) (ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, s.q("SELECT EXISTS (SELECT 1 FROM claims WHERE key = $1 AND until >= $2)"), key, time.Now().UnixMilli()).Scan(&ok)
+	return ok, err
+}
+
 // Claim takes or renews an exclusive lease. ttl 0 claims forever (one-time use).
 func (s *Store) Claim(ctx context.Context, key, holder string, ttl time.Duration) (bool, error) {
 	now := time.Now()

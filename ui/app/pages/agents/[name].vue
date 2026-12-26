@@ -32,7 +32,7 @@ const mcp = computed(() => JSON.stringify({ mcpServers: { lockdown: { command: '
           <div class="divide-y divide-default border-t border-default">
             <div v-for="t in tasks" :key="t.id" class="px-4 lg:px-5 py-3 flex items-start gap-3">
               <UIcon :name="t === running ? 'i-lucide-circle-play' : 'i-lucide-circle-check'" class="size-5 mt-0.5" :class="t === running ? 'text-success' : 'text-dimmed'" />
-              <div class="flex-1 min-w-0"><p class="text-sm font-medium">{{ t.purpose }}</p><p class="text-xs text-muted">{{ t.resources.join(', ') }} · started {{ ago(t.created, now) }} · {{ t === running ? left(t.not_after, now) : 'ended' }}</p></div>
+              <div class="flex-1 min-w-0"><p class="text-sm font-medium">{{ t.purpose }}</p><p class="text-xs text-muted">{{ t.resources.join(', ') }} · started {{ ago(t.created, now) }} · {{ t === running ? left(t.not_after, now) : 'ended' }}</p><p v-if="t.limits" class="text-xs text-muted">At most {{ [t.limits.calls && plural(t.limits.calls, 'call'), t.limits.rows && plural(t.limits.rows, 'row') + ' read', t.limits.changes && plural(t.limits.changes, 'change')].filter(Boolean).join(', ') }}</p></div>
               <UButton v-if="t === running && (n.mine || net.admin.present)" size="xs" color="neutral" variant="subtle" @click="revoke.task(t)">End</UButton>
             </div>
             <Nothing v-if="!tasks.length" icon="i-lucide-clipboard-list" title="No tasks in the last seven days" />
