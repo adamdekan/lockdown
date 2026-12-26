@@ -568,6 +568,7 @@ await check("a refusal from the phone counts as well", async () => {
   must(!bot("http://tickets/tickets").includes("backups"), "it ran");
 });
 await check("the phone pages have no accessibility violation, light and dark", async () => {
+  await phone.waitForTimeout(3500); // the note about the last decision goes away
   for (const scheme of ["light", "dark"]) for (const tab of ["Requests", "AI agents"]) {
     await phone.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
     await phone.getByRole("navigation").getByRole("button", { name: tab }).click();
