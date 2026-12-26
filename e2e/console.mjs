@@ -191,6 +191,8 @@ for (const [what, kind] of [["office-pc", "RDP"], ["ops-desk", "VNC"]]) await ch
 await check("a cluster is opened by name: pods, logs and a shell", async () => {
   await alice.go("/access", "My access");
   await alice.locator("article", { hasText: "Kubernetes" }).getByRole("link", { name: "Open cluster" }).click();
+  // The page fills in a first namespace once it has the list.
+  await until("the list of namespaces", async () => await alice.getByRole("combobox", { name: "Namespace" }).inputValue() !== "");
   await alice.getByRole("combobox", { name: "Namespace" }).fill("shop");
   await alice.getByRole("option", { name: "shop", exact: true }).click();
   const row = alice.locator("tbody tr", { hasText: "web-" }).first();

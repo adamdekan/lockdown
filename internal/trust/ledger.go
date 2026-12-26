@@ -1090,6 +1090,12 @@ func (s *State) Revocable(kind, target, user string) error {
 			see(d.User)
 		}
 	}
+	if kind == "user" && user == "" && s.Policy != nil { // no device yet, but known by name
+		for _, us := range s.Policy.Groups {
+			found = found || slices.ContainsFunc(us, func(u string) bool { return strings.EqualFold(u, target) })
+		}
+		mine = found
+	}
 	if t := s.Tasks[target]; kind == "task" && t != nil {
 		see(s.Nodes[t.Node].User)
 	}
