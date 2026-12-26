@@ -427,6 +427,24 @@ func (c *console) replay(ctx context.Context, q *consoleCall) (any, error) {
 	}
 	lines := bytes.Split(bytes.TrimSpace(rec), []byte("\n"))
 	frames := make([]frame, 0, len(lines))
+	bgr := false
+	var head struct {
+		Type string `json:"type"`
+	}
+	json.Unmarshal(lines[0], &head)
+	if head.Type == "rdp" || head.Type == "vnc" {
+		f, times, err := newFilm(head.Type, lines[1:])
+		if err != nil {
+			return nil, err
+		}
+		c.deskMu.Lock()
+		c.films[q.Session] = f
+		c.deskMu.Unlock()
+		lines, bgr = lines[:1], f.bgr
+		for _, t := range times {
+			frames = append(frames, frame{t, "d", ""})
+		}
+	}
 	for _, line := range lines[1:] {
 		var ev []any
 		if json.Unmarshal(line, &ev) != nil || len(ev) != 3 {
@@ -439,5 +457,5 @@ func (c *console) replay(ctx context.Context, q *consoleCall) (any, error) {
 		}
 		frames = append(frames, frame{at, k, t})
 	}
-	return map[string]any{"header": json.RawMessage(lines[0]), "frames": frames, "ended": ended, "verified": ended && logs[gw].bad == "", "sha256": sum, "chunks": len(chunks)}, nil
+	return map[string]any{"header": json.RawMessage(lines[0]), "frames": frames, "ended": ended, "bgr": bgr, "verified": ended && logs[gw].bad == "", "sha256": sum, "chunks": len(chunks)}, nil
 }

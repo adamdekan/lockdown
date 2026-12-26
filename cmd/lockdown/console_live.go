@@ -21,20 +21,28 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// terminal is an SSH session in the browser. The browser can't send headers
-// with a WebSocket, so the token comes as a subprotocol, which isn't logged.
-func (c *console) terminal(w http.ResponseWriter, r *http.Request) {
+// socket accepts a WebSocket of our own page. The browser can't send headers
+// with it, so the token comes as a subprotocol, which isn't logged.
+func (c *console) socket(w http.ResponseWriter, r *http.Request) *websocket.Conn {
 	ps := strings.Split(r.Header.Get("Sec-WebSocket-Protocol"), ",")
-	ok := r.Header.Get("Origin") == "http://"+c.host && slices.ContainsFunc(ps, func(p string) bool {
+	if r.Header.Get("Origin") != "http://"+c.host || !slices.ContainsFunc(ps, func(p string) bool {
 		t, found := strings.CutPrefix(strings.TrimSpace(p), "token.")
 		return found && c.authorized(t)
-	})
-	if !ok {
+	}) {
 		http.Error(w, "not allowed", http.StatusUnauthorized)
-		return
+		return nil
 	}
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"lockdown"}})
 	if err != nil {
+		return nil
+	}
+	return ws
+}
+
+// terminal is a shell in the browser, on a server or in a pod.
+func (c *console) terminal(w http.ResponseWriter, r *http.Request) {
+	ws := c.socket(w, r)
+	if ws == nil {
 		return
 	}
 	defer ws.CloseNow()

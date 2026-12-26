@@ -50,6 +50,8 @@ func init() {
 		"mysql":      {"mysql RESOURCE --profile NAME", "open the mysql or mariadb client through the gateway", cmdSQL("mysql")},
 		"kubectl":    {"kubectl RESOURCE -- ARGUMENTS", "run kubectl through the gateway", cmdKubectl},
 		"kubeconfig": {"kubeconfig RESOURCE", "print a kubeconfig without credentials for other Kubernetes tools", cmdKubeconfig},
+		"rdp":        {"rdp RESOURCE [--view]", "open a Windows desktop in an RDP client through the gateway", cmdDesktop("rdp")},
+		"vnc":        {"vnc RESOURCE [--view]", "open a desktop in a VNC viewer through the gateway", cmdDesktop("vnc")},
 		"forward":    {"forward RESOURCE:PORT --listen ADDR", "forward a local port", cmdForward},
 		"nc":         {"nc HOST PORT", "connect stdin and stdout to a mesh address", cmdNC},
 		"run":        {"run -- COMMAND", "run a program with mesh access through the local proxy", cmdRun},

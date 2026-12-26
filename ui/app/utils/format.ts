@@ -37,18 +37,20 @@ export const plural = (n: number, one: string, many = one + 's') => `${n} ${n ==
 
 export const kindIcon: Record<string, string> = {
   human: 'i-lucide-laptop', agent: 'i-lucide-bot', gateway: 'i-lucide-shield', service: 'i-lucide-server', relay: 'i-lucide-radio-tower',
-  ssh: 'i-lucide-square-terminal', postgres: 'i-lucide-database', mysql: 'i-lucide-database', kubernetes: 'i-lucide-boxes', http: 'i-lucide-globe', mcp: 'i-lucide-plug', tcp: 'i-lucide-cable'
+  ssh: 'i-lucide-square-terminal', postgres: 'i-lucide-database', mysql: 'i-lucide-database', rdp: 'i-lucide-monitor', vnc: 'i-lucide-monitor', kubernetes: 'i-lucide-boxes', http: 'i-lucide-globe', mcp: 'i-lucide-plug', tcp: 'i-lucide-cable'
 }
 export const kindName: Record<string, string> = {
   human: 'Person', agent: 'AI agent', gateway: 'Gateway', service: 'Service', relay: 'Relay',
-  ssh: 'SSH', postgres: 'PostgreSQL', mysql: 'MySQL or MariaDB', kubernetes: 'Kubernetes', http: 'HTTP API', mcp: 'MCP server', tcp: 'TCP'
+  ssh: 'SSH', postgres: 'PostgreSQL', mysql: 'MySQL or MariaDB', rdp: 'Windows desktop (RDP)', vnc: 'Desktop (VNC)', kubernetes: 'Kubernetes', http: 'HTTP API', mcp: 'MCP server', tcp: 'TCP'
 }
 const actions: Record<string, string> = {
   'ssh:shell': 'Shell', 'ssh:exec': 'Run commands', 'ssh:sftp': 'File transfer', 'http:read': 'Read', 'http:write': 'Write',
   'mcp:list': 'List tools', 'mcp:call': 'Call tools', 'mcp:read': 'Read resources', 'tcp:connect': 'Open connection', 'session:end': 'End sessions',
   'k8s:read': 'Look at objects', 'k8s:write': 'Change objects', 'k8s:exec': 'Shell in a pod', 'k8s:connect': 'Forward a port', 'k8s:secrets': 'Kubernetes secrets', 'k8s:discovery': 'List kinds',
+  'desktop:view': 'Watch the desktop', 'desktop:control': 'Use the desktop', 'desktop:clipboard': 'Clipboard', 'desktop:files': 'Drives and files',
   reveal: 'Reveal secret', rotate: 'Rotate secret', connect: 'Reach directly'
 }
+export const isDesk = (type: string) => type === 'rdp' || type === 'vnc'
 export const isDb = (type: string) => type === 'postgres' || type === 'mysql'
 // Credentials that a gateway can change by itself.
 export const rotates = (kind: string) => isDb(kind) || kind === 'ssh-key'
@@ -56,6 +58,7 @@ export const actionName = (a: string) => actions[a] || (a.startsWith('db:') ? 'D
 export const actionsOf = (r: { type: string, profiles?: Record<string, unknown> }): string[] => ({
   ssh: ['ssh:shell', 'ssh:exec', 'ssh:sftp'],
   http: ['http:read', 'http:write'], mcp: ['mcp:list', 'mcp:call', 'mcp:read'], tcp: ['tcp:connect'],
+  rdp: ['desktop:view', 'desktop:control', 'desktop:clipboard', 'desktop:files'], vnc: ['desktop:view', 'desktop:control', 'desktop:clipboard'],
   kubernetes: ['k8s:read', 'k8s:write', 'k8s:exec', 'k8s:connect', 'k8s:secrets']
 }[r.type] || Object.keys(r.profiles || {}).sort().map(p => 'db:' + p))
 

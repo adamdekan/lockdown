@@ -218,6 +218,10 @@ func (g *Gateway) serve(ctx context.Context, name, typ string, ln net.Listener) 
 				g.servePostgres(ctx, c, n, name)
 			case "mysql":
 				g.serveMySQL(ctx, c, n, name)
+			case "rdp":
+				g.serveRDP(ctx, c, n, name)
+			case "vnc":
+				g.serveVNC(ctx, c, n, name)
 			case "tcp":
 				g.serveTCP(ctx, c, n, name)
 			}

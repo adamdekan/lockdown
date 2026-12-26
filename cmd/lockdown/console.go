@@ -57,7 +57,8 @@ func cmdConsole(ctx context.Context, args []string) error {
 	b := make([]byte, 24)
 	rand.Read(b)
 	c := &console{ctx: ctx, l: node.NewLocal(*dir), dir: *dir, identity: *idf, adminDir: *ad, host: ln.Addr().String(), token: base64.RawURLEncoding.EncodeToString(b),
-		logs: map[string]*chain{}, forwards: map[string]*forward{}}
+		logs: map[string]*chain{}, forwards: map[string]*forward{},
+		deskWhy: map[string]string{}, films: map[string]*film{}, players: map[string]*deskPlayer{}}
 	if c.identity == "" {
 		c.identity = filepath.Join(*dir, "auditor.key")
 	}
@@ -104,6 +105,11 @@ type console struct {
 	fwdMu    sync.Mutex
 	forwards map[string]*forward
 
+	deskMu  sync.Mutex
+	deskWhy map[string]string      // why a desktop didn't open, by the page's own number
+	films   map[string]*film       // decrypted desktop recordings, dropped with the key
+	players map[string]*deskPlayer // replays that run now
+
 	seenMu sync.Mutex
 	seen   map[string]time.Time
 
@@ -127,7 +133,7 @@ func contentPolicy(index []byte, host string) string {
 		h := sha256.Sum256(m[2])
 		src += " 'sha256-" + base64.StdEncoding.EncodeToString(h[:]) + "'"
 	}
-	return "default-src 'none'; script-src " + src + "; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://" + host +
+	return "default-src 'none'; script-src 'wasm-unsafe-eval' " + src + "; style-src 'self' 'unsafe-inline'; connect-src 'self' data: ws://" + host +
 		"; img-src 'self' data:; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 
@@ -256,6 +262,10 @@ func (c *console) routes(m *http.ServeMux) {
 	api("POST /api/secret/reveal", func(ctx context.Context, q *consoleCall) (any, error) { return c.vault(ctx, "reveal", q.Name) })
 	api("POST /api/secret/rotate", func(ctx context.Context, q *consoleCall) (any, error) { return c.vault(ctx, "rotate", q.Name) })
 	m.HandleFunc("GET /api/terminal", c.terminal)
+	m.HandleFunc("GET /api/desktop", c.desktop)
+	m.HandleFunc("GET /api/desktop/replay", c.desktopReplay)
+	m.HandleFunc("GET /api/desktop/clock", c.desktopClock)
+	api("GET /api/desktop/why", c.desktopWhy)
 
 	// Signed with the person's approval key. It is asked for each time and
 	// never kept, because these decisions give access.
@@ -383,6 +393,7 @@ func (c *console) unlock(ctx context.Context, q *consoleCall) (any, error) {
 func (c *console) lock() {
 	c.mu.Lock()
 	c.admin, c.auditor, c.adminTill, c.audTill = nil, nil, time.Time{}, time.Time{}
+	c.dropFilms()
 	c.mu.Unlock()
 }
 
@@ -400,6 +411,7 @@ func (c *console) autoLock() {
 			}
 			if now.After(c.audTill) {
 				c.auditor, c.audTill = nil, time.Time{}
+				c.dropFilms()
 			}
 			c.mu.Unlock()
 		}

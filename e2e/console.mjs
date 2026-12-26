@@ -4,7 +4,7 @@
 //
 // usage: console.mjs URL_BOB URL_ALICE SHOTS_DIR
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(process.env.PLAYWRIGHT || "/opt/node-tools/node_modules/playwright/");
@@ -122,6 +122,64 @@ await check("query results are shown as a table and can be saved", async () => {
   must(t.includes('"3","item 3"'), t);
   await alice.screenshot({ path: `${shots}/sql.png` });
 });
+// What a desktop shows: how many different colours a part of its picture has.
+const colours = page => page.evaluate(() => {
+  const c = [...document.querySelectorAll("canvas")].sort((a, b) => b.width - a.width)[0];
+  if (!c || c.width < 600) return 0;
+  const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data, seen = new Set();
+  for (let i = 0; i < d.length; i += 4 * 97) seen.add(d[i] << 16 | d[i + 1] << 8 | d[i + 2]);
+  return seen.size;
+});
+const click = async (page, x, y) => { const b = await page.locator("canvas").last().boundingBox(); await page.mouse.click(b.x + b.width * x, b.y + b.height * y); };
+
+await check("a Windows style desktop (RDP) opens in the page, the gateway signs in", async () => {
+  await alice.go("/access");
+  await alice.locator('a[href="/connect/office-pc"]').click();
+  await alice.getByText("Connected, recorded").waitFor();
+  await until("a picture", async () => await colours(alice) > 5);
+  await click(alice, 0.3, 0.3);
+  await alice.keyboard.type("cd; touch rdp-42", { delay: 15 });
+  await alice.keyboard.press("Shift+KeyA");
+  await alice.keyboard.type("; ls /\n", { delay: 15 });
+  await until("the typed file", () => existsSync(`${RUN}/office/rdp-42A`));
+  await alice.screenshot({ path: `${shots}/desktop-rdp.png` });
+});
+await check("only watching: the gateway drops mouse and keyboard", async () => {
+  await alice.getByRole("tab", { name: "Watch" }).click();
+  await alice.getByText("Connected, recorded").waitFor();
+  await until("a picture", async () => await colours(alice) > 5);
+  must(await btn(alice, "Keys").count() === 0, "keys are offered while watching");
+  await btn(alice, "Disconnect").click();
+  await alice.getByText("Not connected").waitFor();
+});
+await check("a desktop (VNC) can be watched, control waits for approval", async () => {
+  await alice.go("/connect/ops-desk");
+  await alice.getByText(/approval required/).waitFor();
+  await btn(alice, "Only watch").click();
+  await alice.getByText("Connected, recorded").waitFor();
+  await until("a picture", async () => await colours(alice) > 5);
+  await alice.screenshot({ path: `${shots}/desktop-vnc.png` });
+  await btn(alice, "Disconnect").click();
+});
+for (const [what, kind] of [["office-pc", "RDP"], ["ops-desk", "VNC"]]) await check(`the auditor replays the ${kind} desktop, and it matches the signed log`, async () => {
+  await until("the session's end", async () => {
+    await bob.go("/sessions");
+    await bob.locator("tbody tr", { hasText: what }).first().waitFor();
+    return !await bob.locator("tbody tr", { hasText: what }).filter({ hasText: /open now/i }).count();
+  });
+  await bob.locator("tbody tr", { hasText: what }).last().click();
+  await bob.getByRole("heading", { level: 1, name: what }).waitFor();
+  const open = btn(bob, "Open recording");
+  await open.or(bob.getByLabel("Position")).first().waitFor();
+  if (await open.count()) { await open.click(); if (await dialog(bob).count()) { await dialog(bob).locator("input[type=password]").fill(pass); await bob.keyboard.press("Enter"); } }
+  await bob.getByText("Matches the signed log").waitFor();
+  await until("the first picture", async () => await colours(bob) > 5);
+  await bob.getByLabel("Position").evaluate((x) => { x.value = x.max; x.dispatchEvent(new Event("change")); });
+  await bob.waitForTimeout(700);
+  must(await colours(bob) > 5, "no picture at the end");
+  await bob.screenshot({ path: `${shots}/replay-${kind.toLowerCase()}.png` });
+});
+
 await check("a cluster is opened by name: pods, logs and a shell", async () => {
   await alice.go("/access", "My access");
   await alice.locator("article", { hasText: "Kubernetes" }).getByRole("link", { name: "Open cluster" }).click();

@@ -7,7 +7,8 @@
      natC .103  data center    gw1 10.10.0.2, gw2 10.10.0.3, router 10.10.0.4,
                                db .10, web1 .11, api .12, web2 .13,
                                shop .14 (MySQL), crm .15 (MariaDB),
-                               a Kubernetes cluster .16
+                               a Kubernetes cluster .16, office .17 (RDP),
+                               ops .18 (VNC)
 
 All credentials are generated here and are synthetic. Needs root.
 usage: lab.py up | down
@@ -40,7 +41,7 @@ INET = {"ctl1": 10, "ctl2": 11, "relay3": 12, "ctldb": 15, "idp": 20}
 SITES = {
     "natA": (101, "192.168.1", {"alice": 2, "bob": 3}),
     "natB": (102, "192.168.2", {"agent": 2}),
-    "natC": (103, "10.10.0", {"gw1": 2, "gw2": 3, "router": 4, "db": 10, "web1": 11, "api": 12, "web2": 13, "shop": 14, "crm": 15}),
+    "natC": (103, "10.10.0", {"gw1": 2, "gw2": 3, "router": 4, "db": 10, "web1": 11, "api": 12, "web2": 13, "shop": 14, "crm": 15, "office": 17, "ops": 18}),
 }
 
 
@@ -301,6 +302,61 @@ Subsystem sftp internal-sftp
     return (d / "host.pub").read_text().strip()
 
 
+def desk_password(name):
+    return (RUN / "secret" / name).read_text()[:8]  # VNC looks at eight characters only
+
+
+def session(ns, display):
+    """A small desktop with a window to type into."""
+    e = {"DISPLAY": display, "HOME": str(RUN / ns), "XAUTHORITY": str(RUN / ns / "xauth")}
+    sock = pathlib.Path(f"/tmp/.X11-unix/X{display[1:]}")
+    wait(f"display {display}", sock.exists)
+    time.sleep(0.3)
+    sh(["xsetroot", "-solid", "#24425f"], ns=ns, env={**os.environ, **e})
+    start(ns + "-wm", ns, ["icewm"], env=e)
+    start(ns + "-term", ns, ["xterm", "-geometry", "84x18+70+70", "-fa", "DejaVu Sans Mono", "-fs", "11", "-bg", "#10141b", "-fg", "#dfe6ee", "-title", "Console", "-e", "env", "-i", "TERM=xterm", f"HOME={RUN}/{ns}", "PS1=desk$ ", "sh"], env=e)
+
+
+def certificate(name, ip, *more):
+    c = RUN / "secret" / name
+    sh(f"openssl req -x509 -newkey rsa:2048 -nodes -days 3 -keyout {c}.key -out {c}.crt -subj /CN={name} -addext subjectAltName=IP:{ip}")
+    return "sha256:" + sh(f"openssl x509 -in {c}.crt -outform der | sha256sum").stdout.split()[0]
+
+
+def rdp(name, ip):
+    """A desktop served by FreeRDP: with Network Level Authentication on port
+    3389, and on port 3390 with the older sign-in after TLS, checked by PAM."""
+    d = RUN / name
+    conf = d / ".config/freerdp/shadow"
+    conf.mkdir(parents=True)
+    pin = certificate(name, ip)
+    for x in ("key", "crt"):
+        shutil.copy(RUN / "secret" / f"{name}.{x}", conf / f"shadow.{x}")
+    pw = (RUN / "secret" / name).read_text()
+    h = sh("iconv -t UTF-16LE | openssl dgst -provider legacy -provider default -md4 -r", input=pw).stdout.split()[0]
+    (d / "sam").write_text(f"operator:::{h}:::\n")
+    sh("useradd -M -s /usr/sbin/nologin lab-desk")
+    sh("chpasswd", input=f"lab-desk:{pw}")
+    start(name + "-x", name, ["Xvfb", ":71", "-screen", "0", "1280x800x24", "-noreset", "-nolisten", "tcp"])
+    session(name, ":71")
+    e = {"DISPLAY": ":71", "HOME": str(d)}
+    start(name + "-nla", name, ["freerdp-shadow-cli3", "/port:3389", f"/bind-address:{ip}", "/sec:nla", f"/sam-file:{d}/sam"], env=e)
+    start(name + "-tls", name, ["freerdp-shadow-cli3", "/port:3390", f"/bind-address:{ip}", "/sec:tls", "-sec-nla"], env=e)
+    return pin
+
+
+def vnc(name, ip):
+    d = RUN / name
+    d.mkdir()
+    pin = certificate(name, ip)
+    r = subprocess.run(["tigervncpasswd", "-f"], input=desk_password(name).encode() + b"\n", capture_output=True, check=True)
+    (d / "passwd").write_bytes(r.stdout)
+    start(name + "-x", name, ["Xtigervnc", ":72", "-geometry", "1280x800", "-depth", "24", "-rfbport", "5900", "-interface", ip, "-SecurityTypes", "X509Vnc", "-PasswordFile", d / "passwd",
+                              "-X509Key", RUN / f"secret/{name}.key", "-X509Cert", RUN / f"secret/{name}.crt", "-desktop", "Operations"])
+    session(name, ":72")
+    return pin
+
+
 def idp():
     d = RUN / "idp"
     d.mkdir()
@@ -397,6 +453,25 @@ resources:
     host_key: "{web2_key}"
     logins: [lab-legacy]
     secret: web2-key
+  - name: office-pc
+    type: rdp
+    gateway: tag:gw
+    upstream: 10.10.0.17:3389
+    host_key: {office_pin}
+    secret: office-login
+  - name: old-pc
+    type: rdp
+    gateway: tag:gw
+    upstream: 10.10.0.17:3390
+    host_key: {office_pin}
+    secret: old-login
+  - name: ops-desk
+    type: vnc
+    gateway: tag:gw
+    upstream: 10.10.0.18:5900
+    host_key: {ops_pin}
+    secret: ops-login
+    approval: {{by: ["group:leads"]}}
   - name: tickets
     type: http
     gateway: tag:gw
@@ -425,6 +500,9 @@ secrets:
   - {{name: k8s-token, kind: token, gateway: "tag:gw"}}
   - {{name: web2-key, kind: ssh-key, gateway: "tag:gw", resource: web2}}
   - {{name: tickets-token, kind: token, gateway: "tag:gw"}}
+  - {{name: office-login, kind: password, gateway: "tag:gw"}}
+  - {{name: old-login, kind: password, gateway: "tag:gw"}}
+  - {{name: ops-login, kind: password, gateway: "tag:gw"}}
 routes:
   - {{name: datacenter, cidr: 10.10.0.0/24, via: "tag:router"}}
   - {{name: internet, cidr: 0.0.0.0/0, via: "tag:router"}}
@@ -449,6 +527,12 @@ cedar: |
   when {{ context.namespace == "shop" && context.approved }};
   @id("bot-cluster-read") permit (principal == Agent::"triage-bot", action == Action::"k8s:read", resource == Resource::"cluster")
   when {{ context.task && context.namespace == "shop" }};
+  @id("sre-office") permit (principal in Group::"sre", action in [Action::"desktop:view", Action::"desktop:control"], resource == Resource::"office-pc");
+  @id("leads-office-clipboard") permit (principal in Group::"leads", action == Action::"desktop:clipboard", resource == Resource::"office-pc");
+  @id("sre-old-pc") permit (principal in Group::"sre", action in Action::"desktop", resource == Resource::"old-pc");
+  @id("sre-ops-watch") permit (principal in Group::"sre", action == Action::"desktop:view", resource == Resource::"ops-desk");
+  @id("sre-ops-control") permit (principal in Group::"sre", action == Action::"desktop:control", resource == Resource::"ops-desk")
+  when {{ context.approved }};
   @id("sre-tickets") permit (principal in Group::"sre", action in Action::"http", resource == Resource::"tickets");
   @id("sre-mcp") permit (principal in Group::"sre", action in Action::"mcp", resource == Resource::"tickets-mcp");
   @id("leads-vault") permit (principal in Group::"leads", action in [Action::"reveal", Action::"rotate"], resource is Secret);
@@ -530,13 +614,14 @@ def up():
         (RUN / d).mkdir(parents=True)
     RUN.chmod(0o755)
     (RUN / "secret/pass").write_text(PASS)
-    for s in ("ctldb", "db", "shop", "crm", "tickets-token"):
+    for s in ("ctldb", "db", "shop", "crm", "office", "ops", "tickets-token"):
         (RUN / "secret" / s).write_text(secrets.token_hex(16))
         (RUN / "secret" / s).chmod(0o644)
     network()
     pool = concurrent.futures.ThreadPoolExecutor()
     shop, crm = pool.submit(mysql, "shop", "10.10.0.14"), pool.submit(mariadb, "crm", "10.10.0.15")
     kube_ca = pool.submit(cluster, "10.10.0.16")
+    office, ops = pool.submit(rdp, "office", "10.10.0.17"), pool.submit(vnc, "ops", "10.10.0.18")
     postgres("ctldb", "ctldb", "203.0.113.15")
     pw = (RUN / "secret/ctldb").read_text()
     psql("ctldb", "203.0.113.15", pw, "CREATE DATABASE lockdown")
@@ -564,7 +649,7 @@ def up():
     start("relay3", "relay3", [BIN, "relay", "--dir", RUN / "node/relay3", "--token-file", RUN / "secret/relay3.token"])
     pin = wait("relay pin", lambda: [w for w in (RUN / "log/relay3.log").read_text().split() if w.startswith("pin=")])[0][4:]
     auditor = ld("keygen", "--out", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass").stdout.strip()
-    (RUN / "policy.yaml").write_text(POLICY.format(c1=c1, c2=c2, r3=f"https://203.0.113.12:8443#{pin}", auditor=auditor, web1_key=web1, web2_key=web2,
+    (RUN / "policy.yaml").write_text(POLICY.format(c1=c1, c2=c2, r3=f"https://203.0.113.12:8443#{pin}", auditor=auditor, web1_key=web1, office_pin=office.result(), ops_pin=ops.result(), web2_key=web2,
                                                    idp_ca=indent(ca.strip(), "    "), kube_ca=indent(kube_ca.result().strip(), "        "), shop_ca=indent(shop_ca.strip(), "        ")))
     print(admin("policy", "apply", RUN / "policy.yaml").stdout, end="")
     for g in ("gw1", "gw2"):
@@ -583,6 +668,9 @@ def up():
     for x in ("shop", "crm"):
         wait(x, lambda: sh(f"nc -z 10.10.0.{14 if x == 'shop' else 15} 3306", ns="gw1", check=False).returncode == 0)
         admin("secret", "put", x + "-admin", "--username", "root", "--value-file", RUN / "secret" / x)
+    (RUN / "secret/ops.vnc").write_text(desk_password("ops"))
+    for x, u, f in (("office", "operator", "office"), ("old", "lab-desk", "office"), ("ops", "", "ops.vnc")):
+        admin("secret", "put", x + "-login", *(["--username", u] if u else []), "--value-file", RUN / "secret" / f)
     kube("apply", "-f", "-", input=ld("admin", "kube-setup", RUN / "policy.yaml").stdout)
     tok = wait("service account token", lambda: base64.b64decode(kube("-n", "lockdown", "get", "secret", "gateway", "-o", "jsonpath={.data.token}").stdout).decode())
     (RUN / "secret/k8s-token").write_text(tok)
@@ -601,7 +689,7 @@ def down():
     for n in ["inet"] + list(INET) + list(SITES) + [h for s in SITES.values() for h in s[2]]:
         sh(f"ip netns del {n}", check=False)
         shutil.rmtree(f"/etc/netns/{n}", ignore_errors=True)
-    for u in ("lab-deploy", "lab-legacy"):
+    for u in ("lab-deploy", "lab-legacy", "lab-desk"):
         sh(f"userdel -r {u}", check=False)
     shutil.rmtree(RUN, ignore_errors=True)
 

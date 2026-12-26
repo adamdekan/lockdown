@@ -84,6 +84,10 @@ func possible(r *policy.Resource) []string {
 		return out
 	case "http":
 		return []string{"http:read", "http:write"}
+	case "rdp":
+		return []string{"desktop:view", "desktop:control", "desktop:clipboard", "desktop:files"}
+	case "vnc":
+		return []string{"desktop:view", "desktop:control", "desktop:clipboard"}
 	case "kubernetes":
 		return []string{"k8s:read", "k8s:write", "k8s:exec", "k8s:connect", "k8s:secrets"}
 	case "mcp":

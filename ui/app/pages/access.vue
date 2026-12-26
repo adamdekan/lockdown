@@ -76,6 +76,7 @@ const stop = (id: string) => api.post('forward/stop', { id }).catch(e => toast.a
           <UFieldGroup v-if="a.type === 'ssh'" class="w-full">
             <UButton v-for="l in a.logins" :key="l" :to="`/connect/${a.resource}?login=${l}`" block color="neutral" variant="subtle" icon="i-lucide-square-terminal"><span class="truncate">{{ l }}</span></UButton>
           </UFieldGroup>
+          <UButton v-else-if="isDesk(a.type)" :to="'/connect/' + a.resource" block color="neutral" variant="subtle" icon="i-lucide-monitor">Open desktop</UButton>
           <UButton v-else-if="isDb(a.type)" :to="'/connect/' + a.resource" block color="neutral" variant="subtle" icon="i-lucide-database">Open SQL workbench</UButton>
           <UButton v-else-if="a.type === 'kubernetes'" :to="'/connect/' + a.resource" block color="neutral" variant="subtle" icon="i-lucide-boxes">Open cluster</UButton>
           <UButton v-else block color="neutral" variant="subtle" icon="i-lucide-cable" @click="() => { fw = a; port = 0; error = '' }">Open a local port</UButton>

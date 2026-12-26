@@ -41,6 +41,8 @@ export function useApi() {
     raw,
     async get<T>(path: string, signal?: AbortSignal): Promise<T> { return (await raw(path, undefined, signal)).json() },
     async post<T = { ok: boolean }>(path: string, body: unknown = {}): Promise<T> { return (await raw(path, body)).json() },
+    socketUrl: (path: string) => `ws://${location.host}/api/${path}`,
+    protocols: () => ['lockdown', 'token.' + token],
     socket(path: string) { return new WebSocket(`ws://${location.host}/api/${path}`, ['lockdown', 'token.' + token]) }
   }
 }

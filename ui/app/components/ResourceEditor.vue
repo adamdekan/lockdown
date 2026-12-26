@@ -23,20 +23,22 @@ watch(open, (v) => {
   newSecret.value = ''
   error.value = ''
 })
-const kinds = { ssh: ['ssh-ca', 'ssh-key'], postgres: ['postgres'], mysql: ['mysql'], kubernetes: ['token'], http: ['token', 'password'], mcp: ['token', 'password'], tcp: [] } as Record<string, string[]>
+const kinds = { ssh: ['ssh-ca', 'ssh-key'], postgres: ['postgres'], mysql: ['mysql'], rdp: ['password'], vnc: ['password'], kubernetes: ['token'], http: ['token', 'password'], mcp: ['token', 'password'], tcp: [] } as Record<string, string[]>
 const secrets = computed(() => [...(doc.value.secrets || []).filter(s => kinds[f.value.type]!.includes(s.kind) && s.gateway === f.value.gateway).map(s => ({ label: s.name, value: s.name })), { label: 'New credential…', value: '+' }])
-const needs = computed(() => ['ssh', 'kubernetes'].includes(f.value.type) || isDb(f.value.type) || (['http', 'mcp'].includes(f.value.type) && auth.value !== 'none'))
+const needs = computed(() => ['ssh', 'kubernetes', 'rdp', 'vnc'].includes(f.value.type) || isDb(f.value.type) || (['http', 'mcp'].includes(f.value.type) && auth.value !== 'none'))
 const people = computed(() => [...Object.keys(doc.value.groups || {}).map(g => 'group:' + g), ...new Set(Object.values(doc.value.groups || {}).flat())])
 const web = computed(() => ['http', 'mcp'].includes(f.value.type))
 const secretKind = ref('')
 watch(() => f.value.type, (t) => { secretKind.value = kinds[t]![0] || ''; if (!p.resource) { key.value = ''; profiles.value = [firstProfile(t)] } }, { immediate: true })
-const hint = computed(() => ({ ssh: '10.0.0.5:22', postgres: '10.0.0.6:5432', mysql: '10.0.0.6:3306', kubernetes: 'https://10.0.0.8:6443', http: 'https://api.example.internal', mcp: 'https://tools.example.internal/mcp', tcp: '10.0.0.7:3389' }[f.value.type]))
+const hint = computed(() => ({ ssh: '10.0.0.5:22', postgres: '10.0.0.6:5432', mysql: '10.0.0.6:3306', rdp: '10.0.0.7:3389', vnc: '10.0.0.7:5900', kubernetes: 'https://10.0.0.8:6443', http: 'https://api.example.internal', mcp: 'https://tools.example.internal/mcp', tcp: '10.0.0.9:9000' }[f.value.type]))
 function save() {
   error.value = ''
   const r = clone(f.value)
   if (!p.resource && doc.value.resources?.some(x => x.name === r.name)) { error.value = 'There is already a resource with this name'; return }
   if (!isDb(r.type)) { delete r.profiles; delete r.database } else r.profiles = Object.fromEntries(profiles.value.filter(x => x.name).map(x => [x.name, { grants: x.grants.split('\n').map(g => g.trim()).filter(Boolean) }]))
-  if (r.type !== 'ssh') { delete r.logins; delete r.host_key }
+  if (r.type !== 'ssh') delete r.logins
+  if (r.type !== 'ssh' && !isDesk(r.type)) delete r.host_key
+  if (isDesk(r.type)) { r.host_key = 'sha256:' + (r.host_key || '').replace(/^sha256:/i, '').replace(/[^0-9a-f]/gi, '').toLowerCase(); r.tls = { mode: 'verify' } }
   if (r.type === 'ssh' || r.type === 'tcp') r.tls = {}
   if (r.type === 'kubernetes') r.tls.mode = 'verify'
   if (web.value && r.upstream.startsWith('http://')) r.tls.mode = 'off'
@@ -66,7 +68,7 @@ function save() {
   <USlideover v-model:open="open" :title="resource ? 'Edit ' + resource.name : 'Add resource'" description="Goes into your draft. An admin reviews and signs it." :ui="{ content: 'max-w-xl' }">
     <template #body>
       <form id="res" class="space-y-5" @submit.prevent="save">
-        <div v-if="!resource" class="grid grid-cols-3 sm:grid-cols-4 gap-2" role="radiogroup" aria-label="Type"><button v-for="t in (['ssh', 'postgres', 'mysql', 'kubernetes', 'http', 'mcp', 'tcp'] as const)" :key="t" type="button" role="radio" :aria-checked="f.type === t" class="rounded-lg ring py-3 grid justify-items-center gap-1 text-xs font-medium cursor-pointer" :class="f.type === t ? 'ring-primary bg-primary/10 text-primary' : 'ring-default hover:bg-muted'" @click="f.type = t"><UIcon :name="kindIcon[t]!" class="size-5" />{{ kindName[t]!.split(' ')[0] }}</button></div>
+        <div v-if="!resource" class="grid grid-cols-3 sm:grid-cols-4 gap-2" role="radiogroup" aria-label="Type"><button v-for="t in (['ssh', 'postgres', 'mysql', 'rdp', 'vnc', 'kubernetes', 'http', 'mcp', 'tcp'] as const)" :key="t" type="button" role="radio" :aria-checked="f.type === t" class="rounded-lg ring py-3 grid justify-items-center gap-1 text-xs font-medium cursor-pointer" :class="f.type === t ? 'ring-primary bg-primary/10 text-primary' : 'ring-default hover:bg-muted'" @click="f.type = t"><UIcon :name="kindIcon[t]!" class="size-5" />{{ isDesk(t) ? t.toUpperCase() : kindName[t]!.split(' ')[0] }}</button></div>
         <div class="grid sm:grid-cols-2 gap-4">
           <UFormField label="Name" name="name" required description="People and agents use this name"><UInput v-model="f.name" required :disabled="!!resource" pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" placeholder="orders-db" /></UFormField>
           <UFormField label="Reached through" name="gateway" required description="Tag of the gateways"><UInputMenu v-model="f.gateway" create-item :items="[...new Set([...Object.keys(net.services), f.gateway])]" @create="(t: string) => { f.gateway = t }" /></UFormField>
@@ -77,6 +79,7 @@ function save() {
           <UFormField label="Logins on the server" name="logins" required><UInputTags v-model="f.logins" placeholder="deploy, then Enter" /></UFormField>
           <UFormField label="Host key of the server" name="hk" required description="From /etc/ssh/ssh_host_ed25519_key.pub. The gateway refuses any other server."><UTextarea v-model="f.host_key" required :rows="2" class="mono" placeholder="ssh-ed25519 AAAA…" /></UFormField>
         </template>
+        <UFormField v-if="isDesk(f.type)" label="Fingerprint of the server's certificate" name="pin" required :description="f.type === 'rdp' ? 'SHA-256. On the Windows computer: (Get-ChildItem \'Cert:/LocalMachine/Remote Desktop\').GetCertHashString(\'SHA256\')' : 'SHA-256. The VNC server must offer encryption with a certificate (X509Vnc or X509Plain).'"><UTextarea v-model="f.host_key" required :rows="2" class="mono" placeholder="9F86D081884C7D65…" /></UFormField>
         <template v-if="isDb(f.type)">
           <UFormField label="Database" name="db" required><UInput v-model="f.database" required /></UFormField>
           <div><p class="text-sm font-medium">Profiles</p><p class="text-xs text-muted mb-2">Every session gets its own account with exactly these rights, removed at the end.</p>

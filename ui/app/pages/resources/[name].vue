@@ -32,7 +32,7 @@ const facts = computed<[string, string][]>(() => {
 <template>
   <div v-if="r">
     <PageHead :title="r.name" :text="kindName[r.type]" back="/resources"><template #lead><Kind :kind="r.type" /></template>
-      <UButton v-if="mine && (['ssh', 'kubernetes'].includes(r.type) || isDb(r.type))" :to="'/connect/' + name" icon="i-lucide-square-terminal">Connect</UButton><UButton color="neutral" variant="subtle" icon="i-lucide-pencil" @click="editing = true">Edit</UButton><UButton color="neutral" variant="ghost" icon="i-lucide-trash-2" aria-label="Delete" @click="remove" />
+      <UButton v-if="mine && (['ssh', 'kubernetes'].includes(r.type) || isDb(r.type) || isDesk(r.type))" :to="'/connect/' + name" icon="i-lucide-square-terminal">Connect</UButton><UButton color="neutral" variant="subtle" icon="i-lucide-pencil" @click="editing = true">Edit</UButton><UButton color="neutral" variant="ghost" icon="i-lucide-trash-2" aria-label="Delete" @click="remove" />
     </PageHead>
     <UAlert v-if="!live" color="info" variant="subtle" icon="i-lucide-pencil-line" title="Only in your draft" description="It can be reached after an admin has signed the policy." class="mb-4" />
     <div class="grid lg:grid-cols-3 gap-4 items-start">

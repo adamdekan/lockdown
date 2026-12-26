@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -87,14 +88,14 @@ type Auditor struct {
 
 type Resource struct {
 	Name     string             `json:"name" yaml:"name"`
-	Type     string             `json:"type" yaml:"type"` // ssh postgres mysql kubernetes http mcp tcp
+	Type     string             `json:"type" yaml:"type"` // ssh postgres mysql rdp vnc kubernetes http mcp tcp
 	Gateway  string             `json:"gateway" yaml:"gateway"`
 	Upstream string             `json:"upstream" yaml:"upstream"`
 	Port     int                `json:"port,omitempty" yaml:"port"`
 	Tags     []string           `json:"tags,omitempty" yaml:"tags"`
 	Secret   string             `json:"secret,omitempty" yaml:"secret"`
 	Logins   []string           `json:"logins,omitempty" yaml:"logins"`
-	HostKey  string             `json:"host_key,omitempty" yaml:"host_key"`
+	HostKey  string             `json:"host_key,omitempty" yaml:"host_key"` // for rdp and vnc: sha256:HEX of the certificate
 	Database string             `json:"database,omitempty" yaml:"database"`
 	Profiles map[string]Profile `json:"profiles,omitempty" yaml:"profiles"`
 	TLS      TLS                `json:"tls" yaml:"tls"`
@@ -164,6 +165,7 @@ type Test struct {
 }
 
 var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+var pinRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 var tagRE = regexp.MustCompile(`^tag:[a-z0-9][a-z0-9-]*$`)
 
 func ValidName(s string) bool { return nameRE.MatchString(s) }
@@ -239,7 +241,7 @@ func (d *Doc) Secret(name string) *Secret {
 	return nil
 }
 
-var defaultPorts = map[string]int{"ssh": 22, "postgres": 5432, "mysql": 3306, "http": 80, "mcp": 80, "kubernetes": 80}
+var defaultPorts = map[string]int{"ssh": 22, "postgres": 5432, "mysql": 3306, "http": 80, "mcp": 80, "kubernetes": 80, "rdp": 3389, "vnc": 5900}
 
 // Rotates tells which kinds of credential a gateway can change by itself.
 func Rotates(kind string) bool { return kind == "postgres" || kind == "mysql" || kind == "ssh-key" }
@@ -366,6 +368,24 @@ func (d *Doc) Normalize() error {
 			r.TLS.Mode = "verify"
 			if r.Secret == "" || d.Secret(r.Secret).Kind != "token" {
 				return e("a secret of kind token is required, the token of the gateway's service account")
+			}
+		case "rdp", "vnc":
+			if _, _, err := net.SplitHostPort(r.Upstream); err != nil {
+				return e("upstream must be HOST:PORT")
+			}
+			if r.HostKey = strings.ToLower(r.HostKey); r.HostKey != "" && !pinRE.MatchString(r.HostKey) {
+				return e("host_key must be sha256: and the 64 hex digits of the certificate's fingerprint")
+			}
+			if r.Type == "rdp" && r.TLS.Mode == "off" {
+				return e("RDP always runs in TLS, give the certificate's fingerprint as host_key or its CA as tls.ca")
+			}
+			if r.TLS.Mode == "" {
+				if r.TLS.Mode = "verify"; r.Type == "vnc" && r.HostKey == "" && r.TLS.CA == "" {
+					return e("tls.mode is required (verify or off)")
+				}
+			}
+			if r.Secret == "" && (r.Type == "rdp" || r.TLS.Mode == "verify") || r.Secret != "" && d.Secret(r.Secret).Kind != "password" {
+				return e("a secret of kind password is required")
 			}
 		case "tcp":
 			if r.Secret != "" {
