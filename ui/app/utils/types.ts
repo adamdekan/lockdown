@@ -12,6 +12,7 @@ export interface Resource {
   host_key?: string
   database?: string
   profiles?: Record<string, { grants: string[] }>
+  tools?: Record<string, string>
   tls: { mode?: string, ca?: string, server_name?: string }
   inject?: { header: string, format: string }
   approval: { by?: string[], count?: number, no_sponsor?: boolean, max_window?: string, per_request?: boolean, security_key?: boolean }

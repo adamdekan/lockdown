@@ -99,7 +99,7 @@ func (l *Ledger) Put(it *Item) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if it.Deleted {
-		if Ephemeral(it.Kind) {
+		if Ephemeral(it.Kind) || l.longGone(it) {
 			if o := l.items[it.Kind][it.ID]; o != nil {
 				delete(l.parsed, o.Env)
 			}
@@ -176,6 +176,32 @@ func (l *Ledger) Put(it *Item) error {
 	m[id] = it
 	l.dirty = true
 	return nil
+}
+
+// longGone tells whether a statement is only about a job whose identity has
+// expired. No server may make a node forget anything else, least of all that
+// an identity was withdrawn.
+func (l *Ledger) longGone(it *Item) bool {
+	o := l.items[it.Kind][it.ID]
+	if o == nil {
+		return false
+	}
+	id := it.ID
+	if it.Kind == KRevoke {
+		r := parsed[Revocation](l, o.Env)
+		if r == nil || r.Kind != "node" {
+			return false
+		}
+		id = r.Target
+	} else if it.Kind != KNode {
+		return false
+	}
+	s := l.current()
+	n := s.Nodes[id]
+	if n == nil { // the node went first, and without it a revocation has no effect
+		return it.Kind == KRevoke && l.items[KNode][id] == nil
+	}
+	return s.Delegations[n.Delegation].Ephemeral() && time.Since(n.NotAfter) > 24*time.Hour
 }
 
 const (
@@ -433,6 +459,9 @@ func (l *Ledger) fold() *State {
 		if !admin {
 			by = l.signers(s, it.Env, r)
 			if len(by) == 0 {
+				if l.ended(s, it.Env, r) {
+					s.Dead["node/"+r.Target] = "revoked: " + r.Reason
+				}
 				continue
 			}
 		}
@@ -744,6 +773,20 @@ func (l *Ledger) signers(s *State, e *Envelope, r *Revocation) []string {
 	return out
 }
 
+// ended tells whether a job, or the service that signed it in, gives its
+// short-lived identity back. It can only end that one.
+func (l *Ledger) ended(s *State, e *Envelope, r *Revocation) bool {
+	if r.Kind != "node" {
+		return false
+	}
+	n := s.Nodes[r.Target]
+	if n == nil {
+		return false
+	}
+	d := s.Delegations[n.Delegation]
+	return d.Ephemeral() && (l.signedBy(e, n.SignKey) || l.signedBy(e, d.Key))
+}
+
 // standing tells how well a statement is backed by the signatures its kind
 // needs: 0 not at all, more is better. For kinds that a node signs it also
 // returns that node.
@@ -778,7 +821,7 @@ func (l *Ledger) standing(s *State, e *Envelope) (int, *Node) {
 			}
 		}
 	case KRevoke:
-		if r := parsed[Revocation](l, e); r != nil && (l.anyAdminKey(e, s.EverAdmin) || len(l.signers(s, e, r)) > 0 || (r.Kind == "user" || r.Kind == "login") && l.directoryEver(s, e)) {
+		if r := parsed[Revocation](l, e); r != nil && (l.anyAdminKey(e, s.EverAdmin) || len(l.signers(s, e, r)) > 0 || l.ended(s, e, r) || (r.Kind == "user" || r.Kind == "login") && l.directoryEver(s, e)) {
 			return 1, nil
 		}
 	case KSecret:
@@ -1203,7 +1246,7 @@ func (l *Ledger) Check(e *Envelope) error {
 				return nil
 			}
 		}
-		if r, err := decode[Revocation](e); err == nil && l.phoneEver(st, e, r.Key) != "" {
+		if r, err := decode[Revocation](e); err == nil && (l.phoneEver(st, e, r.Key) != "" || l.ended(st, e, r)) {
 			return nil
 		} else if err == nil && (r.Kind == "user" || r.Kind == "login") {
 			for _, n := range st.Nodes {

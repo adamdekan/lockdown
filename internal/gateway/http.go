@@ -117,6 +117,9 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 		} else {
 			a = httpAccess(n, res, r, body)
 		}
+		if res.Tools != nil && !g.toolAccepted(w, r, res, a, body) {
+			return
+		}
 		z, err := g.admit(r.Context(), "http.request", a)
 		if err != nil {
 			var de *DeniedError
@@ -128,6 +131,10 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 			if res.Type != "mcp" || !mcpRefuse(w, body, kind, de.Msg, de.Request) {
 				refuse(w, http.StatusForbidden, kind, de.Msg, de.Request)
 			}
+			return
+		}
+		if res.Tools != nil && a.Facts.Method == "tools/list" {
+			g.listAccepted(w, r, res, a, &z, body)
 			return
 		}
 		g.forward(w, r, body, a, &z, nil)
@@ -221,13 +228,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 			dropHeaders(p.Out.Header)
 			p.Out.Header.Set("Lockdown-Principal", g.Ledger.State().Principal(a.Node).String())
 			if res.Inject != nil {
-				v := res.Inject.Format
-				secret := fields["token"]
-				if secret == "" {
-					secret = fields["password"]
-				}
-				v = strings.ReplaceAll(strings.ReplaceAll(v, "{{secret}}", secret), "{{basic}}", basic(fields))
-				p.Out.Header.Set(res.Inject.Header, v)
+				p.Out.Header.Set(res.Inject.Header, injected(res, fields))
 			}
 			if head != nil {
 				head(p.Out.Header, fields)
@@ -282,6 +283,15 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 		ev.Detail["credential_redacted"] = fmt.Sprint(red.hits)
 	}
 	g.Audit.Write(ev)
+}
+
+// injected is the value of the header that carries the credential.
+func injected(res *policy.Resource, fields map[string]string) string {
+	secret := fields["token"]
+	if secret == "" {
+		secret = fields["password"]
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(res.Inject.Format, "{{secret}}", secret), "{{basic}}", basic(fields))
 }
 
 // finalOnly drops interim answers (1xx). Their headers can't be checked for the
@@ -396,6 +406,11 @@ func mcpAccess(a *Access, r *http.Request, body []byte) ([]byte, error) {
 		return nil, errors.New("Mcp-Method header does not match the message")
 	}
 	a.Facts.Method = method
+	for _, want := range []string{"tools/call", "tools/list"} {
+		if method != want && strings.EqualFold(strings.TrimSpace(method), want) {
+			return nil, fmt.Errorf("ambiguous method %q", method)
+		}
+	}
 	switch method {
 	case "tools/call":
 		if name == "" {

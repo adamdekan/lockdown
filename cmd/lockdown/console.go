@@ -282,6 +282,28 @@ func (c *console) routes(m *http.ServeMux) {
 	raw("GET /api/audit/export", c.export)
 	api("GET /api/evidence", c.evidence)
 	api("GET /api/matrix", c.matrix)
+	api("GET /api/tools", func(ctx context.Context, q *consoleCall) (any, error) {
+		st, _, err := c.ledger(ctx)
+		if err != nil {
+			return nil, err
+		}
+		r, err := toolsFrom(ctx, c.l, st, strings.Join(q.query["resource"], ""))
+		if err != nil {
+			return nil, err
+		}
+		out := uiTools{Upstream: r.Upstream, Pinned: r.Pinned, Tools: []uiTool{}}
+		for _, t := range r.Tools {
+			x := uiTool{Name: t.Name, State: t.State, Digest: t.Digest}
+			if t.Now != nil {
+				x.Now = readable(t.Now)
+			}
+			if t.Before != nil {
+				x.Before = readable(t.Before)
+			}
+			out.Tools = append(out.Tools, x)
+		}
+		return out, nil
+	})
 	api("GET /api/history", c.history)
 	api("POST /api/simulate", c.simulate)
 	api("POST /api/policy/check", c.policyCheck)

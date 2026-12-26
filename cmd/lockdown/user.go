@@ -809,14 +809,23 @@ func cmdRun(ctx context.Context, args []string) error {
 	if len(f.pos) == 0 {
 		return errors.New("usage: lockdown run -- COMMAND")
 	}
-	b, err := os.ReadFile(filepath.Join(*dir, "proxy.cred"))
+	env, err := proxyEnv(*dir, *addr)
 	if err != nil {
 		return fmt.Errorf("start the daemon with --proxy first: %w", err)
 	}
 	c := exec.CommandContext(ctx, f.pos[0], f.pos[1:]...)
-	h := "http://lockdown:" + string(b) + "@" + *addr
-	c.Env = append(os.Environ(), "http_proxy="+h, "HTTP_PROXY="+h, "https_proxy="+h, "HTTPS_PROXY="+h, "ALL_PROXY=socks5h://lockdown:"+string(b)+"@"+*addr, "no_proxy=", "NO_PROXY=")
+	c.Env = append(os.Environ(), env...)
 	return runChild(c)
+}
+
+// proxyEnv points programs to the local proxy.
+func proxyEnv(dir, addr string) ([]string, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "proxy.cred"))
+	if err != nil {
+		return nil, err
+	}
+	h := "http://lockdown:" + string(b) + "@" + addr
+	return []string{"http_proxy=" + h, "HTTP_PROXY=" + h, "https_proxy=" + h, "HTTPS_PROXY=" + h, "ALL_PROXY=socks5h://lockdown:" + string(b) + "@" + addr, "no_proxy=", "NO_PROXY="}, nil
 }
 
 // gatewayCall uses the vault API of a gateway that serves the secret.

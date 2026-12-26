@@ -65,6 +65,7 @@ type Gateway struct {
 	bodies    netx.Budget        // calls that are still arriving, by node
 	budgets   map[string]*budget // by task and kind of limit
 	used      map[string]bool    // approvals for one exact call, already spent here
+	tools     toolCache
 	kick      chan struct{}
 	recq      chan struct{}
 	resend    atomic.Bool
@@ -115,6 +116,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 	go g.expireLoop(ctx)
 	go (&ProvidedGroups{Ledger: g.Ledger, Log: g.Log, Changed: func() { g.Kick(); g.Mesh.Kick() }}).Run(ctx)
 	go g.vaultLoop(ctx)
+	go g.watchTools(ctx)
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {

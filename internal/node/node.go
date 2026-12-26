@@ -29,6 +29,7 @@ import (
 	"github.com/adamdekan/lockdown/internal/relay"
 	"github.com/adamdekan/lockdown/internal/scim"
 	"github.com/adamdekan/lockdown/internal/trust"
+	"github.com/adamdekan/lockdown/internal/workload"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -107,12 +108,7 @@ func Enroll(ctx context.Context, dir string, tok *Token, name, passphrase string
 			name = strings.TrimSuffix(d.Name, "*") + h
 		}
 	}
-	sk := trust.NewKey()
-	wg, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	ag, err := age.GenerateHybridIdentity()
+	sk, wg, ag, err := newKeys()
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +158,31 @@ func Enroll(ctx context.Context, dir string, tok *Token, name, passphrase string
 	return id, trust.WriteFile(identityPath(dir), b)
 }
 
+func newKeys() (*trust.Key, *ecdh.PrivateKey, *age.HybridIdentity, error) {
+	wg, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ag, err := age.GenerateHybridIdentity()
+	return trust.NewKey(), wg, ag, err
+}
+
+// JoinWorkload creates an identity for a job, vouched for by its platform. It
+// exists only in memory.
+func JoinWorkload(ctx context.Context, src *workload.Source) (*Identity, error) {
+	sk, wg, ag, err := newKeys()
+	if err != nil {
+		return nil, err
+	}
+	o, n, err := src.Join(ctx, &trust.Node{WGKey: base64.RawURLEncoding.EncodeToString(wg.PublicKey().Bytes()), Recipient: ag.Recipient().String()}, sk)
+	if err != nil {
+		return nil, err
+	}
+	return &Identity{Net: o.Net, Control: o.Control, Sign: sk.Seed(), WG: wg.Bytes(), Age: ag.String(), Range4: o.Range4, Node: n}, nil
+}
+
 type Options struct {
+	Workload     bool // a short-lived identity that is given back at the end
 	Dir          string
 	Userspace    bool
 	Interface    string
@@ -390,7 +410,24 @@ func Run(ctx context.Context, opt Options, id *Identity) error {
 	case <-done:
 	case <-time.After(5 * time.Second):
 	}
+	if opt.Workload {
+		n.leave(ctx)
+	}
 	return err
+}
+
+// leave hands over the last events and ends the identity.
+func (n *Node) leave(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+	defer cancel()
+	if err := n.Audit.Flush(ctx, n.Ctl.PutAudit); err != nil {
+		n.Log.Warn("the last events didn't reach the control server", "err", err)
+	}
+	if err := workload.Leave(ctx, n.Ctl, n.ID.Net, n.ID.Node, n.Key); err != nil {
+		n.Log.Warn("cannot end this identity now, it expires by itself", "at", n.ID.Node.NotAfter, "err", err)
+		return
+	}
+	n.Log.Info("left the network", "name", n.ID.Node.Name)
 }
 
 // onStore notices that the servers came back from a backup, also when that

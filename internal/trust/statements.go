@@ -100,6 +100,15 @@ func (d *Delegation) NameOK(n string) bool {
 	return n == d.Name
 }
 
+// ShortLived is the longest life of an identity that a job gets for itself.
+const ShortLived = 24 * time.Hour
+
+// Ephemeral tells whether this key enrolls jobs that come and go. What they
+// leave behind is forgotten after a while, and they can end their own identity.
+func (d *Delegation) Ephemeral() bool {
+	return d != nil && d.Kind == "agent" && d.MaxUses == 0 && d.NodeTTL > 0 && d.NodeTTL <= ShortLived
+}
+
 // Node is a node identity, signed by the delegation key and by its own key.
 type Node struct {
 	ID         string     `json:"id"`

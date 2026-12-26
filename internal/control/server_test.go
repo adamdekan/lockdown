@@ -201,3 +201,42 @@ func TestEveryServerTidiesUp(t *testing.T) {
 		t.Error("memory grows without end")
 	}
 }
+
+func TestJobsOfLongAgoAreForgotten(t *testing.T) {
+	x := newLab(t)
+	bot, bk := x.node("agent", "bot")
+	job := func(name string, ago time.Duration, uses int) *trust.Node {
+		dk, nk := trust.NewKey(), trust.NewKey()
+		at := time.Now().Add(-ago)
+		d := &trust.Delegation{ID: trust.NewID(), Key: dk.Public(), Kind: "agent", User: "a@x.test", MaxUses: uses, NodeTTL: time.Hour, NotBefore: at, NotAfter: time.Now().Add(time.Hour)}
+		id := trust.NodeID(nk.Public())
+		n := &trust.Node{ID: id, Name: name, Kind: "agent", User: d.User, SignKey: nk.Public(), WGKey: base64.RawURLEncoding.EncodeToString(trust.NewKey().Seed()),
+			IP4: trust.OldAddrs.Pick(id, 0), IP6: trust.NodeIP6(x.s.Net, id), Delegation: d.ID, NotBefore: at, NotAfter: at.Add(time.Hour)}
+		for i := 1; trust.OldAddrs.VIPs.Contains(n.IP4); i++ {
+			n.IP4 = trust.OldAddrs.Pick(id, i)
+		}
+		x.put(trust.KDelegation, d, x.admin)
+		x.put(trust.KNode, n, dk, nk)
+		x.put(trust.KRevoke, trust.Revocation{ID: trust.NewID(), Kind: "node", Target: id, At: at}, nk)
+		return n
+	}
+	old, recent, invited := job("old", 40*24*time.Hour, 0), job("recent", 5*24*time.Hour, 0), job("invited", 40*24*time.Hour, 1)
+	l, err := x.current(bk).Pull(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := l.State(); s.Nodes[recent.ID] != nil || s.Nodes[invited.ID] == nil || s.Nodes[bot.ID] == nil {
+		t.Error("an agent should get neither jobs that are gone nor miss other devices")
+	}
+	x.s.janitor(t.Context())
+	if err := x.s.catchUp(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s := x.s.Ledger.State()
+	if s.Nodes[old.ID] != nil || s.Nodes[recent.ID] == nil || s.Nodes[invited.ID] == nil {
+		t.Error("forgotten: ", s.Nodes[old.ID] == nil, s.Nodes[recent.ID] == nil, s.Nodes[invited.ID] == nil)
+	}
+	if n := len(x.s.Ledger.All(trust.KRevoke)); n != 2 {
+		t.Error("revocations left: ", n)
+	}
+}

@@ -81,7 +81,18 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   - Times come from the clocks of gateways and people's devices, not from a time-stamping service.
 - **The report on approval speed** shows how named people work. In Austria and Germany that can need the consent of the
   works council. Only auditors can read it.
+- **Jobs that join with the identity of their platform** are as trustworthy as that platform: a cluster admin can create a pod
+  with any service account, and whoever can change a workflow on the named branch acts as it. Name the branch, not only the repository.
+  - The join service holds a join token. It must not run where the jobs run.
+  - A Kubernetes token that was copied stays valid until it expires, 10 minutes at the shortest, also when its pod is gone.
+  - The service remembers in memory who has joined. After a restart it doesn't end the earlier identity of a pod, that one expires.
+  - Gateways and control servers before this version don't take a job's own goodbye. There its identity lives until it expires.
+  - Records of ended jobs are deleted 30 days after they expired. Export evidence before that.
 - **MCP servers** are reachable only at the address in the policy. Name the full path in `upstream`.
+  - Accepted tools (`tools`) cover definitions. A server can still act differently behind an unchanged one, or steer a model through
+    results, prompts, resources and its general instructions. A change is noticed at the next call, at most 30 seconds late, and without any call within about five minutes.
+    In that time agents still get the accepted text, because the gateway answers for the server.
+  - The older transport with a separate event stream (`/sse`) can't be used with accepted tools. Its calls are refused.
 - **Storage.** Recordings end a session at 4 GiB and are kept until the policy's `recordings` says they may go. Watch the disk of
   the database and set `max_session`. People's devices and agents may store 64 KiB/s each.
 - **Removed admins** can still revoke, but nothing else. That is on purpose: revoking must always work.

@@ -344,3 +344,61 @@ func TestEvaluationErrorDenies(t *testing.T) {
 		t.Fatal("broken forbid failed open")
 	}
 }
+
+func TestJobsEndTheirOwnIdentityOnly(t *testing.T) {
+	w := newWorld(t)
+	any := func(d *Delegation, n *Node) { d.MaxUses = 0 }
+	a, b, c := w.node("agent", "ci-1", "alice@x.test", nil, any), w.node("agent", "ci-2", "alice@x.test", nil, any), w.node("agent", "bot", "alice@x.test", nil, nil)
+	h := w.node("human", "pc", "bob@x.test", nil, func(d *Delegation, n *Node) { d.MaxUses = 0 })
+	end := func(target *tnode, k *Key) error {
+		e, _ := Sign(w.net, KRevoke, Revocation{ID: NewID(), Kind: "node", Target: target.ID, At: time.Now()}, k)
+		err := w.l.Check(e)
+		w.put(e)
+		return err
+	}
+	live := func(n *tnode) bool { return w.l.State().LiveNode(n.ID) != nil }
+	if end(b, a.key) == nil || end(b, a.del) == nil || end(c, c.key) == nil || end(c, c.del) == nil || end(h, h.key) == nil || end(h, h.del) == nil {
+		t.Error("the server takes it from somebody else, or for an identity that isn't short-lived")
+	}
+	if !live(a) || !live(b) || !live(c) || !live(h) {
+		t.Fatal("ended by a key that has no right to")
+	}
+	if err := end(a, a.key); err != nil || live(a) {
+		t.Error("a job can't end its own identity: ", err)
+	}
+	if err := end(b, b.del); err != nil || live(b) {
+		t.Error("the join service can't end it: ", err)
+	}
+}
+
+func TestServersCannotMakeNodesForget(t *testing.T) {
+	w := newWorld(t)
+	old := func(d *Delegation, n *Node) {
+		d.MaxUses, d.NotBefore = 0, time.Now().Add(-50*time.Hour)
+		n.NotBefore, n.NotAfter = d.NotBefore, d.NotBefore.Add(time.Hour)
+	}
+	gone, now, bot := w.node("agent", "ci-1", "alice@x.test", nil, old), w.node("agent", "ci-2", "alice@x.test", nil, func(d *Delegation, n *Node) { d.MaxUses = 0 }), w.node("agent", "bot", "alice@x.test", nil, nil)
+	revs := map[string]string{}
+	for _, n := range []*tnode{gone, now, bot} {
+		r := Revocation{ID: NewID(), Kind: "node", Target: n.ID, At: time.Now()}
+		e, _ := Sign(w.net, KRevoke, r, w.admin)
+		w.put(e)
+		revs[n.ID] = r.ID
+	}
+	for _, n := range []*tnode{now, bot, gone} {
+		w.l.Put(&Item{Kind: KRevoke, ID: revs[n.ID], Deleted: true})
+		w.l.Put(&Item{Kind: KNode, ID: n.ID, Deleted: true})
+	}
+	s := w.l.State()
+	if s.Nodes[gone.ID] != nil {
+		t.Error("the job of long ago is still there")
+	}
+	for _, n := range []*tnode{now, bot} {
+		if s.Nodes[n.ID] == nil || s.LiveNode(n.ID) != nil {
+			t.Error(n.Name, "was forgotten, or its revocation")
+		}
+	}
+	if n := len(w.l.All(KRevoke)); n != 2 {
+		t.Error("revocations: ", n)
+	}
+}

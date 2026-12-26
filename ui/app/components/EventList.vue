@@ -14,7 +14,7 @@ const open = ref<AuditEvent>()
   <div>
     <div class="divide-y divide-default border-t border-default">
       <button v-for="e in p.events" :key="e.emitter + e.seq" type="button" class="w-full text-left px-4 lg:px-5 py-3 flex items-center gap-3 hover:bg-muted cursor-pointer" @click="open = e">
-        <span class="size-2 rounded-full shrink-0" :class="{ 'bg-success': ['allow', 'ok'].includes(e.outcome || ''), 'bg-error': ['deny', 'error'].includes(e.outcome || ''), 'bg-warning': ['approval', 'sso', 'task'].includes(e.outcome || ''), 'bg-accented': !e.outcome }" />
+        <span class="size-2 rounded-full shrink-0" :class="{ 'bg-success': ['allow', 'ok'].includes(e.outcome || ''), 'bg-error': ['deny', 'error', 'blocked'].includes(e.outcome || ''), 'bg-warning': ['approval', 'sso', 'task'].includes(e.outcome || ''), 'bg-accented': !e.outcome }" />
         <span class="flex-1 min-w-0"><span class="block text-sm truncate"><b class="font-medium">{{ text(e) }}</b></span><span class="block text-xs text-muted truncate">{{ e.principal || e.emitter_name }}<template v-if="e.purpose">, task: {{ e.purpose }}</template></span></span>
         <span class="text-xs text-muted num shrink-0" :title="ago(e.time, now)">{{ time(e.time) }}</span>
       </button>

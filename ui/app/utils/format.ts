@@ -63,7 +63,7 @@ export const actionsOf = (r: { type: string, profiles?: Record<string, unknown> 
 }[r.type] || Object.keys(r.profiles || {}).sort().map(p => 'db:' + p))
 
 type Color = 'success' | 'warning' | 'error' | 'neutral' | 'primary' | 'info'
-export const outcomeColor = (o = ''): Color => o.startsWith('allow') || o === 'allow' || o === 'ok' ? 'success' : o === 'deny' || o === 'error' ? 'error' : o ? 'warning' : 'neutral'
+export const outcomeColor = (o = ''): Color => o.startsWith('allow') || o === 'allow' || o === 'ok' ? 'success' : o === 'deny' || o === 'error' || o === 'blocked' ? 'error' : o ? 'warning' : 'neutral'
 export const outcomeText = (o = ''): string => o.endsWith(', with limits') ? outcomeText(o.slice(0, -13)) + ', with limits' : ({ allow: 'Allowed', deny: 'Denied', approval: 'Needs approval', sso: 'Needs sign-on', task: 'Needs a task', ok: 'Done', error: 'Failed' }[o] ||
   o.replace('needs ', 'Needs ').replace('sso', 'sign-on').replace('task', 'a task'))
 
@@ -87,7 +87,7 @@ export function download(name: string, body: BlobPart, type = 'application/octet
 
 const events: Record<string, string> = {
   'session.request': 'Asked for', 'session.start': 'Session opened', 'session.end': 'Session closed', 'session.terminate': 'Session cut', 'recording.expire': 'Recording deleted, its time was over,', 'directory.user': 'Identity provider: person', 'directory.group': 'Identity provider: group, person', 'http.request': 'API call', 'http.response': 'API answer',
-  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', 'secret.rewrap': 'Re-encrypted for the current gateways:', flow: 'Connection', 'agent.start': 'Started confined', 'agent.end': 'Confined run ended', 'agent.egress': 'Way out', 'agent.signin': 'Assistant signed in', 'plan.step': 'Planned'
+  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', 'secret.rewrap': 'Re-encrypted for the current gateways:', flow: 'Connection', 'agent.start': 'Started confined', 'agent.end': 'Confined run ended', 'agent.egress': 'Way out', 'agent.signin': 'Assistant signed in', 'plan.step': 'Planned', 'mcp.tool.changed': 'Tool changed by its server, blocked'
 }
 export function eventText(e: { type: string, outcome?: string, action?: string, resource?: string, detail?: Record<string, string> }) {
   if (e.type === 'agent.egress') return `Way out to ${e.detail?.to}`
@@ -96,6 +96,7 @@ export function eventText(e: { type: string, outcome?: string, action?: string, 
   const on = e.resource ? ' ' + (e.type === 'flow' ? 'to ' : e.type.startsWith('secret') ? '' : 'on ') + e.resource : ''
   if (e.type === 'session.request') return actionName(e.action || '') + on
   if (e.type === 'plan.step') return 'Planned: ' + actionName(e.action || '') + on
+  if (e.type === 'mcp.tool.changed') return `Tool ${e.detail?.tool} changed by its server, blocked${on}`
   if (e.type === 'flow') return `Connection ${e.action || ''}${on}`
   if (e.type === 'http.request') return actionName(e.action || '') + ' call' + on
   return (events[e.type] || e.type) + on

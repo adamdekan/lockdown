@@ -663,6 +663,49 @@
           }
         ]
       }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/57e7b731-2244-5b97-b174-4a2ae841082c')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: An MCP server changed a tool that an admin had accepted",
+        "description": "A model follows the description of a tool, so a change can steer every agent that uses it. The tool is blocked. Compare both versions with lockdown tools RESOURCE, ask the owner of the server, and accept it only if you know why it changed.",
+        "severity": "Medium",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType == \"mcp.tool.changed\"\n| where ingestion_time() > ago(15m)\n| summarize arg_max(TimeGenerated, *) by EventId\n| project TimeGenerated, Gateway, Resource, Tool = tostring(Detail.tool)\n",
+        "queryFrequency": "PT15M",
+        "queryPeriod": "PT60M",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "Persistence",
+          "InitialAccess"
+        ],
+        "techniques": [
+          "T1195"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Host",
+            "fieldMappings": [
+              {
+                "identifier": "HostName",
+                "columnName": "Gateway"
+              }
+            ]
+          }
+        ]
+      }
     }
   ],
   "outputs": {

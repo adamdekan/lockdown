@@ -209,8 +209,11 @@ type Resource struct {
 	Inject   *Inject            `json:"inject,omitempty" yaml:"inject"`
 	Approval Approval           `json:"approval" yaml:"approval"`
 	Limits   Limits             `json:"limits" yaml:"limits"`
-	VIP4     netip.Addr         `json:"vip4" yaml:"-"`
-	VIP6     netip.Addr         `json:"vip6" yaml:"-"`
+	// Tools are the accepted tools of an MCP server and the digest of each
+	// definition, see CleanTool. When set, no other tool is shown or called.
+	Tools map[string]string `json:"tools,omitempty" yaml:"tools"`
+	VIP4  netip.Addr        `json:"vip4" yaml:"-"`
+	VIP6  netip.Addr        `json:"vip6" yaml:"-"`
 }
 
 type Profile struct {
@@ -475,6 +478,11 @@ func (d *Doc) Normalize() error {
 			}
 			if s.Gateway != r.Gateway {
 				return e("secret %q belongs to another gateway", r.Secret)
+			}
+		}
+		if r.Tools != nil {
+			if err := r.checkTools(); err != nil {
+				return e("%s", err)
 			}
 		}
 		switch r.Type {

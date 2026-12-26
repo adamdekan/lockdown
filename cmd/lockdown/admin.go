@@ -246,7 +246,7 @@ func cmdAdmin(ctx context.Context, args []string) error {
 	user := f.String("user", "", "email of the person, or of the sponsor of an agent")
 	name := f.String("name", "", "node name, may end in *")
 	tags := f.String("tags", "", "comma separated tags, for example tag:gw")
-	uses := f.Int("uses", 1, "how many nodes may join with the token")
+	uses := f.Int("uses", 1, "how many nodes may join with the token, 0 for any number of agents")
 	valid := f.Duration("valid", 24*time.Hour, "how long the token can be used")
 	ttl := f.Duration("ttl", 0, "lifetime of the node identity (default 180 days, agents 7 days)")
 	reason := f.String("reason", "", "reason, kept in the log")
@@ -660,12 +660,19 @@ func (a *adminCtx) invite(ctx context.Context, kind, user, name string, tags []s
 	now := time.Now()
 	d := trust.Delegation{ID: kind[:1] + "-" + trust.NewID(), Key: k.Public(), Kind: kind, User: strings.ToLower(user), Name: name, Tags: tl,
 		MaxUses: uses, NodeTTL: ttl, NotBefore: now, NotAfter: now.Add(valid)}
+	if uses < 0 || uses == 0 && kind != "agent" {
+		return "", "", errors.New("--uses must be 1 or more. 0 means any number, for agents only")
+	}
 	what := kind + " " + name
 	if name == "" {
 		what = kind + " of " + user
 	}
 	if len(tl) > 0 {
 		what += " with " + strings.Join(tl, ", ")
+	}
+	an := fmt.Sprintf("an invitation for %d %s", uses, what)
+	if uses == 0 {
+		an = "an invitation for any number of " + what
 	}
 	e, err := trust.Sign(a.st.Net, trust.KDelegation, d, a.key)
 	if err != nil {
@@ -675,7 +682,7 @@ func (a *adminCtx) invite(ctx context.Context, kind, user, name string, tags []s
 		a.seeds = map[string]*trust.Key{}
 	}
 	a.seeds[k.Public()] = k // a security key confirms the first call, the second publishes it
-	if e, err = a.publish(ctx, fmt.Sprintf("an invitation for %d %s", uses, what), e); err != nil {
+	if e, err = a.publish(ctx, an, e); err != nil {
 		return "", "", err
 	}
 	x, err := trust.Decode[trust.Delegation](e)

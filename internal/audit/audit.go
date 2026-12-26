@@ -239,6 +239,27 @@ func (l *Log) Resend() {
 	}
 }
 
+// Flush sends what is left, for a node that is about to end. Ship must be over.
+func (l *Log) Flush(ctx context.Context, put func(context.Context, []*trust.Envelope) error) error {
+	last, _ := l.Head()
+	for sent := l.sent.Load(); sent < last; {
+		batch, err := l.unsentAfter(sent)
+		if err != nil || len(batch) == 0 {
+			return err
+		}
+		if err := put(ctx, batch); err != nil {
+			return err
+		}
+		var ev Event
+		if err := json.Unmarshal(batch[len(batch)-1].Payload, &ev); err != nil {
+			return err
+		}
+		sent = ev.Seq
+		l.sent.Store(sent)
+	}
+	return nil
+}
+
 // Ship uploads events in order and remembers how far it got. head returns the
 // number of the last event that the server has.
 func (l *Log) Ship(ctx context.Context, put func(context.Context, []*trust.Envelope) error, head func(context.Context) (int64, error)) {

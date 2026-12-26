@@ -53,9 +53,12 @@ code is there but no test covers it.
 | Notifications to the phone without content | Unit tested against a stand-in for the push service |
 | HTTP APIs: credential added, answers cleaned | Proven |
 | MCP servers: rules per tool | Proven |
+| MCP servers: a tool that changed is blocked until an admin accepts it again | Proven with a test server, and the list with the Python SDK's server |
 | Address where hosted assistants sign in (OAuth as in the Model Context Protocol), with the same rules and approvals | Proven with its Python and TypeScript SDKs and Dex. **Not tried with a real hosted product** |
 | The identity provider vouches for an assistant (ID-JAG) | Unit tested. Not tried with a real provider |
 | Raw TCP | Proven |
+| Jobs in Kubernetes join with their pod's identity, without a join token | Proven: 100 jobs in a real cluster (kind) |
+| The same for GitHub Actions | Unit tested. **Not tried on GitHub** |
 | Vault that the server can't read, rotation without the server learning it | Proven for PostgreSQL, MySQL and SSH keys |
 | Scheduled rotation | Built |
 | Approvals with time window, for one exact call | Proven |

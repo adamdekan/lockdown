@@ -68,3 +68,26 @@ func TestNeeded(t *testing.T) {
 		t.Error("a document that names a later format is accepted")
 	}
 }
+
+func TestAcceptedTools(t *testing.T) {
+	good := "sha256:" + strings.Repeat("a", 64)
+	for i, x := range []struct {
+		r  Resource
+		ok bool
+	}{
+		{Resource{Type: "mcp", Upstream: "https://x/mcp", Tools: map[string]string{"search": good}}, true},
+		{Resource{Type: "mcp", Upstream: "https://x/", Tools: map[string]string{"search": good}}, true},
+		{Resource{Type: "mcp", Upstream: "https://x", Tools: map[string]string{"search": good}}, false},
+		{Resource{Type: "mcp", Upstream: "https://x/mcp", Tools: map[string]string{}}, false}, // would turn the check off
+		{Resource{Type: "mcp", Upstream: "https://x/mcp", Tools: map[string]string{"search": "yes"}}, false},
+		{Resource{Type: "http", Upstream: "https://x/mcp", Tools: map[string]string{"search": good}}, false},
+	} {
+		if err := x.r.checkTools(); (err == nil) != x.ok {
+			t.Error(i, err)
+		}
+	}
+	d := &Doc{Resources: []*Resource{{Name: "a", Type: "mcp", Tools: map[string]string{"limits": good}}}}
+	if n, why := d.Needed(); n != 6 || why != "resources.tools" {
+		t.Error(n, why)
+	}
+}

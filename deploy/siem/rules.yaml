@@ -188,3 +188,20 @@
     | project TimeGenerated, AccountableUser, Reason = tostring(Detail.reason)
   once: id
   spl: type="directory.user" outcome="held" | dedup id | table _time id user detail.reason
+- id: tool-changed
+  name: An MCP server changed a tool that an admin had accepted
+  why: A model follows the description of a tool, so a change can steer every agent that uses it. The tool is blocked. Compare both versions with lockdown tools RESOURCE, ask the owner of the server, and accept it only if you know why it changed.
+  severity: Medium
+  tactics: [Persistence, InitialAccess]
+  techniques: [T1195]
+  every: 15
+  look_back: 60
+  entity: Gateway
+  kql: |
+    Lockdown_CL
+    | where EventType == "mcp.tool.changed"
+    | where ingestion_time() > ago(15m)
+    | summarize arg_max(TimeGenerated, *) by EventId
+    | project TimeGenerated, Gateway, Resource, Tool = tostring(Detail.tool)
+  once: id
+  spl: type="mcp.tool.changed" | dedup id | table _time id host resource detail.tool

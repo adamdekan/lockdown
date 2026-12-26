@@ -33,3 +33,5 @@ overrides:
     recommends: [xdg-utils]
   rpm:
     recommends: [xdg-utils]
+rpm:
+  buildhost: lockdown # or the name of the computer makes each build different

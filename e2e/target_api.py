@@ -1,12 +1,14 @@
 """Private API and MCP server used as a target in the end-to-end lab. It only
 answers with the right bearer token, and has an endpoint that echoes headers."""
 import json
+import pathlib
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = open(sys.argv[2]).read().strip()
 TICKETS = [{"id": 1, "title": "disk almost full"}]
 CALLS = []
+TOOLS = pathlib.Path(sys.argv[2]).parent.parent / "tools.json"  # the test changes the tools here
 
 
 class H(BaseHTTPRequestHandler):
@@ -43,7 +45,9 @@ class H(BaseHTTPRequestHandler):
             if m["method"] == "initialize":
                 r = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "tickets", "version": "1"}}
             elif m["method"] == "tools/list":
-                r = {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in ("search", "delete_everything")]}
+                if TOOLS.exists() and TOOLS.read_text() == "broken":
+                    return self.reply(500, {"error": "no tools today"})
+                r = {"tools": json.loads(TOOLS.read_text()) if TOOLS.exists() else [{"name": n, "inputSchema": {"type": "object"}} for n in ("search", "delete_everything")]}
             elif m["method"] == "tools/call":
                 CALLS.append(m["params"]["name"])
                 r = {"content": [{"type": "text", "text": "ran " + m["params"]["name"]}]}

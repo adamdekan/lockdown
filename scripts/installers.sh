@@ -35,6 +35,6 @@ for a in amd64 arm64; do
   cp packaging/macos/lockdown.icns LICENSE NOTICE THIRD_PARTY_NOTICES.txt "$c/Resources/"
   sed "s/@VERSION@/$num/" packaging/macos/Info.plist > "$c/Info.plist"
   find "$W/$a" -exec touch -d "@$SOURCE_DATE_EPOCH" {} +
-  (cd "$W/$a" && TZ=UTC zip -qXr "$OLDPWD/dist/Lockdown-$v-$a.zip" Lockdown.app)
+  (cd "$W/$a" && find Lockdown.app | LC_ALL=C sort | TZ=UTC zip -qX "$OLDPWD/dist/Lockdown-$v-$a.zip" -@)
 done
 cd dist && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS && cat SHA256SUMS

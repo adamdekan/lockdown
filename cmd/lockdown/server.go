@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,6 +24,7 @@ import (
 	"github.com/adamdekan/lockdown/internal/scim"
 	"github.com/adamdekan/lockdown/internal/store"
 	"github.com/adamdekan/lockdown/internal/trust"
+	"github.com/adamdekan/lockdown/internal/workload"
 )
 
 func serveTLS(ctx context.Context, addr string, cert tls.Certificate, h http.Handler, log *slog.Logger) error {
@@ -296,8 +298,25 @@ func cmdUp(ctx context.Context, args []string) error {
 	scimToken := f.String("scim-token", "", "file with the token that the identity provider shows, 32 characters or more")
 	scimMax := f.Int("scim-max-leavers", scim.DefaultMaxLeavers, "people it may remove within an hour")
 	debug := f.Bool("debug", false, "verbose log")
+	var job workload.Source
+	f.StringVar(&job.URL, "workload", "", "join as a job, without a join token: address of the join service (lockdown workload serve). A command after -- runs in the network, then the identity ends")
+	f.StringVar(&job.File, "workload-token", "", "file with the token of the platform, for Kubernetes. GitHub Actions needs none")
+	f.StringVar(&job.CA, "workload-ca", "", "certificate authority of the join service (PEM), if it is a private one")
+	f.StringVar(&job.Net, "network", "", "with --workload: accept only this network ID")
 	if err := f.parse(args); err != nil {
 		return err
+	}
+	if job.URL != "" {
+		if *token != "" || *tokenFile != "" || *phone != "" || *scimListen != "" {
+			return errors.New("--workload is for jobs. It takes no join token and serves nothing")
+		}
+		given := false
+		f.Visit(func(x *flag.Flag) { given = given || x.Name == "dir" })
+		o := node.Options{Dir: *dir, Metrics: *metricsAddr, Userspace: *user, Interface: *iface, Port: uint16(*port), Proxy: *proxy, AcceptRoutes: *routes, Log: logger(*debug), Workload: true}
+		if *dnsUp != "" {
+			o.DNSUpstreams = strings.Split(*dnsUp, ",")
+		}
+		return upAsJob(ctx, job, o, given, f.pos)
 	}
 	human := false
 	if t, err := tokenArg(*token, *tokenFile); err == nil {

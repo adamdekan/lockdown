@@ -263,6 +263,55 @@ lockdown-verify --network NETWORK_ID task.jsonl                    # anywhere, o
 
 The file is readable for everybody who gets it. It contains names, statements and results, so hand it on accordingly.
 
+### Agents in Kubernetes and CI
+
+A pod or a CI job lives for minutes and shouldn't hold a join token. It already has an identity that its platform signs.
+The join service checks it and gives the job a short-lived identity of this network.
+
+```sh
+# once, by an admin: any number of agents, one hour each, with this person answering for them
+lockdown admin invite --kind agent --name 'ci-*' --user alice@example.com --tags tag:ci --uses 0 --ttl 1h --valid 2160h > ci.token
+lockdown workload serve --config workloads.yaml       # see deploy/workloads.example.yaml
+
+# in the job: the command runs in the network, then the identity ends
+lockdown up --userspace --workload https://join.example.com -- ./agent                                  # GitHub Actions, with permissions: id-token: write
+lockdown up --userspace --workload https://join.example.com --workload-token /identity/token -- ./agent # Kubernetes, a projected service account token
+```
+
+Rules name the tag: `permit (principal in Tag::"tag:ci", action == Action::"http:read", resource == Resource::"tickets");`
+
+- **Nothing on disk.** Keys exist only in memory. The job leaves when its command ends, otherwise the identity expires. A job that
+  runs longer gets a new identity, and its open connections are cut at that moment.
+- **The join service can't give more than its token allows.** Every node checks name, tags, person and lifetime again. Whoever takes
+  over the service can still let their own jobs in with exactly these rights, so run it apart from the jobs.
+- **A copied platform token:** on GitHub it works with one key only. In Kubernetes the second one who uses it cuts the first off, and the log shows it.
+- Mandates (`lockdown task`) name an agent that exists already, so they don't fit jobs like these. Give the tag few rights.
+
+### MCP tools that can't change unnoticed
+
+A model follows what a tool says about itself. A server that changes this text later can steer every agent that uses it.
+So accept the tools you have read. Agents then see only these, and a changed one is blocked until you accept it again.
+
+```sh
+lockdown tools tickets-mcp           # what the server offers, and what changed since you accepted it
+lockdown tools tickets-mcp --yaml    # the lines for the policy
+```
+
+```yaml
+  - name: tickets-mcp
+    type: mcp
+    upstream: https://tools.example.internal/mcp   # the whole address
+    tools:
+      "search": sha256:...                         # covers name, description, parameters and everything else in the definition
+```
+
+Or open the resource in the console and press Accept. It goes into your draft, and an admin signs it.
+
+- **The gateway asks the server itself**, at most 30 seconds before a call. If it gets no answer, no tool is called.
+- **Changes are logged** as `mcp.tool.changed`, with a ready rule for your SIEM.
+- **It covers definitions, not behavior.** A server can do something else behind an unchanged description. Its prompts, resources,
+  results and general instructions are not covered. Rules, approvals and limits still apply to each call.
+
 ### Approvals with a hardware key
 
 Add a FIDO2 key under Settings in the console. An admin compares a short code with you and

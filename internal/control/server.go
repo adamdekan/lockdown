@@ -183,6 +183,7 @@ func (s *Server) janitor(ctx context.Context) {
 			s.Store.Put(ctx, trust.KRequest, id, nil, false)
 		}
 	}
+	s.forgetJobs(ctx, st)
 	for _, o := range st.KeyOffers {
 		if time.Since(o.Created) > 30*24*time.Hour || st.Policy != nil && slices.ContainsFunc(st.Policy.SecurityKeys, func(k policy.SecurityKey) bool { return k.ID == o.Key.ID }) {
 			s.Store.Put(ctx, trust.KKeyOffer, o.ID, nil, false)
@@ -512,12 +513,46 @@ func (s *Server) put(ctx context.Context, c *Caller, r *http.Request, body []byt
 	return map[string]int64{"rev": rev}, 0, nil
 }
 
+// jobsKept is how long the identity of a job stays after it has expired. An
+// evidence file needs it, and the console shows who that was.
+const jobsKept = 30 * 24 * time.Hour
+
+// forgetJobs keeps the state small in a network where jobs come and go. An
+// expired identity stays worthless without its record.
+func (s *Server) forgetJobs(ctx context.Context, st *trust.State) {
+	gone := map[string]bool{}
+	for id, n := range st.Nodes {
+		if st.Delegations[n.Delegation].Ephemeral() && time.Since(n.NotAfter) > jobsKept {
+			gone[id] = true
+			s.Store.Put(ctx, trust.KNode, id, nil, false)
+			s.Store.Put(ctx, trust.KPresence, id, nil, false)
+		}
+	}
+	if len(gone) == 0 {
+		return
+	}
+	for _, it := range s.Ledger.All(trust.KRevoke) {
+		if r, err := trust.Decode[trust.Revocation](it.Env); err == nil && r.Kind == "node" && gone[r.Target] {
+			s.Store.Put(ctx, trust.KRevoke, it.ID, nil, false)
+		}
+	}
+	s.Log.Info("forgot the identities of jobs that ended long ago", "count", len(gone))
+}
+
 // visible limits what a client learns to what it needs.
 func visible(st *trust.State, c *Caller, it *trust.Item) bool {
 	if c.Admin || it.Deleted {
 		return true
 	}
 	n := c.Node
+	if n == nil || n.Kind == "agent" {
+		// Jobs join often, so they don't get the many that are gone.
+		if id := it.ID; it.Kind == trust.KNode || it.Kind == trust.KPresence {
+			if o := st.Nodes[id]; o != nil && st.LiveNode(id) == nil && st.Delegations[o.Delegation].Ephemeral() {
+				return false
+			}
+		}
+	}
 	switch it.Kind {
 	case trust.KSecret:
 		if n == nil || n.Kind != "gateway" || st.Policy == nil {

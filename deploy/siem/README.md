@@ -33,7 +33,7 @@ SIEM is down, and starts again where it stopped. Run one per SIEM.
 
 | Product | Set up |
 |---|---|
-| Sentinel | `az deployment group create -g GROUP --template-file sentinel.json --parameters workspace=NAME` makes the table, the data collection rule and eight analytics rules. Its output `to` is ADDRESS. Give the identity the role Monitoring Metrics Publisher on that rule. |
+| Sentinel | `az deployment group create -g GROUP --template-file sentinel.json --parameters workspace=NAME` makes the table, the data collection rule and twelve analytics rules. Its output `to` is ADDRESS. Give the identity the role Monitoring Metrics Publisher on that rule. |
 | Splunk | Copy `splunk/*.conf` into the `local` directory of an app. Set your index in `macros.conf`. |
 
 **Twice:** if the forwarder is killed in the moment between delivery and saving its place, one batch

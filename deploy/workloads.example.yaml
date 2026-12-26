@@ -1,0 +1,22 @@
+# Lets jobs join with the identity that their platform gives them, without a join token of their own.
+# Check it with: lockdown workload serve --config FILE --check
+url: https://join.example.com   # jobs ask their platform for a token that names this address
+listen: ":443"
+cert: /etc/lockdown/join.pem
+key: /etc/lockdown/join.key
+workloads:
+  # A Kubernetes cluster. The key file comes from: kubectl get --raw /openid/v1/jwks
+  # The issuer comes from: kubectl get --raw /.well-known/openid-configuration
+  - issuer: https://kubernetes.default.svc.cluster.local
+    keys: /etc/lockdown/cluster-keys.json
+    match:
+      kubernetes.io/namespace: ci
+      kubernetes.io/serviceaccount/name: agent
+    # lockdown admin invite --kind agent --name 'ci-*' --user alice@example.com --tags tag:ci --uses 0 --ttl 1h --valid 2160h
+    token: /etc/lockdown/ci.token
+  # GitHub Actions. Its keys are fetched from the issuer.
+  - issuer: https://token.actions.githubusercontent.com
+    match:
+      repository: example/app
+      ref: refs/heads/main
+    token: /etc/lockdown/ci.token

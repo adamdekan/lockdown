@@ -42,6 +42,7 @@ const facts = computed<[string, string][]>(() => {
             <tbody><tr v-for="(c, i) in who" :key="i"><td data-lead><b class="font-medium break-all">{{ c.who }}</b></td><td data-label="What">{{ actionName(c.action) }}{{ c.login ? ' as ' + c.login : '' }}</td><td data-label="Decision"><Outcome :value="c.outcome" :limited="c.limited" /></td><td data-label="Rule"><span class="text-muted text-xs">{{ c.rules?.filter(x => !x.startsWith('sponsor/')).join(', ') }}</span></td></tr></tbody></table>
           <Nothing v-else icon="i-lucide-user-x" title="Nobody" text="Add a rule on the policy page."><UButton to="/policy" variant="subtle">Policy</UButton></Nothing>
         </Panel>
+        <ToolsPanel v-if="r.type === 'mcp' && live" :name="name" />
         <Panel v-if="log" title="Latest events" flush><template #actions><UButton :to="'/audit?resource=' + name" size="sm" color="neutral" variant="ghost" trailing-icon="i-lucide-arrow-right">Audit log</UButton></template><EventList :events="log.events" /></Panel>
       </div>
       <Panel title="Settings">

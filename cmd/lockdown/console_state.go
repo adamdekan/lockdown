@@ -507,6 +507,15 @@ func findings(st, admin *trust.State, now time.Time) []uiFinding {
 	if len(d.Auditors) == 0 {
 		add("high", "Nobody can read the audit log", "Add an auditor, so that events and recordings can be reviewed.", "/settings/network", "ISO 27001 A.8.15")
 	}
+	var open []string
+	for _, r := range d.Resources {
+		if r.Type == "mcp" && r.Tools == nil {
+			open = append(open, r.Name)
+		}
+	}
+	if len(open) > 0 {
+		add("medium", "MCP servers can change their tools unnoticed", "A model follows the description of a tool. Read and accept the tools of "+strings.Join(open, ", ")+", then a changed one is blocked until you accept it again.", "/resources/"+open[0], "ISO 27001 A.5.21, A.8.32")
+	}
 	if d.OIDC == nil {
 		add("medium", "No single sign-on", "Without an identity provider, access depends on device keys and passphrases alone.", "/settings/network", "ISO 27001 A.8.5, NIS2 Art. 21(2)(j)")
 	}
