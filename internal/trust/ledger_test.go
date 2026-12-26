@@ -25,6 +25,7 @@ type world struct {
 	keys  []policy.SecurityKey
 	hw    bool // approvals need a security key
 	phone []policy.Phone
+	gw    *tnode
 }
 
 func newWorld(t *testing.T) *world {
@@ -175,7 +176,14 @@ func TestQuorum(t *testing.T) {
 
 func (w *world) request(n *tnode, action, op string) *Request {
 	r := &Request{ID: NewID(), Node: n.ID, Resource: "orders", Action: action, Op: op, Window: time.Hour, Created: time.Now()}
-	e, _ := Sign(w.net, KRequest, r, n.key)
+	by := n.key
+	if op != "" { // only a gateway can say what an operation is
+		if w.gw == nil {
+			w.gw = w.node("gateway", "gw-ops", "", []string{"tag:gw"}, nil)
+		}
+		r.Via, by = w.gw.ID, w.gw.key
+	}
+	e, _ := Sign(w.net, KRequest, r, by)
 	w.put(e)
 	return r
 }

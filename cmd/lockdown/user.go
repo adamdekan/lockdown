@@ -243,7 +243,10 @@ func requestRows(ctx context.Context, l *node.Local, st *trust.State, self *trus
 		if b, err := l.Raw(ctx, "POST", "/open", r.Sealed); err == nil {
 			var t trust.RequestText
 			if json.Unmarshal(b, &t) == nil {
-				row.Summary, row.Reason = t.Summary, t.Reason
+				row.Reason = t.Reason
+				if r.Via != "" { // the gateway's words, not the requester's
+					row.Summary = t.Summary
+				}
 			}
 		}
 		out = append(out, row)

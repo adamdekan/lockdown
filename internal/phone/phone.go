@@ -482,7 +482,10 @@ func (s *Server) state(_ context.Context, _ *session, k *policy.SecurityKey, _ *
 		x := request{ID: id, Who: st.Principal(n).String(), User: n.User, Agent: n.Kind == "agent", Resource: r.Resource, Type: res.Type, Action: r.Action, Created: r.Created,
 			Window: int(min(r.Window, res.Approval.MaxWindow.D()).Seconds()), State: "waiting", Need: res.Approval.Count, Exact: r.Op != ""}
 		if t, err := s.text(r); err == nil {
-			x.Readable, x.Summary, x.Reason = true, trust.Printable(t.Summary), trust.Printable(t.Reason)
+			x.Readable, x.Reason = true, trust.Printable(t.Reason)
+			if r.Via != "" { // the gateway's words, not the requester's
+				x.Summary = trust.Printable(t.Summary)
+			}
 		}
 		for _, a := range st.Approvals[id] {
 			d := st.Decider(r, a)

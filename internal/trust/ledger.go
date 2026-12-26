@@ -1,6 +1,7 @@
 package trust
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,24 +47,19 @@ func NewLedger(net string) *Ledger {
 func NetID(genesis *Envelope) string { return genesis.Hash()[:32] }
 
 func (l *Ledger) signedBy(e *Envelope, key string) bool {
-	h := e.Kind + e.Hash() + key
-	for _, s := range e.Sigs {
-		if s.Key != key {
-			continue
-		}
-		k := h + string(s.Sig)
-		ok, hit := l.sigOK[k]
-		if !hit {
-			ok = VerifyRaw(key, l.Net, e.Kind, e.Payload, s.Sig)
-			if e.Kind != KPresence { // rewritten often, caching would grow without bound
-				l.sigOK[k] = ok
-			}
-		}
-		if ok {
-			return true
+	return slices.ContainsFunc(e.Sigs, func(s Sig) bool { return s.Key == key && l.verified(e, s) })
+}
+
+func (l *Ledger) verified(e *Envelope, s Sig) bool {
+	k := e.Kind + e.Hash() + s.Key + string(s.Sig)
+	ok, hit := l.sigOK[k]
+	if !hit {
+		ok = VerifyRaw(s.Key, l.Net, e.Kind, e.Payload, s.Sig)
+		if ok && e.Kind != KPresence && e.Kind != KSSO { // rewritten often, caching would grow without bound
+			l.sigOK[k] = true
 		}
 	}
-	return false
+	return ok
 }
 
 func (l *Ledger) quorum(e *Envelope, a *Authority) bool {
@@ -116,6 +112,9 @@ func (l *Ledger) Put(it *Item) error {
 	if it.Kind == KGenesis && NetID(it.Env) != l.Net {
 		return errors.New("genesis does not match the pinned network")
 	}
+	if (it.Kind == KPresence || it.Kind == KSSO) && !l.ownNews(id, it.Env) {
+		return fmt.Errorf("%s %s: not signed by the node itself", it.Kind, id)
+	}
 	m := l.items[it.Kind]
 	if m == nil {
 		m = map[string]*Item{}
@@ -128,31 +127,65 @@ func (l *Ledger) Put(it *Item) error {
 				return nil
 			}
 		default:
-			// First version wins; statements are immutable.
-			return fmt.Errorf("%s %s: conflicting content", it.Kind, id)
+			// Statements are immutable, so the first version wins. But whoever
+			// delivers them must not be able to block a real one by sending
+			// something else under its id first.
+			st := l.current()
+			was, _ := l.standing(st, old.Env)
+			is, _ := l.standing(st, it.Env)
+			if is <= was {
+				return fmt.Errorf("%s %s: conflicting content", it.Kind, id)
+			}
+			delete(l.parsed, old.Env)
 		}
 	} else if old != nil {
-		have := map[string]bool{}
-		for _, s := range old.Env.Sigs {
-			have[s.Key] = true
-		}
-		if !slices.ContainsFunc(it.Env.Sigs, func(s Sig) bool { return !have[s.Key] }) {
-			old.Rev = max(old.Rev, it.Rev)
-			return nil
-		}
 		merged := *it.Env
 		merged.Sigs = slices.Clone(old.Env.Sigs)
 		for _, s := range it.Env.Sigs {
-			if !have[s.Key] {
+			if len(merged.Sigs) < maxSigs && !slices.ContainsFunc(merged.Sigs, func(o Sig) bool { return o.Key == s.Key && bytes.Equal(o.Sig, s.Sig) }) && l.sound(it.Env, s) {
 				merged.Sigs = append(merged.Sigs, s)
 			}
 		}
+		if len(merged.Sigs) == len(old.Env.Sigs) {
+			old.Rev = max(old.Rev, it.Rev)
+			return nil
+		}
 		// Keep the original position: uses of a delegation are counted in order.
+		delete(l.parsed, old.Env)
 		it = &Item{Kind: it.Kind, ID: it.ID, Rev: old.Rev, Env: &merged}
+	} else if slices.ContainsFunc(it.Env.Sigs, func(s Sig) bool { return !l.sound(it.Env, s) }) || len(it.Env.Sigs) > maxSigs {
+		// A bad signature under a real key would hide the good one later.
+		clean := *it.Env
+		clean.Sigs = nil
+		for _, s := range it.Env.Sigs {
+			if len(clean.Sigs) < maxSigs && l.sound(it.Env, s) {
+				clean.Sigs = append(clean.Sigs, s)
+			}
+		}
+		it = &Item{Kind: it.Kind, ID: it.ID, Rev: it.Rev, Env: &clean}
 	}
 	m[id] = it
 	l.dirty = true
 	return nil
+}
+
+const (
+	maxSigs  = 64
+	maxAhead = 10 * time.Minute
+	// MaxOpenRequests keeps one node from burying the approvers.
+	MaxOpenRequests = 30
+)
+
+// sound drops signatures that are plainly wrong. Those of security keys need
+// the policy and are judged when the state is folded.
+func (l *Ledger) sound(e *Envelope, s Sig) bool {
+	return e.Kind == KPresence || strings.HasPrefix(s.Key, hwPrefix) || l.verified(e, s)
+}
+
+// ownNews tells whether a node reports about itself. Its id is the hash of the
+// signing key, so this needs no other statement.
+func (l *Ledger) ownNews(id string, e *Envelope) bool {
+	return slices.ContainsFunc(e.Sigs, func(s Sig) bool { return NodeID(s.Key) == id && l.verified(e, s) })
 }
 
 func (l *Ledger) at(e *Envelope) time.Time {
@@ -210,6 +243,7 @@ type State struct {
 	Authority   *Authority
 	AuthHash    string
 	EverAdmin   []string
+	chain       map[string]bool // hashes of the accepted authority statements
 	Policy      *policy.Doc
 	PolicyHash  string
 	Engine      *policy.Engine
@@ -233,6 +267,10 @@ type State struct {
 func (l *Ledger) State() *State {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.current()
+}
+
+func (l *Ledger) current() *State {
 	if l.dirty || l.state == nil {
 		l.state = l.fold()
 		l.dirty = false
@@ -258,6 +296,7 @@ func (l *Ledger) fold() *State {
 		return s
 	}
 	s.Authority, s.AuthHash, s.EverAdmin = a, g.Env.Hash(), a.Keys()
+	s.chain = map[string]bool{s.AuthHash: true}
 	for {
 		it := l.items[KAuthority][fmt.Sprintf("%010d", s.Authority.Epoch+1)]
 		if it == nil {
@@ -269,6 +308,7 @@ func (l *Ledger) fold() *State {
 			break
 		}
 		s.Authority, s.AuthHash = n, it.Env.Hash()
+		s.chain[s.AuthHash] = true
 		s.EverAdmin = append(s.EverAdmin, n.Keys()...)
 	}
 	auth := s.Authority
@@ -354,40 +394,42 @@ func (l *Ledger) fold() *State {
 			continue
 		}
 		admin := slices.ContainsFunc(s.EverAdmin, func(k string) bool { return l.signedBy(it.Env, k) })
-		by := ""
+		var by []string // lower case
 		if !admin {
-			for _, n := range s.Nodes {
-				if n.ApproveKey != "" && l.signedBy(it.Env, n.ApproveKey) {
-					by = n.User
-				}
-			}
-			if by == "" && (r.Kind == "agent" || r.Kind == "task") {
-				by = l.phoneEver(s, it.Env, r.Key)
-			}
-		}
-		if !admin && by == "" {
-			continue
-		}
-		why := "revoked: " + r.Reason
-		for id, n := range s.Nodes {
-			if !admin && n.User != by {
+			by = l.signers(s, it.Env, r)
+			if len(by) == 0 {
 				continue
 			}
-			if (r.Kind == "node" && id == r.Target) ||
-				(r.Kind == "agent" && n.Kind == "agent" && n.Name == r.Target && !n.NotBefore.After(r.At)) ||
-				(r.Kind == "user" && n.User != "" && strings.EqualFold(n.User, r.Target) && !n.NotBefore.After(r.At)) ||
-				(r.Kind == "delegation" && n.Delegation == r.Target) {
+		}
+		mine := func(user string) bool { return admin || slices.Contains(by, strings.ToLower(user)) }
+		why := "revoked: " + r.Reason
+		// A join token made before the revocation belongs to what was revoked. A
+		// node picks its own start date, so the token's date counts too.
+		before := func(n *Node) bool {
+			return !n.NotBefore.After(r.At) || !s.Delegations[n.Delegation].NotBefore.After(r.At)
+		}
+		for id, n := range s.Nodes {
+			if mine(n.User) && ((r.Kind == "node" && id == r.Target) ||
+				(r.Kind == "agent" && n.Kind == "agent" && n.Name == r.Target && before(n)) ||
+				(r.Kind == "user" && n.User != "" && strings.EqualFold(n.User, r.Target) && before(n)) ||
+				(r.Kind == "delegation" && n.Delegation == r.Target)) {
 				s.Dead["node/"+id] = why
 			}
 		}
-		switch r.Kind {
-		case "delegation":
-			if admin {
-				s.Dead["delegation/"+r.Target] = why
+		for id, d := range s.Delegations {
+			if (r.Kind == "delegation" && admin && id == r.Target) || (mine(d.User) && !d.NotBefore.After(r.At) &&
+				((r.Kind == "user" && d.User != "" && strings.EqualFold(d.User, r.Target)) || (r.Kind == "agent" && d.Kind == "agent" && d.Name == r.Target))) {
+				s.Dead["delegation/"+id] = why
 			}
-		case "task", "approval":
+		}
+		if r.Kind == "task" || r.Kind == "approval" {
 			// Resolved below once owners are known.
-			s.Dead[r.Kind+"/"+r.Target+"/"+by] = why
+			if admin {
+				by = []string{""}
+			}
+			for _, u := range by {
+				s.Dead[r.Kind+"/"+r.Target+"/"+u] = why
+			}
 		}
 	}
 	now := time.Now()
@@ -456,14 +498,7 @@ func (l *Ledger) fold() *State {
 		if r == nil || s.Nodes[r.Node] == nil {
 			continue
 		}
-		signer := s.Nodes[r.Node]
-		if r.Via != "" {
-			signer = s.Nodes[r.Via]
-			if signer == nil || signer.Kind != "gateway" {
-				continue
-			}
-		}
-		if l.signedBy(it.Env, signer.SignKey) {
+		if n := s.filer(r); n != nil && l.signedBy(it.Env, n.SignKey) {
 			s.Requests[r.ID], s.ReqHash[r.ID] = r, it.Env.Hash()
 		}
 	}
@@ -473,7 +508,7 @@ func (l *Ledger) fold() *State {
 			continue
 		}
 		if ap.Key != "" {
-			if k := l.phone(s, it.Env, ap.Key); k != nil && ap.Node == "" && s.Dead["approval/"+ap.ID+"/"] == "" && s.Dead["approval/"+ap.ID+"/"+k.User] == "" {
+			if k := l.phone(s, it.Env, ap.Key); k != nil && ap.Node == "" && !s.withdrawn("approval", ap.ID, k.User) {
 				s.Approvals[ap.Request] = append(s.Approvals[ap.Request], ap)
 			}
 			continue
@@ -482,7 +517,7 @@ func (l *Ledger) fold() *State {
 		if n == nil || n.Kind != "human" || n.ApproveKey == "" || !l.signedBy(it.Env, n.ApproveKey) || ap.Approve && !l.touched(s, it.Env, n.User) {
 			continue
 		}
-		if s.Dead["approval/"+ap.ID+"/"] != "" || s.Dead["approval/"+ap.ID+"/"+n.User] != "" {
+		if s.withdrawn("approval", ap.ID, n.User) {
 			continue
 		}
 		s.Approvals[ap.Request] = append(s.Approvals[ap.Request], ap)
@@ -496,7 +531,7 @@ func (l *Ledger) fold() *State {
 		if n == nil || n.Kind != "human" || n.ApproveKey == "" || !l.signedBy(it.Env, n.ApproveKey) || !l.touched(s, it.Env, n.User) {
 			continue
 		}
-		if s.Dead["task/"+t.ID+"/"] != "" || s.Dead["task/"+t.ID+"/"+n.User] != "" {
+		if s.withdrawn("task", t.ID, n.User) {
 			continue
 		}
 		s.Tasks[t.ID] = t
@@ -532,6 +567,126 @@ func (l *Ledger) fold() *State {
 	return s
 }
 
+// filer is the node that has to sign a request: the gateway that saw the exact
+// operation, or the node itself, which can only ask for a kind of access. Text
+// about an exact operation must come from the gateway, or a requester could
+// have one thing read and another one approved.
+func (s *State) filer(r *Request) *Node {
+	if r.Via == "" {
+		if r.Op != "" {
+			return nil
+		}
+		return s.Nodes[r.Node]
+	}
+	n := s.Nodes[r.Via]
+	if n == nil || n.Kind != "gateway" || s.Policy == nil {
+		return nil
+	}
+	if res := s.Policy.Resource(r.Resource); res == nil || !n.HasTag(res.Gateway) {
+		return nil
+	}
+	return n
+}
+
+func (s *State) withdrawn(kind, id, user string) bool {
+	return s.Dead[kind+"/"+id+"/"] != "" || s.Dead[kind+"/"+id+"/"+strings.ToLower(user)] != ""
+}
+
+// signers names the people, in lower case, whose key signed a revocation. An
+// enrollment can claim any public key as its own, so all of them count, not one.
+func (l *Ledger) signers(s *State, e *Envelope, r *Revocation) []string {
+	var out []string
+	for _, n := range s.Nodes {
+		if n.ApproveKey != "" && l.signedBy(e, n.ApproveKey) {
+			out = append(out, strings.ToLower(n.User))
+		}
+	}
+	if len(out) == 0 && (r.Kind == "agent" || r.Kind == "task") {
+		if u := l.phoneEver(s, e, r.Key); u != "" {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// standing tells how well a statement is backed by the signatures its kind
+// needs: 0 not at all, more is better. For kinds that a node signs it also
+// returns that node.
+func (l *Ledger) standing(s *State, e *Envelope) (int, *Node) {
+	if s.Authority == nil {
+		return 0, nil
+	}
+	by := func(n *Node, key func(*Node) string) (int, *Node) {
+		if n != nil && key(n) != "" && l.signedBy(e, key(n)) {
+			return 1, n
+		}
+		return 0, nil
+	}
+	device := func(n *Node) string { return n.SignKey }
+	person := func(n *Node) string { return n.ApproveKey }
+	switch e.Kind {
+	case KGenesis:
+		return 3, nil
+	case KAuthority, KPolicy, KDelegation:
+		switch {
+		case e.Kind == KAuthority && s.chain[e.Hash()]:
+			return 3, nil
+		case l.quorum(e, s.Authority):
+			return 2, nil
+		case l.anyAdmin(e, s.Authority):
+			return 1, nil
+		}
+	case KNode:
+		if n := parsed[Node](l, e); n != nil {
+			if d := s.Delegations[n.Delegation]; d != nil && n.ID == NodeID(n.SignKey) && l.signedBy(e, d.Key) && l.signedBy(e, n.SignKey) {
+				return 1, nil
+			}
+		}
+	case KRevoke:
+		if r := parsed[Revocation](l, e); r != nil && (slices.ContainsFunc(s.EverAdmin, func(k string) bool { return l.signedBy(e, k) }) || len(l.signers(s, e, r)) > 0) {
+			return 1, nil
+		}
+	case KSecret:
+		if x := parsed[Secret](l, e); x != nil {
+			if slices.Contains(s.Authority.Keys(), x.By) && l.signedBy(e, x.By) {
+				return 1, nil
+			}
+			if n := s.Nodes[x.By]; n != nil && n.Kind == "gateway" && s.Policy != nil {
+				if d := s.Policy.Secret(x.Name); d != nil && n.HasTag(d.Gateway) {
+					return by(n, device)
+				}
+			}
+		}
+	case KRequest:
+		if r := parsed[Request](l, e); r != nil && s.Nodes[r.Node] != nil {
+			return by(s.filer(r), device)
+		}
+	case KApproval:
+		if a := parsed[Approval](l, e); a != nil {
+			if a.Key != "" {
+				if l.phone(s, e, a.Key) != nil {
+					return 1, nil
+				}
+				return 0, nil
+			}
+			return by(s.Nodes[a.Node], person)
+		}
+	case KTask:
+		if t := parsed[Task](l, e); t != nil {
+			return by(s.Nodes[t.Node], person)
+		}
+	case KKeyOffer:
+		if o := parsed[KeyOffer](l, e); o != nil {
+			return by(s.Nodes[o.Node], person)
+		}
+	case KPresence, KSSO:
+		if id, err := ItemID(e); err == nil {
+			return by(s.Nodes[id], device)
+		}
+	}
+	return 0, nil
+}
+
 func checkNode(net string, n *Node, d *Delegation) error {
 	switch {
 	case n.ID != NodeID(n.SignKey):
@@ -550,6 +705,8 @@ func checkNode(net string, n *Node, d *Delegation) error {
 		return errors.New("lifetime exceeds the join token")
 	case (n.Kind == "human" || n.Kind == "agent") && n.User == "":
 		return errors.New("no accountable user")
+	case n.Kind != "human" && n.ApproveKey != "":
+		return errors.New("only a person can hold an approval key")
 	}
 	if b, err := b64.DecodeString(n.WGKey); err != nil || len(b) != 32 {
 		return errors.New("bad wireguard key")
@@ -746,6 +903,14 @@ func (s *State) Granted(node *Node, resource, action, op string, now time.Time) 
 	return best
 }
 
+// Backed tells whether the party that has to sign a statement has done so.
+func (l *Ledger) Backed(e *Envelope) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n, _ := l.standing(l.current(), e)
+	return n > 0
+}
+
 // Check decides whether the control server should accept a new statement. It is
 // hygiene, not security: nodes fold and verify everything again themselves.
 func (l *Ledger) Check(e *Envelope) error {
@@ -756,11 +921,14 @@ func (l *Ledger) Check(e *Envelope) error {
 	st := l.State()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if old := l.items[e.Kind][id]; old != nil && old.Env.Hash() != e.Hash() && e.Kind != KPresence && e.Kind != KSSO {
-		return fmt.Errorf("%s %s already exists", e.Kind, id)
-	}
 	if st.Authority == nil {
 		return errors.New("network not initialized")
+	}
+	rank, signer := l.standing(st, e)
+	if old := l.items[e.Kind][id]; old != nil && old.Env.Hash() != e.Hash() && e.Kind != KPresence && e.Kind != KSSO {
+		if was, _ := l.standing(st, old.Env); rank <= was {
+			return fmt.Errorf("%s %s already exists", e.Kind, id)
+		}
 	}
 	now := time.Now()
 	bad := errors.New("signature does not authorize this statement")
@@ -841,24 +1009,30 @@ func (l *Ledger) Check(e *Envelope) error {
 		}
 		return bad
 	default:
-		if len(e.Sigs) == 0 {
+		// Each of the remaining kinds has exactly one party that may sign it.
+		if rank == 0 || signer != nil && st.Live(signer, now) != nil {
 			return bad
 		}
-		if e.Kind == KApproval {
-			if a, err := decode[Approval](e); err == nil && l.phone(st, e, a.Key) != nil {
-				return nil
+		switch e.Kind {
+		case KPresence, KSSO:
+			if l.at(e).After(now.Add(maxAhead)) {
+				return errors.New("this node's clock is ahead")
+			}
+		case KRequest:
+			r := parsed[Request](l, e)
+			if r.Created.After(now.Add(maxAhead)) || r.Window < 0 {
+				return errors.New("request with a bad time")
+			}
+			open := 0
+			for id, o := range st.Requests {
+				if o.Node == r.Node && len(st.Approvals[id]) == 0 && now.Sub(o.Created) < time.Hour {
+					open++
+				}
+			}
+			if open >= MaxOpenRequests {
+				return errors.New("too many requests of this node wait for an answer")
 			}
 		}
-		// The remaining kinds are signed by a live node or by an admin.
-		if l.anyAdmin(e, st.Authority) {
-			return nil
-		}
-		for _, n := range st.Nodes {
-			if (e.Sigs[0].Key == n.SignKey || e.Sigs[0].Key == n.ApproveKey) && st.Live(n, now) == nil && l.signedBy(e, e.Sigs[0].Key) {
-				return nil
-			}
-		}
-		return bad
 	}
 	return nil
 }

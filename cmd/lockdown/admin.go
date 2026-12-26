@@ -414,7 +414,7 @@ func cmdAdmin(ctx context.Context, args []string) error {
 func (a *adminCtx) applyPolicy(ctx context.Context, d *policy.Doc) (int, error) {
 	d.Epoch = 1
 	for _, it := range a.led.All(trust.KPolicy) {
-		if p, err := policy.ParseJSON(it.Env.Payload); err == nil && p.Epoch >= d.Epoch {
+		if p, err := policy.ParseJSON(it.Env.Payload); err == nil && p.Epoch >= d.Epoch && it.Env.CountSigners(a.st.Net, a.st.EverAdmin) > 0 {
 			d.Epoch = p.Epoch + 1
 		}
 	}
@@ -480,8 +480,9 @@ func (a *adminCtx) resign(ctx context.Context) (done []string, err error) {
 			if k == trust.KPolicy && it.Env.Hash() != st.PolicyHash {
 				continue
 			}
-			signedByCurrent := it.Env.CountSigners(st.Net, append(slices.Clone(st.EverAdmin), a.key.Public()))
-			if signedByCurrent == 0 || it.Env.SignedBy(st.Net, a.key.Public()) {
+			// What only a removed admin signed stays without effect: it may be
+			// the reason for the removal.
+			if it.Env.CountSigners(st.Net, st.Authority.Keys()) == 0 || it.Env.SignedBy(st.Net, a.key.Public()) {
 				continue
 			}
 			it.Env.AddSig(st.Net, a.key)
@@ -656,7 +657,7 @@ func (a *adminCtx) putSecret(ctx context.Context, d *policy.Secret, m map[string
 	}
 	v := int64(1)
 	for _, it := range a.led.All(trust.KSecret) {
-		if s, err := trust.Decode[trust.Secret](it.Env); err == nil && s.Name == d.Name && s.Version >= v {
+		if s, err := trust.Decode[trust.Secret](it.Env); err == nil && s.Name == d.Name && s.Version >= v && a.led.Backed(it.Env) {
 			v = s.Version + 1
 		}
 	}
