@@ -1,0 +1,12 @@
+# Starts the app at login, for one person: systemctl --user enable --now lockdown-app
+[Unit]
+Description=Lockdown for this person
+
+[Service]
+ExecStart=/usr/bin/lockdown app --background
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

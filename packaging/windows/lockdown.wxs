@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Lockdown" Language="1033" Version="$(var.Version)" Manufacturer="Lockdown" UpgradeCode="6B1C6C0E-3B0B-4B5E-9C1D-6C3E0B7A2F41">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Description="Private network and privileged access"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Lockdown is installed."/>
+    <Media Id="1" Cabinet="lockdown.cab" EmbedCab="yes"/>
+    <Icon Id="app.ico" SourceFile="$(var.Icon)"/>
+    <Property Id="ARPPRODUCTICON" Value="app.ico"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Lockdown">
+          <Component Id="Cli" Guid="0E0C9A62-6B0A-4F57-8B1A-2C5B1D8E7A10" Win64="yes">
+            <File Id="cli" Name="lockdown.exe" Source="$(var.Cli)" KeyPath="yes"/>
+          </Component>
+          <Component Id="App" Guid="B6C1F1B4-1D0F-4B2C-A7B5-0A4D6E0C9F22" Win64="yes">
+            <File Id="app" Name="lockdown-app.exe" Source="$(var.App)" KeyPath="yes">
+              <Shortcut Id="menu" Directory="ProgramMenuFolder" Name="Lockdown" WorkingDirectory="INSTALLDIR" Icon="app.ico" Advertise="yes"/>
+            </File>
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder"/>
+    </Directory>
+    <Feature Id="All" Level="1">
+      <ComponentRef Id="Cli"/>
+      <ComponentRef Id="App"/>
+    </Feature>
+  </Product>
+</Wix>

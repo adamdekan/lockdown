@@ -38,6 +38,8 @@ Then on your device: `sudo lockdown up --token-file you@example.com.token --acce
 Build the binary with `(cd ui && npm ci && npm run build) && go build ./cmd/lockdown`
 (Node 22, Go 1.27) or all platforms with `scripts/release.sh`. Other ways to run it: [deploy/](deploy).
 
+Installers for Linux, Windows and macOS, and an icon that needs no terminal: [packaging/](packaging/README.md).
+
 ## Use it
 
 | Goal | Command |
@@ -52,6 +54,7 @@ Build the binary with `(cd ui && npm ci && npm run build) && go build ./cmd/lock
 | API or MCP server, credential added on the way | `curl http://tickets.mynet.internal/...` |
 | Ask for access | `lockdown request orders-db db:write --reason "..."` |
 | Do all of this in the browser | `lockdown console` |
+| Node and console in one, without a terminal | `lockdown app` |
 | Approve in the terminal | `lockdown approve ID` |
 | Give an agent a mandate | `lockdown task triage-bot --purpose "..." --resources orders-db --for 30m` |
 | Cut an agent off | `lockdown kill agent triage-bot` |
@@ -130,6 +133,7 @@ More in [ui/README.md](ui/README.md).
 go test ./...                      # unit tests
 sudo python3 e2e/run.py            # the full proof, about eight minutes
 e2e/quickstart_test.sh             # the quick start in Docker
+e2e/packages_test.sh               # the Linux packages in real systems
 ```
 
 `e2e/run.py` builds a small internet out of Linux network namespaces: three sites

@@ -13,7 +13,7 @@ code is there but no test covers it.
 | RDP extras: Kerberos sign-in, video codecs, printers, USB, resizing while connected | Both, varying | Medium. NTLM must be allowed on the target |
 | SQL Server, MongoDB, Oracle, Snowflake | Both, varying lists | High where used. Raw TCP works, without credential handling or recording |
 | Kubernetes operator | Tailscale | Medium. Access to the cluster API is there |
-| Desktop apps, installers, and a VPN app for phones | Both | High for a wide rollout. Approving from a phone works without an app |
+| Signed installers with updates, tray icon, and a VPN app for phones | Both | High for a wide rollout. Unsigned installers are there, and approving from a phone works without an app |
 | Kernel mode on macOS and Windows | Tailscale | There it runs in user space with a local proxy, and only the build is checked |
 | SCIM and directory sync | Both | Medium, users are listed in policy |
 | Device posture | Tailscale | Medium |
@@ -47,6 +47,7 @@ code is there but no test covers it.
 | VNC: the same, over checked TLS | Proven with TigerVNC |
 | Hardware keys (FIDO2) for approvals and tasks, required per resource if wanted | Proven in Chromium with a software key. Not tried with a physical key |
 | Approvals from a phone alone with a passkey (Face ID), deny, stop an agent, bound to one gateway tag | Proven in Chromium with an iPhone's screen and a software passkey. **Not tried on a real iPhone** |
+| Installers: deb, rpm, MSI, macOS app, with a page to join instead of a terminal | Proven on Debian, Fedora and, for the MSI, under Wine. **Never run on real Windows or macOS** |
 | Native iPhone app for approvals | Built as an Xcode project. Its signing code is proven against a real gateway, screens and Secure Enclave are **not tested** |
 | Notifications to the phone without content | Unit tested against a stand-in for the push service |
 | HTTP APIs: credential added, answers cleaned | Proven |
