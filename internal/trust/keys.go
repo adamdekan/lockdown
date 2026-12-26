@@ -184,15 +184,6 @@ func VIP6(net, resource string) netip.Addr {
 	return suffix6(net, h[:])
 }
 
-var Range4 = netip.MustParsePrefix("100.64.0.0/10")
-var DNSAddr = netip.MustParseAddr("100.100.100.53")
-
-// PickIP4 proposes an address for a node; salt lets a joiner avoid collisions.
-func PickIP4(nodeID string, salt int) netip.Addr {
-	h := sha256.Sum256(fmt.Appendf(nil, "ip4 %s %d", nodeID, salt))
-	return netip.AddrFrom4([4]byte{100, 64 | h[0]&0x3f, h[1], h[2]})
-}
-
 // LockFile is a key file protected by a passphrase (age scrypt).
 func LockFile(path, passphrase string, content []byte) error {
 	if len(passphrase) < 12 {

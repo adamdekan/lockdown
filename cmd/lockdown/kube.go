@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/adamdekan/lockdown/internal/mesh"
+	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/node"
 	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/coder/websocket"
@@ -75,7 +76,7 @@ func cmdKubectl(ctx context.Context, args []string) error {
 	p := &httputil.ReverseProxy{Transport: kubeTransport(l, r), FlushInterval: -1, Rewrite: func(p *httputil.ProxyRequest) {
 		p.SetURL(&url.URL{Scheme: "http", Host: r.Name})
 	}}
-	s := &http.Server{Handler: http.StripPrefix(secret, p), ReadHeaderTimeout: 10 * time.Second}
+	s := netx.LocalServer(http.StripPrefix(secret, p))
 	go s.Serve(ln)
 	defer s.Close()
 	tmp, err := os.MkdirTemp("", "lockdown-kube-") // mode 0700

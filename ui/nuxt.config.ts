@@ -1,8 +1,10 @@
 import { globSync, readFileSync } from 'node:fs'
+import { bundled } from './bundled'
 
 // The page is a static build that the lockdown binary carries and serves on
 // the person's own device. No server side code, no request to other hosts.
 export default defineNuxtConfig({
+  buildId: process.env.LOCKDOWN_VERSION || 'dev',
   compatibilityDate: '2026-12-01',
   modules: ['@nuxt/ui'],
   ssr: false,
@@ -29,7 +31,7 @@ export default defineNuxtConfig({
     }
   },
   nitro: { preset: 'static', prerender: { routes: ['/'], crawlLinks: false }, output: { publicDir: '../cmd/lockdown/web' } },
-  vite: { build: { chunkSizeWarningLimit: 900, assetsInlineLimit: 0 } },
+  vite: { plugins: [bundled('console')], build: { chunkSizeWarningLimit: 900, assetsInlineLimit: 0 } },
   typescript: { strict: true, typeCheck: false }
 })
 

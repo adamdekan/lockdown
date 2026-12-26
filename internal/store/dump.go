@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 )
 
@@ -15,8 +16,8 @@ type Row struct {
 	Kind  string `json:"k,omitempty"` // items
 	ID    string `json:"i,omitempty"` // items, claims (key), audit (emitter), chunks
 	N     int64  `json:"n,omitempty"` // items (rev), claims (until), audit (seq), chunks
-	At    int64  `json:"a,omitempty"` // audit
-	Who   string `json:"w,omitempty"` // claims (holder)
+	At    int64  `json:"a,omitempty"` // audit, recordings
+	Who   string `json:"w,omitempty"` // claims (holder), recordings (gone)
 	Data  []byte `json:"d,omitempty"` // nil when an item was deleted
 }
 
@@ -41,6 +42,9 @@ var tables = []struct {
 	{"audit", "SELECT '', emitter, seq, at, '', data FROM audit ORDER BY emitter, seq",
 		"INSERT INTO audit (emitter, seq, at, data) VALUES ($1, $2, $3, $4)",
 		func(r Row) []any { return []any{r.ID, r.N, r.At, r.Data} }},
+	{"recordings", "SELECT '', id, n, at, CAST(gone AS TEXT), NULL FROM recordings",
+		"INSERT INTO recordings (id, n, at, gone) VALUES ($1, $2, $3, $4)",
+		func(r Row) []any { gone, _ := strconv.ParseInt(r.Who, 10, 64); return []any{r.ID, r.N, r.At, gone} }},
 	{"chunks", "SELECT '', id, n, 0, '', data FROM chunks ORDER BY id, n",
 		"INSERT INTO chunks (id, n, data) VALUES ($1, $2, $3)",
 		func(r Row) []any { return []any{r.ID, r.N, r.Data} }},

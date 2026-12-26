@@ -182,6 +182,26 @@ func (b *Bind) SetRelays(m map[string]*relay.Client, home string) {
 
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	fns, actual, err := b.std.Open(port)
+	// Without IPv6 on the computer it opens the port and reports 0, and then
+	// others in the same network could not be told where to reach us directly.
+	for i := 0; err == nil && actual == 0; i++ {
+		if port != 0 {
+			actual = port
+			break
+		}
+		b.std.Close()
+		var c *net.UDPConn
+		if c, err = net.ListenUDP("udp4", nil); err != nil {
+			break
+		}
+		free := uint16(c.LocalAddr().(*net.UDPAddr).Port)
+		c.Close()
+		if fns, _, err = b.std.Open(free); err == nil {
+			actual = free
+		} else if i < 10 {
+			err = nil // somebody else was faster, take another one
+		}
+	}
 	if err != nil {
 		return nil, 0, err
 	}

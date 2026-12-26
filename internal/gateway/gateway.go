@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 	"github.com/adamdekan/lockdown/internal/audit"
 	"github.com/adamdekan/lockdown/internal/control"
 	"github.com/adamdekan/lockdown/internal/mesh"
+	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/adamdekan/lockdown/internal/trust"
 	"golang.org/x/crypto/ssh"
@@ -60,10 +62,14 @@ type Gateway struct {
 	lastLink  atomic.Int64
 	unread    string // as last logged, see trust.State
 	conns     connCount
+	bodies    netx.Budget     // calls that are still arriving, by node
 	used      map[string]bool // approvals for one exact call, already spent here
 	kick      chan struct{}
 	recq      chan struct{}
 	resend    atomic.Bool
+	redo      atomic.Bool
+	overdue   atomic.Int64
+	counts    [3]atomic.Int64 // allowed, denied, waiting for something
 }
 
 type listener struct {
@@ -88,6 +94,7 @@ func (g *Gateway) Init() error {
 	g.limits, g.sso, g.cancels = map[string]*rate.Limiter{}, map[string]ssoResult{}, map[uint64]func(){}
 	g.streams, g.used = map[string]streamFail{}, map[string]bool{}
 	g.conns.n = map[string]int{}
+	g.bodies.Share = maxBodies
 	g.kills, g.versions = map[string]myKill{}, map[string]string{}
 	g.kick, g.recq = make(chan struct{}, 1), make(chan struct{}, 1)
 	g.seen = map[string]int64{}
@@ -104,6 +111,8 @@ func (g *Gateway) Run(ctx context.Context) error {
 		return err
 	}
 	go g.shipRecordings(ctx)
+	go g.expireLoop(ctx)
+	go (&ProvidedGroups{Ledger: g.Ledger, Log: g.Log, Changed: func() { g.Kick(); g.Mesh.Kick() }}).Run(ctx)
 	go g.vaultLoop(ctx)
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -363,8 +372,19 @@ func (e *DeniedError) Error() string { return e.Msg }
 // admit authorizes with all side effects: the audit event, the approval
 // request when one is needed, and the single use of a per request approval.
 // The event is durable before access is given; if it cannot be, nobody gets in.
-func (g *Gateway) admit(ctx context.Context, typ string, a *Access) (authz, error) {
-	z, err := g.authorize(a)
+func (g *Gateway) admit(ctx context.Context, typ string, a *Access) (z authz, err error) {
+	defer func() {
+		var de *DeniedError
+		switch {
+		case err == nil:
+			g.counts[0].Add(1)
+		case errors.As(err, &de) && de.Outcome != policy.Deny:
+			g.counts[2].Add(1)
+		default:
+			g.counts[1].Add(1)
+		}
+	}()
+	z, err = g.authorize(a)
 	if err != nil {
 		ev := g.event(typ, a, nil)
 		ev.Outcome, ev.Detail["reason"] = "deny", err.Error()
@@ -634,3 +654,16 @@ func (g *Gateway) waitApproval(ctx context.Context, a *Access) bool {
 
 // LinkedAt restores the time of the last contact after a restart.
 func (g *Gateway) LinkedAt(t time.Time) { g.lastLink.Store(t.Unix()) }
+
+// Metrics writes numbers for Prometheus.
+func (g *Gateway) Metrics(w io.Writer) {
+	g.mu.Lock()
+	open := len(g.sessions)
+	g.mu.Unlock()
+	fmt.Fprintf(w, "# HELP lockdown_sessions Open sessions.\n# TYPE lockdown_sessions gauge\nlockdown_sessions %d\n", open)
+	fmt.Fprintf(w, "# HELP lockdown_access_total Decisions about access.\n# TYPE lockdown_access_total counter\nlockdown_access_total{outcome=\"allow\"} %d\nlockdown_access_total{outcome=\"deny\"} %d\nlockdown_access_total{outcome=\"wait\"} %d\n",
+		g.counts[0].Load(), g.counts[1].Load(), g.counts[2].Load())
+	es, _ := os.ReadDir(filepath.Join(g.Dir, "rec"))
+	fmt.Fprintf(w, "# HELP lockdown_recording_parts_waiting Parts of recordings that no control server has yet.\n# TYPE lockdown_recording_parts_waiting gauge\nlockdown_recording_parts_waiting %d\n", len(es))
+	fmt.Fprintf(w, "# HELP lockdown_recordings_overdue Recordings whose time is over and that could not be deleted yet.\n# TYPE lockdown_recordings_overdue gauge\nlockdown_recordings_overdue %d\n", g.overdue.Load())
+}

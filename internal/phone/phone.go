@@ -19,8 +19,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
-	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -29,6 +27,7 @@ import (
 
 	"filippo.io/age"
 	"github.com/adamdekan/lockdown/internal/audit"
+	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/adamdekan/lockdown/internal/trust"
 	"golang.org/x/time/rate"
@@ -98,8 +97,8 @@ func (s *Server) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	certs := &reloader{cert: s.Cert, key: s.Key}
-	if _, err := certs.get(nil); err != nil {
+	certs := &netx.Reloader{Cert: s.Cert, Key: s.Key}
+	if _, err := certs.Get(nil); err != nil {
 		return fmt.Errorf("certificate of the phone page: %w", err)
 	}
 	ln, err := net.Listen("tcp", s.Listen)
@@ -107,7 +106,7 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("phone page: %w", err)
 	}
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10,
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: certs.get}, ErrorLog: slog.NewLogLogger(s.Log.Handler(), slog.LevelDebug)}
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: certs.Get}, ErrorLog: slog.NewLogLogger(s.Log.Handler(), slog.LevelDebug)}
 	go func() {
 		<-ctx.Done()
 		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -127,30 +126,6 @@ func (s *Server) Kick() {
 	if s.push != nil {
 		s.push.kick()
 	}
-}
-
-// reloader picks up a renewed certificate without a restart.
-type reloader struct {
-	cert, key string
-	mu        sync.Mutex
-	at        time.Time
-	have      *tls.Certificate
-}
-
-func (r *reloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	st, err := os.Stat(r.cert)
-	if err == nil && (r.have == nil || !st.ModTime().Equal(r.at)) {
-		var c tls.Certificate
-		if c, err = tls.LoadX509KeyPair(r.cert, r.key); err == nil {
-			r.have, r.at = &c, st.ModTime()
-		}
-	}
-	if r.have == nil {
-		return nil, err
-	}
-	return r.have, nil
 }
 
 var scripts = regexp.MustCompile(`(?s)<script([^>]*)>(.*?)</script>`)
@@ -257,7 +232,11 @@ func (s *Server) routes(m *http.ServeMux) {
 					if r.Header.Get("Origin") != "https://"+r.Host || r.Header.Get("Content-Type") != "application/json" {
 						return &failure{http.StatusForbidden, "wrong origin"}
 					}
-					if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(q); err != nil {
+					limit := int64(8 << 10) // for a stranger
+					if x, _ := s.who(r); x != nil {
+						limit = 32 << 10
+					}
+					if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(q); err != nil {
 						return &failure{http.StatusBadRequest, "bad request"}
 					}
 				}
@@ -281,7 +260,7 @@ func (s *Server) routes(m *http.ServeMux) {
 	// Whoever calls these is unknown.
 	public := func(pattern string, f func(w http.ResponseWriter, r *http.Request, q *call) (any, error)) {
 		open(pattern, func(w http.ResponseWriter, r *http.Request, q *call) (any, error) {
-			if !s.allow(from(r)) {
+			if !s.allow(netx.Network(r.RemoteAddr)) {
 				return nil, &failure{http.StatusTooManyRequests, "too many attempts, wait a moment"}
 			}
 			return f(w, r, q)
@@ -314,20 +293,6 @@ func (s *Server) routes(m *http.ServeMux) {
 	private("POST /api/stop", s.stop)
 	private("POST /api/sign", s.sign)
 	private("POST /api/push", s.subscribe)
-}
-
-// from names the network a call comes from. A home has a whole /64 of IPv6.
-func from(r *http.Request) string {
-	a, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil {
-		return ""
-	}
-	ip := a.Addr().Unmap()
-	if ip.Is6() {
-		p, _ := ip.WithZone("").Prefix(64)
-		return p.String()
-	}
-	return ip.String()
 }
 
 // allow limits attempts per address, so that a stranger can't lock others out.
@@ -400,7 +365,7 @@ func (s *Server) join(_ http.ResponseWriter, r *http.Request, q *call) (any, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	mine, ip := 0, from(r)
+	mine, ip := 0, netx.Network(r.RemoteAddr)
 	for t, j := range s.joins {
 		if time.Now().After(j.until) {
 			delete(s.joins, t)

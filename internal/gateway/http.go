@@ -22,6 +22,31 @@ import (
 
 const maxCall = 2 << 20
 
+const (
+	maxBodies = 32 << 20    // of all open calls of one node together
+	bodyTime  = time.Minute // to send a call
+)
+
+// readBody takes in a whole call. Nothing is decided yet at this point, so the
+// sender gets limited time and memory. done is due when the call is over.
+func (g *Gateway) readBody(w http.ResponseWriter, r *http.Request, node string) (body []byte, done func(), code int, err error) {
+	c := http.NewResponseController(w)
+	c.SetReadDeadline(time.Now().Add(bodyTime))
+	body, done, err = g.bodies.Read(node, http.MaxBytesReader(w, r.Body, maxCall))
+	var big *http.MaxBytesError
+	switch {
+	case err == nil:
+		c.SetReadDeadline(time.Time{}) // the answer may take longer
+	case errors.Is(err, netx.ErrShare):
+		code = http.StatusTooManyRequests
+	case errors.As(err, &big):
+		code, err = http.StatusRequestEntityTooLarge, errors.New("request bodies are limited to 2 MiB")
+	case err != nil:
+		code, err = http.StatusBadRequest, errors.New("the request did not arrive")
+	}
+	return body, done, code, err
+}
+
 type httpAddr string
 
 func (a httpAddr) Network() string { return "tcp" }
@@ -66,9 +91,17 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 			refuse(w, http.StatusBadRequest, "bad_request", "ambiguous path, unsupported method or protocol upgrade", "")
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCall))
+		body, done, code, err := g.readBody(w, r, n.ID)
+		defer done()
 		if err != nil {
-			refuse(w, http.StatusRequestEntityTooLarge, "too_large", "request bodies are limited to 2 MiB", "")
+			kind := "bad_request"
+			switch code {
+			case http.StatusRequestEntityTooLarge:
+				kind = "too_large"
+			case http.StatusTooManyRequests:
+				kind = "busy"
+			}
+			refuse(w, code, kind, err.Error(), "")
 			return
 		}
 		a := &Access{Node: n, Resource: name, Facts: policy.Facts{Method: r.Method, Path: r.URL.Path}}

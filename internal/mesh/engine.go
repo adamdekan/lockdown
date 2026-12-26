@@ -32,6 +32,7 @@ var Version = "dev"
 const GatewayPort = 8200
 
 type Config struct {
+	Addrs        trust.Addrs
 	Self         *trust.Node
 	SignKey      *trust.Key
 	WGPriv       []byte
@@ -122,10 +123,10 @@ func New(ctx context.Context, cfg Config, l *trust.Ledger, log *slog.Logger) (*E
 
 func (e *Engine) startDNS() error {
 	st := e.cfg.Stack
-	if err := st.AddAddr(trust.DNSAddr); err != nil {
+	if err := st.AddAddr(e.cfg.Addrs.DNS); err != nil {
 		return err
 	}
-	at := netip.AddrPortFrom(trust.DNSAddr, 53)
+	at := netip.AddrPortFrom(e.cfg.Addrs.DNS, 53)
 	pc, err := st.ListenUDP(at)
 	if err != nil {
 		return err
@@ -214,7 +215,8 @@ func (e *Engine) endpoints() []netip.AddrPort {
 		}
 		ip, _ := netip.AddrFromSlice(p.IP)
 		ip = ip.Unmap()
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || trust.Range4.Contains(ip) || mesh6.Contains(ip) {
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || e.cfg.Addrs.Range.Contains(ip) || mesh6.Contains(ip) ||
+			trust.OldAddrs.Range.Contains(ip) { // Tailscale's or a provider's, a tunnel in a tunnel helps nobody
 			continue
 		}
 		out = append(out, netip.AddrPortFrom(ip, port))
@@ -364,7 +366,7 @@ func (e *Engine) apply() {
 	now := time.Now()
 	self := st.Nodes[e.cfg.Self.ID]
 	e.mu.Lock()
-	if now := st.PolicyHash + fmt.Sprint(len(st.Dead), len(st.Nodes), st.Unread); now != e.policy {
+	if now := st.PolicyHash + fmt.Sprint(len(st.Dead), len(st.Nodes), st.Unread, st.Groups); now != e.policy {
 		e.policy = now
 		e.filter.Invalidate()
 	}
@@ -438,7 +440,7 @@ func (e *Engine) apply() {
 			if n := e.pick("route "+r.Name, rendezvous(self.ID, via)); n != nil {
 				// Mesh addresses prove who sends. A router must never speak for
 				// one, nor receive what is meant for a node that is offline.
-				allowed[n.ID] = append(allowed[n.ID], without(r.CIDR, trust.Range4, trust.Prefix6(e.net))...)
+				allowed[n.ID] = append(allowed[n.ID], without(r.CIDR, e.cfg.Addrs.Range, trust.Prefix6(e.net))...)
 				routes = append(routes, r.CIDR)
 				exit = exit || r.Exit()
 			}
@@ -577,7 +579,7 @@ func (e *Engine) decide(src, dst netip.Addr, proto uint8, port uint16) bool {
 
 func (e *Engine) allowConn(st *trust.State, n *trust.Node, dst netip.Addr, proto string, port uint16) (bool, []string) {
 	self := st.LiveNode(e.cfg.Self.ID)
-	if n == nil || self == nil || st.Policy == nil || dst == trust.DNSAddr {
+	if n == nil || self == nil || st.Policy == nil || dst == e.cfg.Addrs.DNS {
 		return false, nil
 	}
 	var t policy.Target
@@ -602,7 +604,7 @@ func (e *Engine) allowConn(st *trust.State, n *trust.Node, dst netip.Addr, proto
 				best = r
 			}
 		}
-		if best == nil || trust.Range4.Contains(dst) || trust.Prefix6(e.net).Contains(dst) {
+		if best == nil || e.cfg.Addrs.Range.Contains(dst) || trust.Prefix6(e.net).Contains(dst) {
 			return false, nil
 		}
 		t = policy.Target{Type: "Route", Name: best.Name, Tags: best.Tags}

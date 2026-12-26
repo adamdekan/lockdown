@@ -25,6 +25,7 @@ type world struct {
 	keys  []policy.SecurityKey
 	hw    bool // approvals need a security key
 	phone []policy.Phone
+	dir   []string // tags that may pass on leavers
 	gw    *tnode
 }
 
@@ -53,11 +54,11 @@ func (w *world) policy(epoch int64, keys ...*Key) {
 	if keys == nil {
 		keys = []*Key{w.admin}
 	}
-	d := &policy.Doc{Epoch: epoch, SecurityKeys: w.keys, Phones: w.phone, Auditors: []policy.Auditor{{User: "a"}}, Cedar: cedarText, Groups: map[string][]string{"sre": {"alice@x.test", "bob@x.test", "dora@x.test"}},
+	d := &policy.Doc{Epoch: epoch, SecurityKeys: w.keys, Phones: w.phone, Directory: w.dir, Auditors: []policy.Auditor{{User: "a"}}, Cedar: cedarText, Groups: map[string][]string{"sre": {"alice@x.test", "bob@x.test", "dora@x.test"}},
 		Resources: []*policy.Resource{{Name: "orders", Type: "postgres", Gateway: "tag:gw", Upstream: "db:5432", Database: "o", Secret: "pg",
 			Profiles: map[string]policy.Profile{"read": {}}, TLS: policy.TLS{Mode: "off"}, Approval: policy.Approval{By: []string{"group:sre"}, Count: w.count, SecurityKey: w.hw}}},
 		Secrets: []*policy.Secret{{Name: "pg", Kind: "postgres", Gateway: "tag:gw", Resource: "orders"}}}
-	d.AssignVIPs(nil, func(s string) netip.Addr { return VIP6(w.net, s) })
+	d.AssignVIPs(nil, OldAddrs.VIPs, func(s string) netip.Addr { return VIP6(w.net, s) })
 	e, err := Sign(w.net, KPolicy, d, keys...)
 	if err != nil {
 		w.t.Fatal(err)
@@ -76,12 +77,12 @@ func (w *world) node(kind, name, user string, tags []string, mut func(*Delegatio
 	d := &Delegation{ID: NewID(), Key: dk.Public(), Kind: kind, User: user, Tags: tags, MaxUses: 1, NodeTTL: time.Hour, NotBefore: now, NotAfter: now.Add(time.Hour)}
 	id := NodeID(nk.Public())
 	n := &Node{ID: id, Name: name, Kind: kind, User: user, Tags: tags, SignKey: nk.Public(), WGKey: b64.EncodeToString(NewKey().Seed()),
-		IP4: PickIP4(id, 0), IP6: NodeIP6(w.net, id), Delegation: d.ID, NotBefore: now, NotAfter: now.Add(time.Hour)}
+		IP4: OldAddrs.Pick(id, 0), IP6: NodeIP6(w.net, id), Delegation: d.ID, NotBefore: now, NotAfter: now.Add(time.Hour)}
 	if kind == "human" {
 		n.ApproveKey = ak.Public()
 	}
-	for i := 1; policy.VIPRange4.Contains(n.IP4); i++ { // as enrollment does
-		n.IP4 = PickIP4(id, i)
+	for i := 1; OldAddrs.VIPs.Contains(n.IP4); i++ { // as enrollment does
+		n.IP4 = OldAddrs.Pick(id, i)
 	}
 	if mut != nil {
 		mut(d, n)

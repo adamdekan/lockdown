@@ -18,6 +18,7 @@ import (
 
 	"encoding/hex"
 
+	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/adamdekan/lockdown/internal/store"
 	"github.com/adamdekan/lockdown/internal/trust"
@@ -28,15 +29,16 @@ type lab struct {
 	s     *Server
 	st    *store.Store
 	url   string
+	path  string // of the database
 	admin *trust.Key
 }
 
 func newLab(t *testing.T) *lab {
-	x := &lab{t: t, admin: trust.NewKey()}
+	x := &lab{t: t, admin: trust.NewKey(), path: filepath.Join(t.TempDir(), "db")}
 	g := trust.Authority{Name: "t", Threshold: 1, Admins: []trust.Admin{{Name: "root", Key: x.admin.Public()}}, Nonce: trust.NewID()}
 	e, _ := trust.Sign("", trust.KGenesis, g)
 	var err error
-	if x.st, err = store.Open(t.Context(), filepath.Join(t.TempDir(), "db")); err != nil {
+	if x.st, err = store.Open(t.Context(), x.path); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { x.st.Close() })
@@ -75,12 +77,12 @@ func (x *lab) node(kind, name string) (*trust.Node, *trust.Key) {
 	}
 	id := trust.NodeID(nk.Public())
 	n := &trust.Node{ID: id, Name: name, Kind: kind, User: d.User, SignKey: nk.Public(), WGKey: base64.RawURLEncoding.EncodeToString(trust.NewKey().Seed()),
-		IP4: trust.PickIP4(id, 0), IP6: trust.NodeIP6(x.s.Net, id), Delegation: d.ID, NotBefore: now, NotAfter: now.Add(time.Hour)}
+		IP4: trust.OldAddrs.Pick(id, 0), IP6: trust.NodeIP6(x.s.Net, id), Delegation: d.ID, NotBefore: now, NotAfter: now.Add(time.Hour)}
 	if kind == "human" {
 		n.ApproveKey = ak.Public()
 	}
-	for i := 1; policy.VIPRange4.Contains(n.IP4) || n.IP4 == netip.IPv4Unspecified(); i++ {
-		n.IP4 = trust.PickIP4(id, i)
+	for i := 1; trust.OldAddrs.VIPs.Contains(n.IP4) || n.IP4 == netip.IPv4Unspecified(); i++ {
+		n.IP4 = trust.OldAddrs.Pick(id, i)
 	}
 	x.put(trust.KDelegation, d, x.admin)
 	x.put(trust.KNode, n, dk, nk)
@@ -90,13 +92,27 @@ func (x *lab) node(kind, name string) (*trust.Node, *trust.Key) {
 	return n, nk
 }
 
+// current is a client of this version. It speaks TLS and HTTP/2 as in real use.
+func (x *lab) current(k *trust.Key) *Client {
+	h := httptest.NewUnstartedServer(x.s.Handler())
+	h.EnableHTTP2 = true
+	h.StartTLS()
+	x.t.Cleanup(h.Close)
+	c, err := NewClient(x.s.Net, k, []string{h.URL + "#" + netx.Pin(h.Certificate())})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return c
+}
+
+// call sends a request as version 0.1.1 does.
 func (x *lab) call(k *trust.Key, method, uri string, body []byte) int {
 	r, _ := http.NewRequest(method, x.url+uri, bytes.NewReader(body))
 	ts, nonce := strconv.FormatInt(time.Now().Unix(), 10), trust.NewID()
 	r.Header.Set("Lockdown-Key", k.Public())
 	r.Header.Set("Lockdown-Time", ts)
 	r.Header.Set("Lockdown-Nonce", nonce)
-	r.Header.Set("Lockdown-Signature", hex.EncodeToString(k.SignRaw(x.s.Net, "http", authPayload(method, uri, body, ts, nonce))))
+	r.Header.Set("Lockdown-Signature", hex.EncodeToString(k.SignRaw(x.s.Net, "http", authPayload(method, uri, bodyHash(body), ts, nonce))))
 	a, err := http.DefaultClient.Do(r)
 	if err != nil {
 		x.t.Fatal(err)

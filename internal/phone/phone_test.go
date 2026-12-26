@@ -64,12 +64,12 @@ func (x *lab) node(kind, name, user string, tags []string) (*trust.Node, *trust.
 	d := &trust.Delegation{ID: trust.NewID(), Key: dk.Public(), Kind: kind, User: user, Tags: tags, MaxUses: 1, NodeTTL: time.Hour, NotBefore: now, NotAfter: now.Add(time.Hour)}
 	id := trust.NodeID(nk.Public())
 	n := &trust.Node{ID: id, Name: name, Kind: kind, User: user, Tags: tags, SignKey: nk.Public(), WGKey: b64.EncodeToString(trust.NewKey().Seed()), Recipient: aid.Recipient().String(),
-		IP4: trust.PickIP4(id, 0), IP6: trust.NodeIP6(x.l.Net, id), Delegation: d.ID, NotBefore: now, NotAfter: now.Add(time.Hour)}
+		IP4: trust.OldAddrs.Pick(id, 0), IP6: trust.NodeIP6(x.l.Net, id), Delegation: d.ID, NotBefore: now, NotAfter: now.Add(time.Hour)}
 	if kind == "human" {
 		n.ApproveKey = ak.Public()
 	}
-	for i := 1; policy.VIPRange4.Contains(n.IP4); i++ {
-		n.IP4 = trust.PickIP4(id, i)
+	for i := 1; trust.OldAddrs.VIPs.Contains(n.IP4); i++ {
+		n.IP4 = trust.OldAddrs.Pick(id, i)
 	}
 	x.put(trust.KDelegation, d, x.admin)
 	x.put(trust.KNode, n, dk, nk)
@@ -90,7 +90,7 @@ func newLab(t *testing.T) *lab {
 	d := &policy.Doc{Epoch: 1, Cedar: `permit(principal, action, resource) when { context.approved };`, Groups: map[string][]string{"leads": {"bob@x.test"}},
 		Auditors: []policy.Auditor{{User: "a"}}, Phones: []policy.Phone{{Host: host, Gateway: "tag:gw"}}, SecurityKeys: []policy.SecurityKey{key("bob@x.test"), key("carol@x.test")},
 		Resources: []*policy.Resource{{Name: "api", Type: "http", Gateway: "tag:gw", Upstream: "http://a:1", TLS: policy.TLS{Mode: "off"}, Approval: policy.Approval{By: []string{"group:leads"}}}}}
-	d.AssignVIPs(nil, func(s string) netip.Addr { return trust.VIP6(x.l.Net, s) })
+	d.AssignVIPs(nil, trust.OldAddrs.VIPs, func(s string) netip.Addr { return trust.VIP6(x.l.Net, s) })
 	x.put(trust.KPolicy, d, x.admin)
 	x.alice, x.key, _ = x.node("human", "alice", "alice@x.test", nil)
 	x.node("human", "bob", "bob@x.test", nil)

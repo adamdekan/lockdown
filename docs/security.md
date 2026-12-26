@@ -45,11 +45,21 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 - **Approving an exact call** isn't possible when the call is longer than the approver can be shown (16 KB).
   Blanks are shortened and named, and so are headers that change the meaning.
 - **MCP servers** are reachable only at the address in the policy. Name the full path in `upstream`.
-- **Storage.** Recordings end a session at 4 GiB and are kept until you delete them. Watch the disk of
+- **Storage.** Recordings end a session at 4 GiB and are kept until the policy's `recordings` says they may go. Watch the disk of
   the database and set `max_session`. People's devices and agents may store 64 KiB/s each.
 - **Removed admins** can still revoke, but nothing else. That is on purpose: revoking must always work.
 - **Single sign-on** trusts the identity provider for the address. If it lets people enter an address that
   it doesn't check, and doesn't send `email_verified`, name another claim in the policy.
+- **Groups from the identity provider** are as good as its admins: whoever can change a mapped group there can
+  give access. Keep the groups that approve or administer in the policy, if that is not what you want.
+  - They count at gateways and for approvals. Rules for direct connections between two devices see only the groups
+    written in the policy, because devices don't check each other's logins.
+  - Without SCIM a removed group lasts until the login is older than `groups_age`.
+  - Entra ID leaves the groups out of the login when a person has too many. Let it send only the groups assigned to
+    the application. Until then that person gets none of them.
+- **The SCIM service** can only take away. Whoever steals its token, or the whole machine, can lock people
+  out, at most 10 an hour with the token alone, and can give nobody access. Revocations can't be undone,
+  the people need a new invitation. Give this machine no other tag.
 - **Keys are files**, locked with a passphrase. There is no TPM or HSM support. Protect the disk.
 - **Security keys** confirm approvals and tasks only. Admin and auditor keys don't use them yet.
   - A security key has no screen. Malware on the laptop can show you one request and have you
@@ -115,6 +125,18 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   - A policy that uses something new can't be published while a gateway or router is too old for it. The
     message names them. This matters most for version 0.1.1 and older: they would keep enforcing the
     policy before. The check runs in the admin's program, so publish with an up-to-date one.
+  - A network made with 0.1.2 or newer uses another address range, and older versions can't join it. A
+    network that exists keeps its range and is updated in place.
+- **Load and floods.** The control server checks who sends a request before it reads the content, so requests
+  without a valid signature take no memory and can't keep members out.
+  - Versions up to 0.1.1 don't send what that needs. Their uploads share 32 MB until the signature is
+    checked, 8 MB for one source network. During a flood such uploads may have to wait, but everything else
+    works. This ends when all devices are updated.
+  - One member can hold 32 MB on a control server and 32 MB on a gateway with requests in progress.
+  - Every listener closes connections that nobody uses, the local ones after a minute. Open sessions stay.
+  - Many plain TCP or TLS connections from many addresses still cost memory and file handles, like on any
+    server. Limit new connections for each address in the firewall in front of public control servers and
+    relays, and run at least two control servers.
 - **Backup and restore.** A backup is encrypted to the auditors in the policy, or to keys you name. It holds
   the private TLS key of the servers, so guard the auditor key like it. When you restore, every statement
   and the whole log are verified first, and a database in use is never overwritten.
@@ -123,6 +145,14 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   - Gateways keep sent recordings for four days, at most 1 GB, still encrypted, and about 32 MB of sent log.
     So back up daily. If more than that is lost, `audit verify` names the missing events.
   - One-time approvals from before the restore count as used, because nobody knows which ones were.
+- **Deleting recordings.** The gateway that made a recording deletes it when the time in the policy is over,
+  or another gateway with the same tag once that one is gone. It goes by the signed end of the session. The server checks
+  that again, and also when it received the recording, so a captured gateway can't remove its traces early.
+  - Whoever controls the database can still destroy recordings there. `audit verify` shows that. To prevent it,
+    use S3 storage with object lock in compliance mode.
+  - The lock lasts for the shortest time in the policy when a part is stored. A shorter time later doesn't
+    lift it, and a longer time or a hold is enforced by the servers alone.
+  - Backups keep recordings until you delete the backup. Log events are never deleted.
 - **Online and last seen** come from the control servers and are not signed. Screens show
   them, no decision depends on them.
 - **First contact** is pinned through the join token. Send tokens over a channel
@@ -133,7 +163,8 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 ## Status of assurance
 
 Tested by its own unit and end-to-end tests, and scanned with govulncheck. In December 2026
-Claude, which also wrote the code, audited it and fixed what it found. That isn't independent. **Not**
+Claude, which also wrote the code, audited it and fixed what it found. That isn't independent. A
+security test of a running 0.1.1 found two weaknesses in availability, fixed in 0.1.2. **Not**
 done: independent review, penetration test, formal analysis of the protocol,
 long-term operation, load tests with many real nodes. Don't call it certified,
 and don't put it in front of critical systems before an outside review.

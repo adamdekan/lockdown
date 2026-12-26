@@ -80,6 +80,7 @@ func cmdInit(ctx context.Context, args []string) error {
 	name := f.String("name", "", "network name, also its DNS zone NAME.internal")
 	admin := f.String("admin", "", "email address of the first admin")
 	u := f.String("url", "", "public URL of the control server, https://HOST:PORT")
+	ipRange := f.String("range", trust.DefaultRange, "IPv4 addresses of devices, a /8 to /20 that nothing else in your networks uses. It can't be changed later. Tailscale occupies 100.64.0.0/10")
 	stunPort := f.String("stun-port", "3478", "UDP port for STUN on the same host")
 	passFile := f.String("passphrase-file", "", "file with the admin passphrase")
 	if err := f.parse(args); err != nil {
@@ -100,7 +101,10 @@ func cmdInit(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	g, err := trust.Sign("", trust.KGenesis, trust.Authority{Name: *name, Threshold: 1, Created: time.Now().UTC(), Nonce: trust.NewID(),
+	if _, err := trust.ParseRange(*ipRange); err != nil {
+		return err
+	}
+	g, err := trust.Sign("", trust.KGenesis, trust.Authority{Name: *name, Threshold: 1, Created: time.Now().UTC(), Nonce: trust.NewID(), Range4: *ipRange,
 		Admins: []trust.Admin{{Name: *admin, Key: k.Public(), Recipient: a.Recipient().String()}}})
 	if err != nil {
 		return err
@@ -456,7 +460,7 @@ func (a *adminCtx) applyPolicy(ctx context.Context, d *policy.Doc, force bool) (
 		}
 	}
 	d.Created = time.Now().UTC()
-	if err := d.AssignVIPs(a.st.Policy, func(s string) netip.Addr { return trust.VIP6(a.st.Net, s) }); err != nil {
+	if err := d.AssignVIPs(a.st.Policy, a.st.Addrs().VIPs, func(s string) netip.Addr { return trust.VIP6(a.st.Net, s) }); err != nil {
 		return 0, err
 	}
 	return a.st.Authority.Threshold - 1, a.put(ctx, trust.KPolicy, d)
@@ -477,8 +481,8 @@ func (a *adminCtx) revoke(ctx context.Context, kind, target, reason string) erro
 		if a.st.Nodes[target] == nil {
 			return errors.New("no such node")
 		}
-	} else if !slices.Contains([]string{"user", "agent", "delegation", "task"}, kind) || target == "" {
-		return errors.New("usage: lockdown admin revoke node|user|agent|delegation|task NAME")
+	} else if !slices.Contains([]string{"user", "agent", "delegation", "task", "login"}, kind) || target == "" {
+		return errors.New("usage: lockdown admin revoke node|user|agent|delegation|task|login NAME")
 	}
 	if err := a.st.Revocable(kind, target, ""); err != nil {
 		return err

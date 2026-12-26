@@ -60,6 +60,7 @@ Installers for Linux, Windows and macOS, and an icon that needs no terminal: [pa
 | Cut an agent off | `lockdown kill agent triage-bot` |
 | Connect an AI agent | MCP server over stdio: `lockdown mcp` |
 | Check the log, replay a session | `lockdown audit verify`, `lockdown replay SESSION` |
+| Hand the log to Splunk, Sentinel or another SIEM | `lockdown audit forward`, see [deploy/siem](deploy/siem/README.md) |
 | Rotate a credential | `lockdown secret rotate orders-admin` |
 | Back up all servers while they run | `lockdown backup --out FILE` |
 | Emergency, without any server | `lockdown admin breakglass NAME --backup FILE` |
@@ -70,7 +71,7 @@ built-in tests, see [deploy/policy.example.yaml](deploy/policy.example.yaml).
 ### Backup and restore
 
 Run this every night on one control server. It is one encrypted file with the signed statements, the
-log, the recordings and the identity of the servers. Only the auditors in the policy can open it.
+log, the recordings in the database and the identity of the servers. Only the auditors in the policy can open it.
 
 ```sh
 lockdown backup --dir server --out /backup/          # add --db-file FILE for PostgreSQL
@@ -88,6 +89,81 @@ Copy the directory to further servers on the same database, or use `--files-only
 again. Gateways and devices notice the restore and send back what is newer than the backup:
 revocations, policies, rotated passwords, log events and recordings. Then run `lockdown audit verify`.
 Practice this once before you rely on it.
+
+### Recordings: where and how long
+
+Recordings are kept forever until the policy says otherwise:
+
+```yaml
+recordings:
+  keep: 180d
+  by_resource: {orders-db: 365d}
+  hold: []        # session ids that must not be deleted, for example during an incident
+```
+
+When the time is over, the gateway signs a record into the log and has the recording deleted.
+Until then nobody can have it deleted, not even that gateway. `lockdown audit verify` names each recording
+that is missing without such a record.
+
+Recordings live in the database unless you give the control servers S3 storage. With object lock the
+storage itself refuses to delete them early, even for the owner of the bucket:
+
+```sh
+lockdown control --dir server --recordings-key FILE \
+  --recordings 's3://BUCKET/PREFIX?endpoint=https://HOST&region=REGION&lock=compliance'
+```
+
+Tested with the Versity S3 gateway, not yet with AWS itself.
+
+### Beside Tailscale or another VPN
+
+Lockdown can run on the same computers. A new network takes its IPv4 addresses from 198.18.0.0/15, which
+other VPNs don't use. Name another range when you create the network, it can't be changed later:
+
+```sh
+lockdown init --range 10.200.0.0/16 ...
+```
+
+Networks made with 0.1.1 or older use 100.64.0.0/10, the range of Tailscale. On Linux, Tailscale then drops the
+answers of Lockdown. Create a new network to run both.
+Names are answered at the address in the range that ends in .53, by default 198.18.0.53. Send the
+zone `NAME.internal` there and leave the rest to the resolver you have.
+
+### Groups and leavers from your identity provider
+
+People sign in with OIDC. Map the provider's groups to yours, and name the service that may report leavers:
+
+```yaml
+directory: ["tag:directory"]
+oidc:
+  issuer: https://login.example.com/TENANT/v2.0
+  client_id: CLIENT
+  max_age: 8h
+  groups: {sre: [ID-OF-A-GROUP], leads: [ID-OF-ANOTHER]}   # what the login's "groups" claim says
+```
+
+Gateways check the signed login themselves, so a captured control server can't put anybody into a group.
+A login proves groups for `groups_age`, or `max_age` if that is missing.
+
+So that nobody waits that long after leaving, let the provider push changes over SCIM to a small service:
+
+```sh
+lockdown admin invite --kind service --name scim --tags tag:directory
+lockdown up --userspace --token-file FILE --scim-listen :8443 --scim-cert CERT --scim-key KEY --scim-token SECRET-FILE
+```
+
+Enter `https://HOST:8443/scim/v2` and the token at the provider. What it does with the messages:
+
+| Message | Effect |
+|---|---|
+| Account disabled or deleted | All devices, agents and sessions of that person end at once. Coming back needs a new invitation |
+| Taken out of a mapped group | All logins of that person stop counting. A new one brings back the groups that are left |
+| Account or member added, account enabled again | Nothing. Access always needs an admin's signature or a fresh login |
+| More than 10 leavers within an hour | The rest is held back and reported in the log, `--scim-max-leavers` changes the limit |
+
+The provider decides how fast it reports. Entra ID sends changes about every 40 minutes, so in an
+emergency press Offboard in the interface or run `lockdown admin revoke user NAME`.
+Tested with Dex and with messages in the form Entra ID and Okta send, not yet with these products themselves.
 
 ### Approvals with a hardware key
 
@@ -154,7 +230,7 @@ More in [ui/README.md](ui/README.md).
 
 ```sh
 go test ./...                      # unit tests
-sudo python3 e2e/run.py            # the full proof, about eight minutes
+sudo python3 e2e/run.py            # the full proof, about eleven minutes
 e2e/quickstart_test.sh             # the quick start in Docker
 e2e/packages_test.sh               # the Linux packages in real systems
 ```
@@ -177,3 +253,9 @@ and `npm ci` in `ui`. `e2e/demo.py` fills a running lab with activity to look at
 verification, `internal/policy` Cedar, `internal/mesh` WireGuard, NAT traversal
 and packet filter, `internal/relay`, `internal/control`, `internal/store`,
 `ios` the iPhone app, `internal/phone` the page for approvals from a phone, `internal/gateway` SSH, PostgreSQL, MySQL, Kubernetes, RDP, VNC, HTTP, MCP and TCP brokers, `internal/audit`.
+
+## License
+
+[Apache License 2.0](LICENSE), copyright 2026 Adam Dekan. The program contains software of others under their
+own licenses, all listed in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). `lockdown licenses` prints both.
+After a change of dependencies run `python3 scripts/notices.py`.

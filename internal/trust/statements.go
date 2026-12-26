@@ -43,6 +43,7 @@ type Authority struct {
 	Admins    []Admin   `json:"admins"`
 	Created   time.Time `json:"created"`
 	Nonce     string    `json:"nonce,omitempty"`
+	Range4    string    `json:"range4,omitempty"` // only the first one counts, see Addrs
 }
 
 func (a *Authority) Keys() []string {
@@ -121,7 +122,7 @@ func (n *Node) HasTag(t string) bool {
 
 type Revocation struct {
 	ID     string    `json:"id"`
-	Kind   string    `json:"kind"`          // node delegation user agent task approval
+	Kind   string    `json:"kind"`          // node delegation user agent task approval login
 	Key    string    `json:"key,omitempty"` // the phone key that signs it
 	Target string    `json:"target"`
 	Reason string    `json:"reason"`

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/adamdekan/lockdown/internal/gateway"
 	"github.com/adamdekan/lockdown/internal/mesh"
+	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/node"
 	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/adamdekan/lockdown/internal/trust"
@@ -171,8 +173,31 @@ func fileRequest(ctx context.Context, l *node.Local, res, action, reason string,
 		ID string `json:"id"`
 	}
 	err := l.Call(ctx, "POST", "/sign/request", map[string]any{"resource": res, "action": action, "reason": reason, "window": window,
-		"summary": action + " as often as needed until the approval ends"}, &r)
+		"summary": action + " as often as needed until the approval ends", "readers": approvers(ctx, l, res)}, &r)
 	return r.ID, err
+}
+
+// approvers asks a gateway who else must be able to read a request. Who is in a
+// group of the identity provider is known to gateways, not to every device.
+func approvers(ctx context.Context, l *node.Local, res string) []string {
+	led, _, err := l.Ledger(ctx)
+	if err != nil {
+		return nil
+	}
+	st := led.State()
+	if !st.ProvidesApprovers(res) {
+		return nil
+	}
+	for _, g := range st.Gateways(st.Policy.Resource(res).Gateway) {
+		c, cancel := context.WithTimeout(ctx, 5*time.Second)
+		b, err := gatewayCall(c, l, st, g, "GET", "/v1/approvers?resource="+url.QueryEscape(res), "")
+		cancel()
+		var out []string
+		if err == nil && json.Unmarshal(b, &out) == nil {
+			return out
+		}
+	}
+	return nil // approvers named in the policy can still read it
 }
 
 func cmdRequest(ctx context.Context, args []string) error {
@@ -495,18 +520,25 @@ func startLogin(ctx context.Context, l *node.Local, port int) (string, func() (s
 	if err != nil {
 		return "", nil, err
 	}
+	scopes := []string{"openid", "email", "profile"}
+	var can struct {
+		Scopes []string `json:"scopes_supported"`
+	}
+	if len(o.Groups) > 0 && p.Claims(&can) == nil && slices.Contains(can.Scopes, "groups") {
+		scopes = append(scopes, "groups") // Entra ID has no such scope, there the app registration decides
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
 	if err != nil {
 		return "", nil, err
 	}
-	cfg := oauth2.Config{ClientID: o.ClientID, Endpoint: p.Endpoint(), Scopes: []string{"openid", "email", "profile"},
+	cfg := oauth2.Config{ClientID: o.ClientID, Endpoint: p.Endpoint(), Scopes: scopes,
 		RedirectURL: fmt.Sprintf("http://127.0.0.1:%d/callback", ln.Addr().(*net.TCPAddr).Port)}
 	b := make([]byte, 24)
 	rand.Read(b)
 	state, ver := base64.RawURLEncoding.EncodeToString(b), oauth2.GenerateVerifier()
 	u := cfg.AuthCodeURL(state, oidc.Nonce(trust.SSONonce(st.Net, self.SignKey)), oauth2.S256ChallengeOption(ver), oauth2.SetAuthURLParam("prompt", "login"))
 	done := make(chan error, 1)
-	s := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := netx.LocalServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/callback" || r.URL.Query().Get("state") != state {
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 			return
@@ -534,7 +566,7 @@ func startLogin(ctx context.Context, l *node.Local, port int) (string, func() (s
 		case done <- err:
 		default:
 		}
-	})}
+	}))
 	go s.Serve(ln)
 	return u, func() (string, error) {
 		defer s.Close()

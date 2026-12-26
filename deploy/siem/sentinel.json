@@ -1,0 +1,589 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "workspace": {
+      "type": "string",
+      "metadata": {
+        "description": "Log Analytics workspace that Sentinel uses"
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]"
+    },
+    "retentionInDays": {
+      "type": "int",
+      "defaultValue": 180,
+      "metadata": {
+        "description": "The EU AI Act asks deployers of high-risk systems for at least six months"
+      }
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/tables",
+      "apiVersion": "2022-10-01",
+      "name": "[concat(parameters('workspace'), '/Lockdown_CL')]",
+      "properties": {
+        "totalRetentionInDays": "[parameters('retentionInDays')]",
+        "schema": {
+          "name": "Lockdown_CL",
+          "columns": [
+            {
+              "name": "TimeGenerated",
+              "type": "datetime"
+            },
+            {
+              "name": "EventId",
+              "type": "string"
+            },
+            {
+              "name": "Gateway",
+              "type": "string"
+            },
+            {
+              "name": "Seq",
+              "type": "long"
+            },
+            {
+              "name": "EventType",
+              "type": "string"
+            },
+            {
+              "name": "Outcome",
+              "type": "string"
+            },
+            {
+              "name": "Principal",
+              "type": "string"
+            },
+            {
+              "name": "AccountableUser",
+              "type": "string"
+            },
+            {
+              "name": "Device",
+              "type": "string"
+            },
+            {
+              "name": "Resource",
+              "type": "string"
+            },
+            {
+              "name": "Action",
+              "type": "string"
+            },
+            {
+              "name": "SessionId",
+              "type": "string"
+            },
+            {
+              "name": "TaskId",
+              "type": "string"
+            },
+            {
+              "name": "Purpose",
+              "type": "string"
+            },
+            {
+              "name": "Policies",
+              "type": "dynamic"
+            },
+            {
+              "name": "Detail",
+              "type": "dynamic"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Insights/dataCollectionRules",
+      "apiVersion": "2023-03-11",
+      "name": "lockdown",
+      "location": "[parameters('location')]",
+      "kind": "Direct",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "streamDeclarations": {
+          "Custom-Lockdown_CL": {
+            "columns": [
+              {
+                "name": "TimeGenerated",
+                "type": "datetime"
+              },
+              {
+                "name": "EventId",
+                "type": "string"
+              },
+              {
+                "name": "Gateway",
+                "type": "string"
+              },
+              {
+                "name": "Seq",
+                "type": "long"
+              },
+              {
+                "name": "EventType",
+                "type": "string"
+              },
+              {
+                "name": "Outcome",
+                "type": "string"
+              },
+              {
+                "name": "Principal",
+                "type": "string"
+              },
+              {
+                "name": "AccountableUser",
+                "type": "string"
+              },
+              {
+                "name": "Device",
+                "type": "string"
+              },
+              {
+                "name": "Resource",
+                "type": "string"
+              },
+              {
+                "name": "Action",
+                "type": "string"
+              },
+              {
+                "name": "SessionId",
+                "type": "string"
+              },
+              {
+                "name": "TaskId",
+                "type": "string"
+              },
+              {
+                "name": "Purpose",
+                "type": "string"
+              },
+              {
+                "name": "Policies",
+                "type": "dynamic"
+              },
+              {
+                "name": "Detail",
+                "type": "dynamic"
+              }
+            ]
+          }
+        },
+        "destinations": {
+          "logAnalytics": [
+            {
+              "workspaceResourceId": "[resourceId('Microsoft.OperationalInsights/workspaces', parameters('workspace'))]",
+              "name": "workspace"
+            }
+          ]
+        },
+        "dataFlows": [
+          {
+            "streams": [
+              "Custom-Lockdown_CL"
+            ],
+            "destinations": [
+              "workspace"
+            ],
+            "transformKql": "source",
+            "outputStream": "Custom-Lockdown_CL"
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/8ed78abe-bd0b-57ed-a52f-a6cf1c4c1ca1')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: The signed log was changed or has a gap",
+        "description": "Somebody altered the control server's database, or events were lost in a disaster. Run lockdown audit verify.",
+        "severity": "High",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType == \"log.damaged\"\n| where ingestion_time() > ago(5m)\n| summarize arg_max(TimeGenerated, *) by EventId\n| project TimeGenerated, Gateway, Reason = tostring(Detail.reason)\n",
+        "queryFrequency": "PT5M",
+        "queryPeriod": "PT60M",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "DefenseEvasion"
+        ],
+        "techniques": [
+          "T1070"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Host",
+            "fieldMappings": [
+              {
+                "identifier": "HostName",
+                "columnName": "Gateway"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/1cf92a25-f18a-5e74-8d2a-529829805e12')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: An agent is refused on several resources",
+        "description": "The agent tries what its task doesn't cover. It may follow injected instructions. Stop it with lockdown kill agent NAME, then read its recording.",
+        "severity": "High",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType in (\"session.request\", \"http.request\", \"secret.reveal.request\") and Outcome == \"deny\" and Principal startswith \"agent:\"\n| summarize arg_max(TimeGenerated, *) by EventId\n| summarize Refused = count(), Resources = make_set(Resource, 20), Sponsor = take_any(AccountableUser), TimeGenerated = max(TimeGenerated) by Principal\n| where array_length(Resources) >= 3\n",
+        "queryFrequency": "PT15M",
+        "queryPeriod": "PT15M",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "Discovery",
+          "LateralMovement"
+        ],
+        "techniques": [
+          "T1046"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Account",
+            "fieldMappings": [
+              {
+                "identifier": "Name",
+                "columnName": "Principal"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/389970be-0b17-51be-a903-c7eb52b66ef6')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: Many refusals for one person or agent",
+        "description": "A misconfigured tool, a stolen device, or an attempt to find a way in. Ask the person first.",
+        "severity": "Medium",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType endswith \".request\" and Outcome == \"deny\"\n| summarize arg_max(TimeGenerated, *) by EventId\n| summarize Refused = count(), Resources = make_set(Resource, 20), User = take_any(AccountableUser), TimeGenerated = max(TimeGenerated) by Principal\n| where Refused >= 20\n",
+        "queryFrequency": "PT10M",
+        "queryPeriod": "PT10M",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "CredentialAccess"
+        ],
+        "techniques": [
+          "T1110"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Account",
+            "fieldMappings": [
+              {
+                "identifier": "Name",
+                "columnName": "Principal"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/f01b74ea-c503-5864-896d-1cac73c61464')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: A credential was shown in plain text",
+        "description": "Whoever saw it can use it without the gateway. Rotate it when the work is done with lockdown secret rotate NAME.",
+        "severity": "Medium",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType == \"secret.reveal.request\" and Outcome == \"allow\"\n| where ingestion_time() > ago(5m)\n| summarize arg_max(TimeGenerated, *) by EventId\n| project TimeGenerated, Principal, AccountableUser, Secret = Resource, Device\n",
+        "queryFrequency": "PT5M",
+        "queryPeriod": "PT60M",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "CredentialAccess"
+        ],
+        "techniques": [
+          "T1555"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Account",
+            "fieldMappings": [
+              {
+                "identifier": "Name",
+                "columnName": "Principal"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/bf894919-51e3-56f0-86be-5ac5be31e634')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: One person approves very many exact calls",
+        "description": "Tired approvers confirm without reading. Narrow the task or the resource instead.",
+        "severity": "Low",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType endswith \".request\" and Outcome == \"allow\" and isnotempty(tostring(Detail.approved_by))\n| summarize arg_max(TimeGenerated, *) by EventId\n| mv-expand Approver = split(tostring(Detail.approved_by), \",\") to typeof(string)\n| summarize Approved = dcount(tostring(Detail.request)), Agents = make_set(Principal, 20), TimeGenerated = max(TimeGenerated) by Approver\n| where Approved >= 30\n",
+        "queryFrequency": "PT60M",
+        "queryPeriod": "PT60M",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "PrivilegeEscalation"
+        ],
+        "techniques": [
+          "T1621"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Account",
+            "fieldMappings": [
+              {
+                "identifier": "Name",
+                "columnName": "Approver"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/d0569529-92b8-55dc-b870-e7aa4b6a4b4a')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: First access of a person or agent to a resource in 14 days",
+        "description": "Usually new work. Worth a look for databases and production hosts.",
+        "severity": "Informational",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType == \"session.start\"\n| summarize First = min(TimeGenerated), Sessions = dcount(SessionId) by Principal, Resource\n| where First > ago(1h)\n| project TimeGenerated = First, Principal, Resource, Sessions\n",
+        "queryFrequency": "PT60M",
+        "queryPeriod": "P14D",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "InitialAccess"
+        ],
+        "techniques": [
+          "T1078"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Account",
+            "fieldMappings": [
+              {
+                "identifier": "Name",
+                "columnName": "Principal"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/5b8b5f62-7d71-5fe5-b8ed-7dd87be478aa')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: A session ended because it could not be recorded",
+        "description": "The gateway fails closed. Its disk may be full, or somebody floods the recording to hide something.",
+        "severity": "Medium",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType == \"session.end\" and tostring(Detail.reason) startswith \"recording failed\"\n| where ingestion_time() > ago(5m)\n| summarize arg_max(TimeGenerated, *) by EventId\n| project TimeGenerated, Principal, Resource, Gateway, Reason = tostring(Detail.reason)\n",
+        "queryFrequency": "PT5M",
+        "queryPeriod": "PT60M",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "DefenseEvasion"
+        ],
+        "techniques": [
+          "T1562"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Account",
+            "fieldMappings": [
+              {
+                "identifier": "Name",
+                "columnName": "Principal"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/57cb3c9c-6c2c-573a-8ebd-0fc3808aad14')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: A gateway sends no events any more",
+        "description": "The gateway, its link to the control servers or the forwarder is down, or somebody holds events back. No other rule can fire for it meanwhile.",
+        "severity": "Medium",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType endswith \".request\" or EventType == \"session.end\"\n| summarize Last = max(TimeGenerated), Events = count() by Gateway\n| where Last < ago(4h) and Events > 20\n| project TimeGenerated = Last, Gateway, Events\n",
+        "queryFrequency": "PT60M",
+        "queryPeriod": "P1D",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "DefenseEvasion"
+        ],
+        "techniques": [
+          "T1562"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Host",
+            "fieldMappings": [
+              {
+                "identifier": "HostName",
+                "columnName": "Gateway"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2023-02-01",
+      "kind": "Scheduled",
+      "name": "[concat(parameters('workspace'), '/Microsoft.SecurityInsights/ed790d8a-ca58-544a-bcc3-3ec7c549768d')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspace'), 'Lockdown_CL')]"
+      ],
+      "properties": {
+        "displayName": "Lockdown: The identity provider reports very many leavers",
+        "description": "A wrong setting at the provider, a stolen SCIM token, or a real wave. The rest is held back. Check at the provider, then raise --scim-max-leavers or revoke the token.",
+        "severity": "High",
+        "enabled": true,
+        "query": "Lockdown_CL\n| where EventType == \"directory.user\" and Outcome == \"held\"\n| where ingestion_time() > ago(5m)\n| summarize arg_max(TimeGenerated, *) by EventId\n| project TimeGenerated, AccountableUser, Reason = tostring(Detail.reason)\n",
+        "queryFrequency": "PT5M",
+        "queryPeriod": "PT60M",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT5H",
+        "tactics": [
+          "Impact"
+        ],
+        "techniques": [
+          "T1531"
+        ],
+        "eventGroupingSettings": {
+          "aggregationKind": "AlertPerResult"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Account",
+            "fieldMappings": [
+              {
+                "identifier": "Name",
+                "columnName": "AccountableUser"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "outputs": {
+    "to": {
+      "type": "string",
+      "value": "[concat(reference(resourceId('Microsoft.Insights/dataCollectionRules', 'lockdown'), '2023-03-11').endpoints.logsIngestion, '/dataCollectionRules/', reference(resourceId('Microsoft.Insights/dataCollectionRules', 'lockdown'), '2023-03-11').immutableId, '/streams/Custom-Lockdown_CL?api-version=2023-01-01')]"
+    }
+  }
+}

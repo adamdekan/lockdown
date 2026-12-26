@@ -27,6 +27,7 @@ import (
 	"github.com/adamdekan/lockdown/internal/mesh"
 	"github.com/adamdekan/lockdown/internal/phone"
 	"github.com/adamdekan/lockdown/internal/relay"
+	"github.com/adamdekan/lockdown/internal/scim"
 	"github.com/adamdekan/lockdown/internal/trust"
 	"golang.org/x/crypto/ssh"
 )
@@ -66,6 +67,7 @@ type Identity struct {
 	Age     string      `json:"age"`
 	Host    []byte      `json:"host,omitempty"`
 	Node    *trust.Node `json:"node"`
+	Range4  string      `json:"range4,omitempty"` // of the network, from its first signed statement
 }
 
 func identityPath(dir string) string { return filepath.Join(dir, "node.key") }
@@ -115,18 +117,18 @@ func Enroll(ctx context.Context, dir string, tok *Token, name, passphrase string
 		return nil, err
 	}
 	now := time.Now()
-	id := &Identity{Net: tok.Net, Control: tok.Control, Sign: sk.Seed(), WG: wg.Bytes(), Age: ag.String()}
+	id := &Identity{Net: tok.Net, Control: tok.Control, Sign: sk.Seed(), WG: wg.Bytes(), Age: ag.String(), Range4: st.Addrs().Range.String()}
 	nid := trust.NodeID(sk.Public())
 	n := &trust.Node{ID: nid, Name: strings.ToLower(name), Kind: d.Kind, User: d.User, Tags: d.Tags, SignKey: sk.Public(),
 		WGKey: base64.RawURLEncoding.EncodeToString(wg.PublicKey().Bytes()), Recipient: ag.Recipient().String(),
 		IP6: trust.NodeIP6(tok.Net, nid), Delegation: d.ID, NotBefore: now, NotAfter: now.Add(d.NodeTTL)}
-	used := map[netip.Addr]bool{trust.DNSAddr: true}
+	used := map[netip.Addr]bool{}
 	for _, o := range st.Nodes {
 		used[o.IP4] = true
 	}
 	for salt := 0; ; salt++ {
-		n.IP4 = trust.PickIP4(nid, salt)
-		if !used[n.IP4] && !vip4(n.IP4) {
+		n.IP4 = st.Addrs().Pick(nid, salt)
+		if !used[n.IP4] && st.Addrs().ForNode(n.IP4) {
 			break
 		}
 	}
@@ -160,8 +162,6 @@ func Enroll(ctx context.Context, dir string, tok *Token, name, passphrase string
 	return id, trust.WriteFile(identityPath(dir), b)
 }
 
-func vip4(a netip.Addr) bool { b := a.As4(); return b[0] == 100 && b[1] == 127 }
-
 type Options struct {
 	Dir          string
 	Userspace    bool
@@ -176,6 +176,8 @@ type Options struct {
 	PhoneCert    string
 	PhoneKey     string
 	PhoneAPNs    string
+	SCIM         *scim.Server // services: take leavers from the identity provider
+	Metrics      string       // address for Prometheus
 	Log          *slog.Logger
 }
 
@@ -223,16 +225,20 @@ func Run(ctx context.Context, opt Options, id *Identity) error {
 	}
 	defer n.Audit.Close()
 
+	addrs, err := trust.ParseRange(id.Range4)
+	if err != nil {
+		return err
+	}
 	var st mesh.Stack
 	if opt.Userspace {
 		st, err = mesh.NewNetstack()
 	} else {
-		st, err = mesh.NewKernelStack(opt.Interface, trust.Prefix6(id.Net))
+		st, err = mesh.NewKernelStack(opt.Interface, addrs.Range, trust.Prefix6(id.Net))
 	}
 	if err != nil {
 		return fmt.Errorf("network interface: %w", err)
 	}
-	n.Mesh, err = mesh.New(ctx, mesh.Config{Self: id.Node, SignKey: n.Key, WGPriv: id.WG, Port: opt.Port, Stack: st,
+	n.Mesh, err = mesh.New(ctx, mesh.Config{Addrs: addrs, Self: id.Node, SignKey: n.Key, WGPriv: id.WG, Port: opt.Port, Stack: st,
 		DNSUpstreams: opt.DNSUpstreams, ExitNode: opt.ExitNode, AcceptRoutes: opt.AcceptRoutes, OnFlow: n.onFlow,
 		Publish: func(e *trust.Envelope) error {
 			c, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -335,10 +341,22 @@ func Run(ctx context.Context, opt Options, id *Identity) error {
 			}
 		}
 	}()
-	errc := make(chan error, 3)
+	errc := make(chan error, 4)
 	if n.GW != nil {
 		wg.Go(func() {
 			if err := n.GW.Run(ctx); err != nil {
+				errc <- err
+			}
+		})
+	}
+	if id.Node.Kind == "human" {
+		go (&gateway.ProvidedGroups{Ledger: n.Ledger, Log: opt.Log, Changed: n.Mesh.Kick}).Run(ctx)
+	}
+	if s := opt.SCIM; s != nil {
+		s.Self, s.Key, s.Ledger, s.Audit, s.Log, s.Dir = id.Node, n.Key, n.Ledger, func(ev audit.Event) error { return n.Audit.Append(&ev) }, opt.Log, opt.Dir
+		s.Put = func(ctx context.Context, e *trust.Envelope) error { _, err := n.Ctl.Put(ctx, e); return err }
+		wg.Go(func() {
+			if err := s.Run(ctx); err != nil {
 				errc <- err
 			}
 		})
@@ -357,6 +375,9 @@ func Run(ctx context.Context, opt Options, id *Identity) error {
 		if err := n.serveProxy(ctx); err != nil {
 			return err
 		}
+	}
+	if err := n.serveMetrics(ctx); err != nil {
+		return err
 	}
 	opt.Log.Info("node is up", "name", id.Node.Name, "kind", id.Node.Kind, "ip6", id.Node.IP6, "ip4", id.Node.IP4)
 	select {

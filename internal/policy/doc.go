@@ -70,6 +70,14 @@ type Doc struct {
 	// OfflineMax is how long gateways keep serving on cached state when no
 	// control server answers. It bounds how long a revocation can be delayed.
 	OfflineMax Duration `json:"offline_max" yaml:"offline_max"`
+	// Directory are tags of services that take messages about leavers from the
+	// identity provider (SCIM). They can take access away and never give any.
+	Directory []string `json:"directory,omitempty" yaml:"directory"`
+	// Recordings limits how long recordings are kept.
+	Recordings *Recordings `json:"recordings,omitempty" yaml:"recordings"`
+	// LogReaders are tags of services that may read the log, but no recordings.
+	// They forward it to a SIEM without the account of a person.
+	LogReaders []string `json:"log_readers,omitempty" yaml:"log_readers"`
 }
 
 type Relay struct {
@@ -80,10 +88,16 @@ type Relay struct {
 type OIDC struct {
 	Issuer   string   `json:"issuer" yaml:"issuer"`
 	ClientID string   `json:"client_id" yaml:"client_id"`
-	Claim    string   `json:"claim,omitempty" yaml:"claim"`                 // default "email"
-	MaxAge   Duration `json:"max_age" yaml:"max_age"`                       // how long a login counts as fresh
-	CA       string   `json:"ca,omitempty" yaml:"ca"`                       // PEM, for issuers with a private CA
-	Port     int      `json:"redirect_port,omitempty" yaml:"redirect_port"` // for providers that want one exact http://127.0.0.1:PORT/callback
+	Claim    string   `json:"claim,omitempty" yaml:"claim"` // default "email"
+	MaxAge   Duration `json:"max_age" yaml:"max_age"`       // how long a login counts as fresh
+	CA       string   `json:"ca,omitempty" yaml:"ca"`       // PEM, for issuers with a private CA
+	// Groups gives people a group of this policy because the provider lists them
+	// in one of its own: our group, then the names or ids there. A gateway takes
+	// that from the signed login itself. The lists under groups go on to work.
+	Groups      map[string][]string `json:"groups,omitempty" yaml:"groups"`
+	GroupsClaim string              `json:"groups_claim,omitempty" yaml:"groups_claim"`   // default "groups"
+	GroupsAge   Duration            `json:"groups_age,omitempty" yaml:"groups_age"`       // how long a login proves them, default max_age
+	Port        int                 `json:"redirect_port,omitempty" yaml:"redirect_port"` // for providers that want one exact http://127.0.0.1:PORT/callback
 }
 
 type DNS struct {
@@ -281,12 +295,9 @@ func ParseJSON(b []byte) (*Doc, error) {
 	return d, dec.Decode(d)
 }
 
-// VIPRange4 is reserved for brokered resources, node addresses never fall in it.
-var VIPRange4 = netip.MustParsePrefix("100.127.0.0/16")
-
 // AssignVIPs keeps addresses stable across epochs and never reuses one that
 // still belongs to another resource.
-func (d *Doc) AssignVIPs(prev *Doc, vip6 func(string) netip.Addr) error {
+func (d *Doc) AssignVIPs(prev *Doc, vips netip.Prefix, vip6 func(string) netip.Addr) error {
 	old := map[string]netip.Addr{}
 	used := map[netip.Addr]bool{}
 	if prev != nil {
@@ -295,7 +306,7 @@ func (d *Doc) AssignVIPs(prev *Doc, vip6 func(string) netip.Addr) error {
 			used[r.VIP4] = true
 		}
 	}
-	next := VIPRange4.Addr().Next()
+	next := vips.Addr().Next()
 	for _, r := range d.Resources {
 		r.VIP6 = vip6(r.Name)
 		if a, ok := old[r.Name]; ok {
@@ -305,7 +316,7 @@ func (d *Doc) AssignVIPs(prev *Doc, vip6 func(string) netip.Addr) error {
 		for used[next] {
 			next = next.Next()
 		}
-		if !VIPRange4.Contains(next) {
+		if !vips.Contains(next) {
 			return errors.New("out of resource addresses")
 		}
 		r.VIP4 = next
@@ -353,6 +364,16 @@ func (d *Doc) Normalize() error {
 	}
 	if d.OfflineMax < 0 || d.OIDC != nil && d.OIDC.MaxAge < 0 {
 		return errors.New("offline_max and max_age can't be negative")
+	}
+	if d.Recordings != nil {
+		if err := d.Recordings.check(); err != nil {
+			return err
+		}
+	}
+	for _, t := range slices.Concat(d.LogReaders, d.Directory) {
+		if !ValidTag(t) {
+			return fmt.Errorf("log_readers and directory: %q is not a tag", t)
+		}
 	}
 	if d.OfflineMax == 0 {
 		d.OfflineMax = Duration(24 * time.Hour)
@@ -546,6 +567,14 @@ func (d *Doc) Normalize() error {
 		if d.OIDC.Port < 0 || d.OIDC.Port > 65535 {
 			return errors.New("oidc: redirect_port is not a port")
 		}
+		if d.OIDC.GroupsAge < 0 {
+			return errors.New("oidc: groups_age can't be negative")
+		}
+		for g, ids := range d.OIDC.Groups {
+			if !ValidName(g) || len(ids) == 0 || slices.Contains(ids, "") {
+				return fmt.Errorf("oidc: group %q needs a good name and the groups of the provider", g)
+			}
+		}
 		if d.OIDC.Claim == "" {
 			d.OIDC.Claim = "email"
 		}
@@ -554,6 +583,26 @@ func (d *Doc) Normalize() error {
 		}
 	}
 	return nil
+}
+
+// ProvidedGroups turns the groups of the identity provider into ours.
+func (o *OIDC) ProvidedGroups(theirs []string) []string {
+	var out []string
+	for g, ids := range o.Groups {
+		if slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(theirs, id) }) {
+			out = append(out, g)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// GroupsFor is how long a login proves the groups of a person.
+func (o *OIDC) GroupsFor() time.Duration {
+	if o.GroupsAge > 0 {
+		return o.GroupsAge.D()
+	}
+	return o.MaxAge.D()
 }
 
 // InGroup reports whether user is matched by a "group:name" or user entry.

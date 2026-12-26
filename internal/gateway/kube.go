@@ -198,12 +198,9 @@ const (
 func kubeIdentity(st *trust.State, n *trust.Node) (user string, groups []string) {
 	p := st.Principal(n)
 	if p.Kind == "human" {
-		for g, us := range st.Policy.Groups {
-			if slices.ContainsFunc(us, func(u string) bool { return strings.EqualFold(u, p.User) }) {
-				groups = append(groups, "lockdown:"+g)
-			}
+		for _, g := range st.GroupsOf(p.User) {
+			groups = append(groups, "lockdown:"+g)
 		}
-		slices.Sort(groups)
 	} else {
 		groups = []string{"lockdown:" + p.Kind + "s"}
 	}
@@ -232,9 +229,10 @@ func (g *Gateway) kubeHandler(name string) http.Handler {
 				return
 			}
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCall))
+		body, done, code, err := g.readBody(w, r, n.ID)
+		defer done()
 		if err != nil {
-			kubeRefuse(w, 413, "request bodies are limited to 2 MiB")
+			kubeRefuse(w, code, err.Error())
 			return
 		}
 		k, err := parseKube(r.Method, r.URL, body)
@@ -481,7 +479,14 @@ func (g *Gateway) kubeStream(w http.ResponseWriter, r *http.Request, a *Access, 
 // may act for the groups of this network and nothing else.
 func KubeSetup(d *policy.Doc) string {
 	groups := []string{"lockdown:agents", "lockdown:services"}
-	for g := range d.Groups {
+	named := maps.Clone(d.Groups)
+	if d.OIDC != nil && named == nil {
+		named = map[string][]string{}
+	}
+	if d.OIDC != nil {
+		maps.Copy(named, d.OIDC.Groups)
+	}
+	for g := range named {
 		groups = append(groups, "lockdown:"+g)
 	}
 	slices.Sort(groups)

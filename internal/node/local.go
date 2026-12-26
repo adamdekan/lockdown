@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/adamdekan/lockdown/internal/mesh"
+	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/trust"
 )
 
@@ -35,6 +36,7 @@ type StatusReply struct {
 	Dead     string `json:",omitempty"` // why this node is no longer in the network
 	Sessions int
 	Audit    int64
+	Groups   map[string][]string `json:",omitempty"` // see trust.Ledger.SetGroups
 }
 
 func (n *Node) serveLocal(ctx context.Context) error {
@@ -59,7 +61,7 @@ func (n *Node) serveLocal(ctx context.Context) error {
 	}
 	m.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		st := n.Ledger.State()
-		s := StatusReply{Net: n.ID.Net, Mesh: n.Mesh.Status(), Problems: st.Problems}
+		s := StatusReply{Net: n.ID.Net, Mesh: n.Mesh.Status(), Problems: st.Problems, Groups: st.Groups}
 		if st.Policy != nil {
 			s.Policy = st.Policy.Epoch
 		}
@@ -113,6 +115,7 @@ func (n *Node) serveLocal(ctx context.Context) error {
 			var q struct {
 				trust.Request
 				trust.RequestText
+				Readers []string `json:"readers"`
 			}
 			if err = json.Unmarshal(b, &q); err == nil {
 				q.Request.ID, q.Request.Node, q.Request.Via, q.Request.Op, q.Request.Created = trust.NewID(), n.ID.Node.ID, "", "", time.Now()
@@ -120,7 +123,7 @@ func (n *Node) serveLocal(ctx context.Context) error {
 				if st.Policy == nil {
 					err = errors.New("no policy yet")
 				} else {
-					err = st.SealRequest(&q.Request, q.RequestText)
+					err = st.SealRequest(&q.Request, q.RequestText, q.Readers...)
 				}
 				v = q.Request
 			}
@@ -160,7 +163,7 @@ func (n *Node) serveLocal(ctx context.Context) error {
 	})
 	m.HandleFunc("GET /control/", func(w http.ResponseWriter, r *http.Request) { // audit and recordings
 		uri := strings.TrimPrefix(r.URL.RequestURI(), "/control")
-		if !strings.HasPrefix(uri, "/v1/audit") && !strings.HasPrefix(uri, "/v1/rec/") {
+		if !strings.HasPrefix(uri, "/v1/audit") && !strings.HasPrefix(uri, "/v1/rec/") && !strings.HasPrefix(uri, "/v1/rec?") {
 			reply(w, nil, errors.New("not allowed"))
 			return
 		}
@@ -172,7 +175,9 @@ func (n *Node) serveLocal(ctx context.Context) error {
 		w.Write(b)
 	})
 	m.HandleFunc("GET /dial", func(w http.ResponseWriter, r *http.Request) {
-		c, err := n.Mesh.Dial(r.Context(), "tcp", r.URL.Query().Get("addr"))
+		ctx, cancel := context.WithTimeout(r.Context(), dialTime)
+		c, err := n.Mesh.Dial(ctx, "tcp", r.URL.Query().Get("addr"))
+		cancel()
 		if err != nil {
 			reply(w, nil, err)
 			return
@@ -186,7 +191,7 @@ func (n *Node) serveLocal(ctx context.Context) error {
 		io.WriteString(lc, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
 		Pipe(lc, c)
 	})
-	s := &http.Server{Handler: m}
+	s := netx.LocalServer(m)
 	context.AfterFunc(ctx, func() { s.Close(); os.Remove(p) })
 	go s.Serve(ln)
 	return nil
@@ -224,7 +229,7 @@ func NewLocal(dir string) *Local {
 	return &Local{Dir: dir, hc: &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", SocketPath(dir))
-	}}}}
+	}, IdleConnTimeout: 30 * time.Second}}}
 }
 
 func (l *Local) Raw(ctx context.Context, method, uri string, body []byte) ([]byte, error) {
@@ -281,6 +286,7 @@ func (l *Local) Ledger(ctx context.Context) (*trust.Ledger, *trust.Node, error) 
 	for _, it := range items {
 		led.Put(it)
 	}
+	led.SetGroups(s.Groups)
 	return led, &self, nil
 }
 

@@ -55,7 +55,7 @@ func Usable(s Stack, ips ...netip.Addr) []netip.Addr {
 // inMesh reports whether a record points into the mesh. Only signed statements
 // may name such an address. Otherwise any web page could give its own name to a
 // machine in here and talk to it through the visitor's browser.
-func inMesh(net string, r dns.RR) bool {
+func inMesh(range4 netip.Prefix, net string, r dns.RR) bool {
 	var ip netip.Addr
 	switch x := r.(type) {
 	case *dns.A:
@@ -64,7 +64,7 @@ func inMesh(net string, r dns.RR) bool {
 		ip, _ = netip.AddrFromSlice(x.AAAA)
 	}
 	ip = ip.Unmap()
-	return ip.IsValid() && (trust.Range4.Contains(ip) || trust.Prefix6(net).Contains(ip))
+	return ip.IsValid() && (range4.Contains(ip) || trust.Prefix6(net).Contains(ip))
 }
 
 func (e *Engine) serveDNS(w dns.ResponseWriter, q *dns.Msg) {
@@ -117,7 +117,7 @@ func (e *Engine) serveDNS(w dns.ResponseWriter, q *dns.Msg) {
 			u = net.JoinHostPort(u, "53")
 		}
 		if r, _, err := c.Exchange(q, u); err == nil {
-			r.Answer = slices.DeleteFunc(r.Answer, func(x dns.RR) bool { return inMesh(st.Net, x) })
+			r.Answer = slices.DeleteFunc(r.Answer, func(x dns.RR) bool { return inMesh(e.cfg.Addrs.Range, st.Net, x) })
 			w.WriteMsg(r)
 			return
 		}

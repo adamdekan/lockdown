@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/trust"
 )
 
@@ -35,19 +36,36 @@ func (n *Node) serveProxy(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ServeProxy(ctx, ln, string(b), n.Mesh.Dial)
+	return nil
+}
+
+// dialTime is how long a target may take to answer.
+const dialTime = 20 * time.Second
+
+// Dialer opens the connections that a proxy is asked for.
+type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// ServeProxy speaks SOCKS5 and HTTP on ln until ctx ends. Without a password
+// whoever reaches ln may use it.
+func ServeProxy(ctx context.Context, ln net.Listener, pass string, dial Dialer) {
 	context.AfterFunc(ctx, func() { ln.Close() })
-	pass := string(b)
-	hs := &http.Server{ReadHeaderTimeout: 10 * time.Second}
-	tr := &http.Transport{DialContext: n.Mesh.Dial, DisableCompression: true}
-	hs.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	limited := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, dialTime)
+		defer cancel()
+		return dial(ctx, network, addr)
+	}
+	tr := &http.Transport{DialContext: limited, DisableCompression: true, IdleConnTimeout: time.Minute}
+	hs := netx.LocalServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := parseBasic(r.Header.Get("Proxy-Authorization"))
-		if !ok || u != "lockdown" || subtle.ConstantTimeCompare([]byte(p), []byte(pass)) != 1 {
+		if pass != "" && (!ok || u != "lockdown" || subtle.ConstantTimeCompare([]byte(p), []byte(pass)) != 1) {
+			w.Header().Set("Connection", "close")
 			w.Header().Set("Proxy-Authenticate", `Basic realm="lockdown"`)
 			http.Error(w, "proxy password required", http.StatusProxyAuthRequired)
 			return
 		}
 		if r.Method == http.MethodConnect {
-			c, err := n.Mesh.Dial(r.Context(), "tcp", r.Host)
+			c, err := limited(r.Context(), "tcp", r.Host)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadGateway)
 				return
@@ -80,7 +98,7 @@ func (n *Node) serveProxy(ctx context.Context) error {
 		}
 		w.WriteHeader(res.StatusCode)
 		io.Copy(w, res.Body)
-	})
+	}))
 	cl := &chanListener{ch: make(chan net.Conn), done: ctx.Done(), addr: ln.Addr()}
 	go hs.Serve(cl)
 	go func() {
@@ -99,7 +117,7 @@ func (n *Node) serveProxy(ctx context.Context) error {
 				}
 				bc := &bufConn{c, br}
 				if h[0] == 5 {
-					n.socks(ctx, bc, pass)
+					socks(ctx, bc, pass, limited)
 					return
 				}
 				c.SetReadDeadline(time.Time{})
@@ -111,7 +129,6 @@ func (n *Node) serveProxy(ctx context.Context) error {
 			}()
 		}
 	}()
-	return nil
 }
 
 func parseBasic(h string) (u, p string, ok bool) {
@@ -123,23 +140,27 @@ func parseBasic(h string) (u, p string, ok bool) {
 	return strings.Cut(string(b), ":")
 }
 
-func (n *Node) socks(ctx context.Context, c *bufConn, pass string) {
+func socks(ctx context.Context, c *bufConn, pass string, dial Dialer) {
 	defer c.Close()
 	b := make([]byte, 512)
 	rd := func(k int) bool { _, err := io.ReadFull(c, b[:k]); return err == nil }
 	if !rd(2) || !rd(int(b[1])) {
 		return
 	}
-	c.Write([]byte{5, 2}) // password required
-	if !rd(2) || !rd(int(b[1])) || !rd(1) {
-		return
+	if pass == "" {
+		c.Write([]byte{5, 0})
+	} else {
+		c.Write([]byte{5, 2}) // password required
+		if !rd(2) || !rd(int(b[1])) || !rd(1) {
+			return
+		}
+		k := int(b[0])
+		if !rd(k) || subtle.ConstantTimeCompare(b[:k], []byte(pass)) != 1 {
+			c.Write([]byte{1, 1})
+			return
+		}
+		c.Write([]byte{1, 0})
 	}
-	k := int(b[0])
-	if !rd(k) || subtle.ConstantTimeCompare(b[:k], []byte(pass)) != 1 {
-		c.Write([]byte{1, 1})
-		return
-	}
-	c.Write([]byte{1, 0})
 	if !rd(4) || b[1] != 1 {
 		c.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
@@ -171,9 +192,7 @@ func (n *Node) socks(ctx context.Context, c *bufConn, pass string) {
 	if !rd(2) {
 		return
 	}
-	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	up, err := n.Mesh.Dial(dctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(b)))))
-	cancel()
+	up, err := dial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(b)))))
 	if err != nil {
 		c.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0})
 		return

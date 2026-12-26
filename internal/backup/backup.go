@@ -53,6 +53,7 @@ type Report struct {
 	Events     int
 	Recordings int
 	Matched    int      // recordings that match their signed hash
+	Elsewhere  int      // recordings in a bucket, which has to be kept safe on its own
 	Unfinished int      // recordings of sessions that were still running or being stored
 	Problems   []string // what does not verify
 }
@@ -120,6 +121,7 @@ type Reader struct {
 
 	dec    *json.Decoder
 	rows   int64
+	listed int
 	led    *trust.Ledger
 	st     *trust.State
 	log    chain
@@ -186,6 +188,7 @@ func (b *Reader) Next() (store.Row, error) {
 		}
 		b.endRecording()
 		b.state()
+		b.Elsewhere = max(b.listed-b.Recordings, 0)
 		b.closed = true
 		return store.Row{}, nil
 	}
@@ -204,6 +207,10 @@ func (b *Reader) Next() (store.Row, error) {
 		}
 	case "audit":
 		b.event(r)
+	case "recordings":
+		if r.Who == "0" {
+			b.listed++
+		}
 	case "chunks":
 		b.chunk(r)
 	}
@@ -330,6 +337,9 @@ func (r *Report) String() string {
 		r.Net, r.Created.Format(time.RFC3339), r.Statements, r.Policy, r.Nodes, r.Events, r.Recordings, r.Matched)
 	if r.Unfinished > 0 {
 		fmt.Fprintf(&s, ", %d not finished at that time", r.Unfinished)
+	}
+	if r.Elsewhere > 0 {
+		fmt.Fprintf(&s, "\n%d recordings are in the bucket and not in this backup", r.Elsewhere)
 	}
 	for _, p := range r.Problems {
 		s.WriteString("\nPROBLEM: " + p)

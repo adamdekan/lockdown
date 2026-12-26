@@ -45,6 +45,18 @@ type Store struct {
 	ID string
 	// Restored is when the content came back from a backup, zero if never.
 	Restored time.Time
+
+	// Blobs takes new recordings instead of the database, if set.
+	Blobs Blobs
+}
+
+// Blobs is a place for large data, such as a bucket.
+type Blobs interface {
+	// Put stores data once. A second, different one is ErrConflict. The place
+	// itself refuses to delete it before keep, if it can.
+	Put(ctx context.Context, id string, n int64, data []byte, keep time.Time) error
+	Get(ctx context.Context, id string, n int64) ([]byte, error) // nil if there is none
+	Delete(ctx context.Context, id string) error                 // all of a recording
 }
 
 const ddl = `
@@ -55,6 +67,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS items_rev ON items (rev);
 CREATE TABLE IF NOT EXISTS claims (key TEXT PRIMARY KEY, holder TEXT NOT NULL, until BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (emitter TEXT NOT NULL, seq BIGINT NOT NULL, at BIGINT NOT NULL, data BYTEA NOT NULL, PRIMARY KEY (emitter, seq));
 CREATE TABLE IF NOT EXISTS ident (one INTEGER PRIMARY KEY, id TEXT NOT NULL, restored BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS recordings (id TEXT PRIMARY KEY, n BIGINT NOT NULL, at BIGINT NOT NULL, gone BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS chunks (id TEXT NOT NULL, n BIGINT NOT NULL, data BYTEA NOT NULL, PRIMARY KEY (id, n));
 `
 
@@ -106,7 +119,10 @@ func (s *Store) identify(ctx context.Context) error {
 	if s.Restored = (time.Time{}); at > 0 {
 		s.Restored = time.UnixMilli(at)
 	}
-	return nil
+	// Versions before 0.1.2 had no list of recordings.
+	_, err := s.db.ExecContext(ctx, s.q(`INSERT INTO recordings (id, n, at, gone) SELECT id, MAX(n) + 1, $1, 0 FROM chunks
+		WHERE NOT EXISTS (SELECT 1 FROM recordings) GROUP BY id ON CONFLICT DO NOTHING`), time.Now().UnixMilli())
+	return err
 }
 
 func (s *Store) Close() error { s.stop(); return s.db.Close() }
@@ -300,28 +316,113 @@ func (s *Store) AuditHead(ctx context.Context, emitter string) (n int64, err err
 	return n, s.db.QueryRowContext(ctx, s.q("SELECT COALESCE(MAX(seq), 0) FROM audit WHERE emitter = $1"), emitter).Scan(&n)
 }
 
-func (s *Store) PutChunk(ctx context.Context, id string, n int64, data []byte) error {
-	res, err := s.db.ExecContext(ctx, s.q("INSERT INTO chunks (id, n, data) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"), id, n, data)
-	if err != nil {
+// Recording is a line in the list of recordings.
+type Recording struct {
+	ID     string    `json:"id"`
+	Chunks int64     `json:"chunks"`
+	Stored time.Time `json:"stored"` // when the newest chunk came in
+	Gone   time.Time `json:"gone"`   // when it was deleted, zero if it wasn't
+}
+
+// PutChunk stores a part of a recording. What was deleted stays deleted.
+func (s *Store) PutChunk(ctx context.Context, id string, n int64, data []byte, keep time.Time) error {
+	if r, err := s.Recording(ctx, id); err != nil || r != nil && !r.Gone.IsZero() {
 		return err
 	}
-	if c, _ := res.RowsAffected(); c == 0 {
-		old, err := s.Chunk(ctx, id, n)
+	if s.Blobs != nil {
+		if err := s.Blobs.Put(ctx, id, n, data, keep); err != nil {
+			return err
+		}
+	} else {
+		res, err := s.db.ExecContext(ctx, s.q("INSERT INTO chunks (id, n, data) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"), id, n, data)
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(old, data) {
-			return ErrConflict
+		if c, _ := res.RowsAffected(); c == 0 {
+			old, err := s.Chunk(ctx, id, n)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(old, data) {
+				return ErrConflict
+			}
 		}
 	}
-	return nil
+	_, err := s.db.ExecContext(ctx, s.q(`INSERT INTO recordings (id, n, at, gone) VALUES ($1, $2, $3, 0)
+		ON CONFLICT (id) DO UPDATE SET n = excluded.n, at = excluded.at WHERE recordings.n < excluded.n`), id, n+1, time.Now().UnixMilli())
+	return err
 }
 
+// Chunk returns nil when there is no such part.
 func (s *Store) Chunk(ctx context.Context, id string, n int64) ([]byte, error) {
 	var b []byte
 	err := s.db.QueryRowContext(ctx, s.q("SELECT data FROM chunks WHERE id = $1 AND n = $2"), id, n).Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {
+		if s.Blobs != nil {
+			return s.Blobs.Get(ctx, id, n)
+		}
 		return nil, nil
 	}
 	return b, err
+}
+
+// Recording returns nil when nothing was ever stored under this id.
+func (s *Store) Recording(ctx context.Context, id string) (*Recording, error) {
+	r, err := scanRecording(s.db.QueryRowContext(ctx, s.q("SELECT id, n, at, gone FROM recordings WHERE id = $1"), id).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
+}
+
+func scanRecording(scan func(...any) error) (*Recording, error) {
+	r := &Recording{}
+	var at, gone int64
+	if err := scan(&r.ID, &r.Chunks, &at, &gone); err != nil {
+		return nil, err
+	}
+	r.Stored = time.UnixMilli(at)
+	if gone > 0 {
+		r.Gone = time.UnixMilli(gone)
+	}
+	return r, nil
+}
+
+// Recordings lists them by id, starting after one.
+func (s *Store) Recordings(ctx context.Context, after string, limit int) ([]*Recording, error) {
+	rows, err := s.db.QueryContext(ctx, s.q("SELECT id, n, at, gone FROM recordings WHERE id > $1 ORDER BY id LIMIT $2"), after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Recording{}
+	for rows.Next() {
+		r, err := scanRecording(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// DeleteRecording removes the content for good and keeps the line in the list.
+func (s *Store) DeleteRecording(ctx context.Context, id string) error {
+	if s.Blobs != nil {
+		if err := s.Blobs.Delete(ctx, id); err != nil {
+			return err
+		}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, s.q("DELETE FROM chunks WHERE id = $1"), id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.q("UPDATE recordings SET gone = $1 WHERE id = $2 AND gone = 0"), time.Now().UnixMilli(), id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

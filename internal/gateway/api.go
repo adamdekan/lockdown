@@ -34,6 +34,16 @@ func (g *Gateway) serveAPI(ctx context.Context) error {
 		}
 		json.NewEncoder(w).Encode(map[string]string{"principal": g.Ledger.State().Principal(n).String(), "node": n.Name, "gateway": g.Self.Name})
 	})
+	// Only gateways know who is in a group of the identity provider. A device
+	// asks before it encrypts the reason of a request to those people.
+	m.HandleFunc("GET /v1/approvers", func(w http.ResponseWriter, r *http.Request) {
+		n, st, res := g.Mesh.WhoIs(httpAddr(r.RemoteAddr)), g.Ledger.State(), r.URL.Query().Get("resource")
+		if n == nil || st.Policy == nil || st.Policy.Resource(res) == nil {
+			refuse(w, 403, "denied", "unknown caller or resource", "")
+			return
+		}
+		json.NewEncoder(w).Encode(st.Approvers(&trust.Request{Node: n.ID, Resource: res}))
+	})
 	// Auditors compare this with what the control server shows them, so a
 	// server that hides the newest events is caught.
 	m.HandleFunc("GET /v1/audit/head", func(w http.ResponseWriter, r *http.Request) {

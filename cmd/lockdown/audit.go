@@ -56,10 +56,21 @@ func cmdAudit(ctx context.Context, args []string) error {
 	f := newFlags("audit")
 	dir := f.dir()
 	follow := f.Bool("follow", false, "keep running and print new events")
-	hook := f.String("webhook", "", "also POST each event as JSON to this URL (SIEM)")
+	hook := f.String("webhook", "", "also POST each event as JSON to this URL, from the beginning each time (for a SIEM use forward)")
 	typ := f.String("type", "", "only events of this type")
+	to := f.String("to", "", "forward: address of the SIEM")
+	format := f.String("format", "json", "forward: json, splunk (HTTP Event Collector) or sentinel (Logs Ingestion API)")
+	key := f.String("key", "", "forward: file with the token or client secret")
+	tenant := f.String("tenant", "", "forward to Sentinel: Entra ID tenant")
+	client := f.String("client-id", "", "forward to Sentinel: application or managed identity")
+	state := f.String("state", "", "forward: file that remembers the place (default: one for each address in the state directory)")
+	metricsAddr := f.String("metrics", "", "forward: address for Prometheus metrics")
+	once := f.Bool("once", false, "forward: send what is new and stop")
 	if err := f.parse(args); err != nil {
 		return err
+	}
+	if f.arg(0) == "forward" {
+		return forwardLog(ctx, *dir, *format, *to, *key, *tenant, *client, *state, *metricsAddr, *once)
 	}
 	l := node.NewLocal(*dir)
 	led, _, err := l.Ledger(ctx)
@@ -120,7 +131,15 @@ func cmdAudit(ctx context.Context, args []string) error {
 				fmt.Printf("%-16s %d events, signatures and chain intact\n", name, len(evs[id]))
 			}
 		}
-		if len(bad) > 0 {
+		sum, lost, err := checkRecordings(ctx, l, led, evs)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%-16s %s\n", "recordings", sum)
+		for _, x := range lost {
+			fmt.Printf("%-16s TAMPERED: %s\n", "recordings", x)
+		}
+		if len(bad)+len(lost) > 0 {
 			return errors.New("the audit log was changed or is incomplete")
 		}
 		return nil
@@ -167,7 +186,7 @@ func cmdAudit(ctx context.Context, args []string) error {
 			}
 		}
 	}
-	return errors.New("usage: lockdown audit verify|tail")
+	return errors.New("usage: lockdown audit verify|tail|forward")
 }
 
 func post(ctx context.Context, url string, e audit.Event) error {
@@ -205,12 +224,15 @@ func fetchRecording(ctx context.Context, l *node.Local, st *trust.State, session
 		}
 		chunks = append(chunks, b)
 	}
-	if len(chunks) == 0 {
-		return nil, "", errors.New("no recording for this session")
-	}
 	evs, bad, err := chains(ctx, l, st)
 	if err != nil {
 		return nil, "", err
+	}
+	if len(chunks) == 0 {
+		if e := expired(evs, session); e != nil {
+			return nil, "", errors.New(expiredText(e))
+		}
+		return nil, "", errors.New("no recording for this session")
 	}
 	sum, note := "", "the session has no end event yet, completeness is not proven"
 	gw, _, _ := strings.Cut(session, "-")

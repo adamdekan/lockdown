@@ -24,20 +24,20 @@ func TestRoutersDontSpeakForNodes(t *testing.T) {
 		}
 		return n
 	}
-	all4 := without(netip.MustParsePrefix("0.0.0.0/0"), trust.Range4, six)
+	all4 := without(netip.MustParsePrefix("0.0.0.0/0"), trust.OldAddrs.Range, six)
 	for a, want := range map[string]int{"8.8.8.8": 1, "100.63.255.255": 1, "100.128.0.0": 1, "0.0.0.0": 1, "255.255.255.255": 1, "100.64.0.0": 0, "100.127.255.255": 0, "100.100.1.2": 0} {
 		if got := in(all4, a); got != want {
 			t.Errorf("%s is in %d routes", a, got)
 		}
 	}
-	all6 := without(netip.MustParsePrefix("::/0"), trust.Range4, six)
+	all6 := without(netip.MustParsePrefix("::/0"), trust.OldAddrs.Range, six)
 	if in(all6, six.Addr().Next().String()) != 0 || in(all6, "2001:db8::1") != 1 || in(all6, "fd00::1") != 1 {
 		t.Error("the mesh prefix is part of the default route")
 	}
-	if len(without(netip.MustParsePrefix("100.100.0.0/16"), trust.Range4, six)) != 0 {
+	if len(without(netip.MustParsePrefix("100.100.0.0/16"), trust.OldAddrs.Range, six)) != 0 {
 		t.Error("a route inside the mesh range")
 	}
-	if p := netip.MustParsePrefix("10.0.0.0/8"); len(without(p, trust.Range4, six)) != 1 || without(p, trust.Range4, six)[0] != p {
+	if p := netip.MustParsePrefix("10.0.0.0/8"); len(without(p, trust.OldAddrs.Range, six)) != 1 || without(p, trust.OldAddrs.Range, six)[0] != p {
 		t.Error("an ordinary route changed")
 	}
 }
@@ -51,7 +51,7 @@ func TestOutsideNamesDontPointInside(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if inMesh("net", r) != want {
+		if inMesh(trust.OldAddrs.Range, "net", r) != want {
 			t.Error(s)
 		}
 	}

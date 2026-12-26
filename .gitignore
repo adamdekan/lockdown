@@ -25,3 +25,4 @@ ui/phone/dist
 *.p12
 *.mobileprovision
 xcuserdata/
+ui/.bundled/

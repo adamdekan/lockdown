@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/adamdekan/lockdown"
 	"github.com/adamdekan/lockdown/internal/mesh"
 	"golang.org/x/term"
 )
@@ -59,11 +60,15 @@ func init() {
 		"run":        {"run -- COMMAND", "run a program with mesh access through the local proxy", cmdRun},
 		"secret":     {"secret reveal|rotate NAME", "use the vault", cmdSecret},
 		"mcp":        {"mcp", "serve agent tools over MCP on stdio", cmdMCP},
-		"audit":      {"audit verify|tail", "check and read the audit log", cmdAudit},
+		"audit":      {"audit verify|tail|forward", "check and read the audit log, or hand it to a SIEM", cmdAudit},
 		"replay":     {"replay SESSION --identity FILE", "decrypt a session recording", cmdReplay},
 		"console":    {"console", "open the local web console", cmdConsole},
 		"app":        {"app", "run the node and the console for one person, without a terminal", cmdApp},
-		"version":    {"version", "print the version", func(context.Context, []string) error { fmt.Println(mesh.Version); return nil }},
+		"licenses": {"licenses", "print the license of this program and of the software in it", func(context.Context, []string) error {
+			_, err := fmt.Println(lockdown.Notice + "\n" + lockdown.License + "\n" + lockdown.ThirdParty)
+			return err
+		}},
+		"version": {"version", "print the version", func(context.Context, []string) error { fmt.Println(mesh.Version); return nil }},
 	}
 }
 

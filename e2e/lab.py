@@ -32,10 +32,15 @@ RUN = pathlib.Path(os.environ.get("LAB_DIR", "/tmp/lockdown-lab"))
 BIN = ROOT.parent / "bin" / "lockdown"
 PG = sorted(pathlib.Path("/usr/lib/postgresql").glob("*/bin"))[-1]
 DEX = os.environ.get("DEX_BIN", "/opt/dex-bin")
+RANGE, DNS = [], "198.18.0.53"
+if os.environ.get("LAB_RANGE") == "old":  # networks from before 0.1.2
+    RANGE, DNS = ["--range", "100.64.0.0/10"], "100.100.100.53"
+TAILSCALE = pathlib.Path(os.environ.get("TAILSCALE_BIN", "/opt/tailscale"))  # tailscale, tailscaled, derper, headscale
 DEXWEB = os.environ.get("DEX_WEB", "/opt/dex-web")
 PASS = "synthetic passphrase for the lab"
 AGENT_UID = "12345"
 MYSQL = pathlib.Path(os.environ.get("MYSQL_ROOT", "/opt/mysql84"))  # the unpacked mysql:8.4 image
+S3 = pathlib.Path("/opt/versitygw")
 
 INET = {"ctl1": 10, "ctl2": 11, "relay3": 12, "ctldb": 15, "idp": 20, "phone": 30}
 SITES = {
@@ -152,7 +157,7 @@ table ip filter {{
         d = pathlib.Path(f"/etc/netns/{h}")
         d.mkdir(parents=True, exist_ok=True)
         if h != "phone":
-            (d / "resolv.conf").write_text("nameserver 100.100.100.53\nsearch acme.internal\n")
+            (d / "resolv.conf").write_text(f"nameserver {DNS}\nsearch acme.internal\n")
         (d / "hosts").write_text(f"127.0.0.1 localhost\n::1 localhost\n203.0.113.103 {PHONE}\n")
 
 
@@ -192,7 +197,7 @@ def mysql(name, ip):
     run = ["chroot", MYSQL, "mysqld", "--no-defaults", "--user=mysql", "--datadir=/var/lab/data", "--innodb-redo-log-capacity=8M"]
     d.mkdir()
     sh(f"chmod 777 {d}")
-    (MYSQL / "etc/resolv.conf").write_text("nameserver 100.100.100.53\nsearch acme.internal\n")  # for its client
+    (MYSQL / "etc/resolv.conf").write_text(f"nameserver {DNS}\nsearch acme.internal\n")  # for its client
     c = RUN / "secret" / name
     sh(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -keyout {c}.key -out {c}.pem -subj /CN={name} -addext subjectAltName=IP:{ip}")
     for x in ("key", "pem"):
@@ -466,7 +471,7 @@ def idp():
         "frontend": {"dir": DEXWEB}, "oauth2": {"skipApprovalScreen": True},
         "staticClients": [{"id": "lockdown", "name": "Lockdown", "public": True, "redirectURIs": ["http://127.0.0.1:7777/callback"]}],
         "enablePasswordDB": True,
-        "staticPasswords": [{"email": f"{u}@acme.test", "hash": h, "username": u, "userID": u} for u in ("alice", "bob")]}))
+        "staticPasswords": [{"email": f"{u}@acme.test", "hash": h, "username": u, "userID": u, "groups": []} for u in ("alice", "bob", "dora")]}))
     start("idp", "idp", [DEX, "serve", d / "conf.yaml"])
     return (d / "c.pem").read_text()
 
@@ -684,14 +689,14 @@ def invite(name, *args):
 
 
 NODES = {
-    "gw1": ("gw1", ["--phone-listen", ":443", "--phone-cert", RUN / "secret/phone.crt", "--phone-key", RUN / "secret/phone.key"]), "gw2": ("gw2", ["--userspace"]), "router": ("router", []), "alice": ("alice", ["--accept-routes"]), "bob": ("bob", ["--accept-routes"]),
+    "gw1": ("gw1", ["--phone-listen", ":443", "--phone-cert", RUN / "secret/phone.crt", "--phone-key", RUN / "secret/phone.key", "--metrics", "127.0.0.1:9101"]), "gw2": ("gw2", ["--userspace"]), "router": ("router", []), "alice": ("alice", ["--accept-routes"]), "bob": ("bob", ["--accept-routes"]),
     "agent": ("agent", ["--userspace", "--proxy", "127.0.0.1:1080"]),
 }
 
 
 def node(name, *more, prog=None):
     ns, extra = NODES[name]
-    names = {"alice": "alice-pc", "bob": "bob-pc", "agent": "triage-bot"}
+    names = {"alice": "alice-pc", "bob": "bob-pc", "agent": "triage-bot", "dorabot": "dora-bot"}
     d = RUN / "node" / name
     if not d.exists():
         d.mkdir(parents=True)
@@ -702,8 +707,69 @@ def node(name, *more, prog=None):
                      "--passphrase-file", RUN / "secret/pass", *extra, *more], uid=AGENT_UID if name == "agent" else None, env={"HOME": "/tmp"})
 
 
-def control(n, prog=None):
-    start(f"ctl{n}", f"ctl{n}", [prog or BIN, "control", "--dir", RUN / "net/server", "--listen", ":8443", "--db-file", RUN / "secret/ctldb.url"])
+def control(n, prog=None, *more):
+    start(f"ctl{n}", f"ctl{n}", [prog or BIN, "control", "--dir", RUN / "net/server", "--listen", ":8443", "--db-file", RUN / "secret/ctldb.url", *more])
+
+
+def idp_groups(email, *groups):
+    """Changes the groups of a person at the identity provider."""
+    f = RUN / "idp/conf.yaml"
+    c = json.loads(f.read_text())
+    next(p for p in c["staticPasswords"] if p["email"] == email)["groups"] = list(groups)
+    f.write_text(json.dumps(c))
+    stop("idp")
+    start("idp", "idp", [DEX, "serve", f])
+    wait("idp", lambda: sh("curl -sk --noproxy '*' https://203.0.113.20:5556/.well-known/openid-configuration", ns="idp", check=False).stdout)
+
+
+def tailscale(*hosts):
+    """The real Tailscale client on people's laptops, with headscale as its server."""
+    d = RUN / "tailscale"
+    d.mkdir()
+    (d / "derp.yaml").write_text("regions:\n  900: {regionid: 900, regioncode: none, regionname: none, nodes: [{name: a, regionid: 900, hostname: 203.0.113.20, ipv4: 203.0.113.20, derpport: 3443, stunport: 3478, insecurefortests: true}]}\n")
+    start("derper", "idp", [TAILSCALE / "derper", "-a", "203.0.113.20:3443", "-http-port", "-1", "-c", d / "derper.key", "-certmode", "manual", "-certdir", d, "-hostname", "203.0.113.20"])
+    (d / "conf.yaml").write_text(json.dumps({
+        "server_url": "http://203.0.113.20:8081", "listen_addr": "203.0.113.20:8081", "metrics_listen_addr": "", "grpc_listen_addr": "127.0.0.1:50443",
+        "noise": {"private_key_path": str(d / "noise.key")}, "prefixes": {"v4": "100.64.0.0/10", "v6": "fd7a:115c:a1e0::/48", "allocation": "random"},
+        "derp": {"server": {"enabled": False}, "urls": [], "paths": [str(d / "derp.yaml")], "auto_update_enabled": False}, "disable_check_updates": True,
+        "database": {"type": "sqlite", "sqlite": {"path": str(d / "db.sqlite")}}, "dns": {"magic_dns": False, "override_local_dns": False, "base_domain": "ts.test", "nameservers": {"global": []}},
+        "policy": {"mode": "file", "path": ""}, "unix_socket": str(d / "hs.sock"), "unix_socket_permission": "0700", "log": {"level": "info", "format": "text"}}))
+    hs = lambda *a: sh([TAILSCALE / "headscale", "-c", d / "conf.yaml", *a], ns="idp").stdout
+    start("headscale", "idp", [TAILSCALE / "headscale", "-c", d / "conf.yaml", "serve"])
+    wait("headscale", lambda: sh(["curl", "-s", "--noproxy", "*", "http://203.0.113.20:8081/health"], ns="idp", check=False).returncode == 0)
+    hs("users", "create", "lab")
+    key = json.loads(hs("preauthkeys", "create", "--user", "1", "--reusable", "-o", "json"))["key"]
+    for h in hosts:
+        start(f"tailscaled-{h}", h, [TAILSCALE / "tailscaled", "--tun=tailscale0", "--statedir", d / h, "--socket", d / f"{h}.sock", "--port", "0"], env={"TS_NO_LOGS_NO_SUPPORT": "true"})
+        wait("tailscaled", (d / f"{h}.sock").exists)
+        ts(h, "up", "--login-server", "http://203.0.113.20:8081", "--auth-key", key, "--hostname", h, "--accept-dns=false", "--timeout", "30s")
+
+
+def ts(host, *a, check=True):
+    return sh([TAILSCALE / "tailscale", "--socket", RUN / "tailscale" / f"{host}.sock", *a], ns=host, check=check)
+
+
+def bucket():
+    """S3 storage with versions and object lock: the Versity gateway, an independent implementation."""
+    if not S3.exists():
+        sh("docker rm -f lockdown-s3", check=False)
+        sh("docker create --name lockdown-s3 versity/versitygw:v1.12.0")
+        sh(f"docker cp lockdown-s3:/usr/local/bin/versitygw {S3}")
+        sh("docker rm lockdown-s3")
+    for d in ("s3", "s3-versions"):
+        (RUN / d).mkdir()
+    (RUN / "secret/s3").write_text(f"lab-{secrets.token_hex(6)}\n{secrets.token_hex(20)}\n")
+    k, x = (RUN / "secret/s3").read_text().split()
+    start("s3", "ctldb", [S3, "--port", "203.0.113.15:7070", "posix", "--versioning-dir", RUN / "s3-versions", RUN / "s3"], env={"ROOT_ACCESS_KEY": k, "ROOT_SECRET_KEY": x})
+    wait("s3", lambda: s3("PUT", "/recordings", "-H", "x-amz-bucket-object-lock-enabled: true").startswith("200"))
+
+
+def s3(method, path, *more):
+    """A request with the key of the bucket's owner. Returns the status and the answer."""
+    k, x = (RUN / "secret/s3").read_text().split()
+    r = sh(["curl", "-s", "--noproxy", "*", "-m", "10", "-X", method, "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", f"{k}:{x}", "-w", "\n%{http_code}", *more, f"http://203.0.113.15:7070{path}"], ns="ctldb", check=False)
+    body, _, code = r.stdout.rpartition("\n")
+    return f"{code} {body}"
 
 
 def status(name):
@@ -713,6 +779,8 @@ def status(name):
 
 def up():
     down()
+    for n in ("dora", "dorabot"):  # devices that a test added to the lab before
+        NODES.pop(n, None)
     for d in ("log", "secret", "node"):
         (RUN / d).mkdir(parents=True)
     RUN.chmod(0o755)
@@ -743,7 +811,7 @@ def up():
     shop_ca = shop.result()
     crm.result()
 
-    ld("init", "--dir", RUN / "net", "--name", "acme", "--admin", "root@acme.test", "--url", "https://203.0.113.10:8443", "--passphrase-file", RUN / "secret/pass")
+    ld("init", "--dir", RUN / "net", "--name", "acme", "--admin", "root@acme.test", "--url", "https://203.0.113.10:8443", *RANGE, "--passphrase-file", RUN / "secret/pass")
     c1 = json.loads((RUN / "net/admin/admin.json").read_text())["control"][0]
     c2 = c1.replace(".10:", ".11:")
     control(1)

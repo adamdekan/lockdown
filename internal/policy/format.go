@@ -9,13 +9,19 @@ import (
 // that adds something to Doc, or that gives something there a new meaning.
 // Nodes say in their presence which one they can read. Version 0.1.1 and older
 // say nothing and count as 1.
-const Format = 2
+const Format = 3
 
 // since says which parts of a policy need a newer format than 1. A part is a
 // field, or a field and its value: "resources.type=mssql". A test fails when a
 // new field isn't here. Fields need omitempty, or every policy would seem to use them.
 var since = map[string]int{
-	"needs": 2,
+	"needs":             2,
+	"recordings":        3,
+	"directory":         3,
+	"log_readers":       3,
+	"oidc.groups":       3,
+	"oidc.groups_age":   3,
+	"oidc.groups_claim": 3,
 }
 
 // Needed returns the lowest format that can express the document, and what in

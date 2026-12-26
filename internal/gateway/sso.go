@@ -33,50 +33,75 @@ func OIDCClient(o *policy.OIDC) (*http.Client, error) {
 	return c, nil
 }
 
+// Login is what a verified ID token says.
+type Login struct {
+	At       time.Time // when the person signed in
+	Groups   []string  // at the provider
+	Overflow bool      // the provider left the groups out, because there are too many
+}
+
 // VerifySSO checks an ID token directly against the identity provider. The
 // nonce commits to the node key, so a token is worthless on any other device
 // and the control server cannot vouch for a login that did not happen.
-func VerifySSO(ctx context.Context, st *trust.State, n *trust.Node, raw string) (time.Time, error) {
+func VerifySSO(ctx context.Context, st *trust.State, n *trust.Node, raw string) (*Login, error) {
 	o := st.Policy.OIDC
 	if o == nil {
-		return time.Time{}, errors.New("single sign-on is not configured")
+		return nil, errors.New("single sign-on is not configured")
 	}
 	hc, err := OIDCClient(o)
 	if err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
 	ctx = oidc.ClientContext(ctx, hc)
 	p, err := oidc.NewProvider(ctx, o.Issuer)
 	if err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
 	// ID tokens expire within minutes. What counts here is when the person
 	// logged in, which policy limits with max_age.
 	t, err := p.Verifier(&oidc.Config{ClientID: o.ClientID, SkipExpiryCheck: true}).Verify(ctx, raw)
 	if err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
 	if t.Nonce != trust.SSONonce(st.Net, n.SignKey) {
-		return time.Time{}, errors.New("login belongs to another device")
+		return nil, errors.New("login belongs to another device")
 	}
 	cl := map[string]any{}
 	if err := t.Claims(&cl); err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
 	if v, ok := cl["email_verified"].(bool); ok && !v {
-		return time.Time{}, errors.New("email address is not verified")
+		return nil, errors.New("email address is not verified")
 	}
 	if s, _ := cl[o.Claim].(string); s == "" || !strings.EqualFold(s, n.User) {
-		return time.Time{}, errors.New("login belongs to another person")
+		return nil, errors.New("login belongs to another person")
 	}
 	at := t.IssuedAt
 	if v, ok := cl["auth_time"].(float64); ok {
 		at = time.Unix(int64(v), 0)
 	}
 	if at.After(time.Now().Add(2 * time.Minute)) {
-		return time.Time{}, errors.New("login is dated in the future")
+		return nil, errors.New("login is dated in the future")
 	}
-	return at, nil
+	l := &Login{At: at}
+	claim := o.GroupsClaim
+	if claim == "" {
+		claim = "groups"
+	}
+	switch v := cl[claim].(type) {
+	case []any:
+		for _, x := range v {
+			if s, ok := x.(string); ok {
+				l.Groups = append(l.Groups, s)
+			}
+		}
+	case string:
+		l.Groups = []string{v}
+	}
+	if names, ok := cl["_claim_names"].(map[string]any); ok && l.Groups == nil { // Entra ID, over 200 groups
+		_, l.Overflow = names[claim]
+	}
+	return l, nil
 }
 
 // ssoFresh reports whether the person at node n logged in recently enough. With
@@ -93,7 +118,7 @@ func (g *Gateway) ssoFresh(st *trust.State, n *trust.Node, now time.Time, wait b
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		r, ok := g.sso[base] // newest login that verified
-		return ok && now.Sub(r.at) < o.MaxAge.D()
+		return ok && now.Sub(r.at) < o.MaxAge.D() && r.at.After(st.SignInAfter[strings.ToLower(n.User)])
 	}
 	if fresh() {
 		return true
@@ -111,8 +136,11 @@ func (g *Gateway) ssoFresh(st *trust.State, n *trust.Node, now time.Time, wait b
 	verify := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		at, err := VerifySSO(ctx, st, n, p.IDToken)
-		if err != nil {
+		var at time.Time
+		l, err := VerifySSO(ctx, st, n, p.IDToken)
+		if err == nil {
+			at = l.At
+		} else {
 			g.Log.Warn("single sign-on proof rejected", "node", n.Name, "err", err)
 		}
 		g.mu.Lock()

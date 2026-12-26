@@ -236,6 +236,7 @@ type uiSession struct {
 	Task      string    `json:"task,omitempty"`
 	Purpose   string    `json:"purpose,omitempty"`
 	Rules     []string  `json:"rules,omitempty"`
+	Expired   string    `json:"expired,omitempty"` // why the recording isn't there any more
 }
 
 // sessions joins what is open now with what the audit log says about the past.
@@ -271,8 +272,15 @@ func (c *console) sessions(ctx context.Context, q *consoleCall) (any, error) {
 			case "session.end":
 				if s := all[e.Session]; s != nil {
 					s.Live, s.Ended, s.Reason, s.Detail = false, e.Time, e.Detail["reason"], e.Detail
-					s.Recorded = e.Detail["recording_chunks"] != ""
+					s.Recorded = e.Detail["recording_chunks"] != "" || e.Detail["recording"] != ""
 				}
+			}
+		}
+	}
+	for _, x := range logs {
+		for i := range x.events {
+			if e := &x.events[i]; e.Type == "recording.expire" && all[e.Session] != nil {
+				all[e.Session].Expired = expiredText(e)
 			}
 		}
 	}
@@ -407,6 +415,13 @@ func (c *console) replay(ctx context.Context, q *consoleCall) (any, error) {
 		chunks = append(chunks, b)
 	}
 	if len(chunks) == 0 {
+		evs := map[string][]audit.Event{}
+		for id, x := range logs {
+			evs[id] = x.events
+		}
+		if e := expired(evs, q.Session); e != nil {
+			return nil, errors.New(expiredText(e))
+		}
 		return nil, errors.New("no recording for this session")
 	}
 	sum, ended := "", false

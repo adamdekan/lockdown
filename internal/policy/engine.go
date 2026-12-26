@@ -17,6 +17,9 @@ type Principal struct {
 	Name string // node or agent name
 	User string
 	Tags []string
+	// Groups come from the identity provider, on top of those in the policy. For
+	// an agent they are those of the person who answers for it.
+	Groups []string
 }
 
 func (p Principal) String() string {
@@ -118,8 +121,8 @@ func parents(t string, ids []string) types.EntityUIDSet {
 	return types.NewEntityUIDSet(u...)
 }
 
-func (e *Engine) userEntity(user string) types.Entity {
-	var gs []string
+func (e *Engine) userEntity(user string, more []string) types.Entity {
+	gs := slices.Clone(more)
 	for g, us := range e.Doc.Groups {
 		if slices.Contains(us, strings.ToLower(user)) {
 			gs = append(gs, g)
@@ -133,9 +136,9 @@ func (e *Engine) eval(p Principal, asSponsor bool, action string, t Target, f Fa
 	var pe types.Entity
 	switch {
 	case p.Kind == "human" || asSponsor:
-		pe = e.userEntity(p.User)
+		pe = e.userEntity(p.User, p.Groups)
 	case p.Kind == "agent":
-		su := e.userEntity(p.User)
+		su := e.userEntity(p.User, p.Groups)
 		ents[su.UID] = su
 		pe = types.Entity{UID: uid("Agent", p.Name), Parents: parents("Tag", p.Tags),
 			Attributes: types.NewRecord(types.RecordMap{"sponsor": su.UID})}

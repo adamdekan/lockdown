@@ -1,9 +1,11 @@
 import { globSync, readFileSync } from 'node:fs'
+import { bundled } from '../bundled'
 
 // The page for approvals from a phone. A gateway serves it, see
 // docs/security.md for what that means. It shares styles and helpers with the
 // console, but nothing of the console itself is in it.
 export default defineNuxtConfig({
+  buildId: process.env.LOCKDOWN_VERSION || 'dev',
   compatibilityDate: '2026-12-01',
   modules: ['@nuxt/ui'],
   ssr: false,
@@ -28,7 +30,7 @@ export default defineNuxtConfig({
     }
   },
   nitro: { preset: 'static', prerender: { routes: ['/'], crawlLinks: false }, output: { publicDir: '../../internal/phone/web' } },
-  vite: { build: { assetsInlineLimit: 0 } },
+  vite: { plugins: [bundled('phone')], build: { assetsInlineLimit: 0 } },
   typescript: { strict: true, typeCheck: false }
 })
 

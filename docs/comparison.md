@@ -15,7 +15,7 @@ code is there but no test covers it.
 | Kubernetes operator | Tailscale | Medium. Access to the cluster API is there |
 | Signed installers with updates, tray icon, and a VPN app for phones | Both | High for a wide rollout. Unsigned installers are there, and approving from a phone works without an app |
 | Kernel mode on macOS and Windows | Tailscale | There it runs in user space with a local proxy, and only the build is checked |
-| SCIM and directory sync | Both | Medium, users are listed in policy |
+| Creating devices and rights from a directory | Both | Low to medium. Groups and leavers come from the identity provider, an invitation is still signed by an admin |
 | Device posture | Tailscale | Medium |
 | Discovery of accounts and machines | Keeper | Medium |
 | Password manager, sharing, browser extension | Keeper | High if you use Keeper for this |
@@ -57,8 +57,11 @@ code is there but no test covers it.
 | Scheduled rotation | Built |
 | Approvals with time window, for one exact call | Proven |
 | Several approvers for one request | Unit tested |
-| Single sign-on with OIDC, checked by the gateway | Proven with Dex |
-| Tamper-evident log, encrypted recordings, SIEM webhook | Proven |
+| Single sign-on with OIDC and groups from the provider, checked by the gateway | Proven with Dex |
+| Leavers over SCIM: devices, agents and open sessions end | Proven with messages in the form of Entra ID and Okta, not with the products themselves |
+| Tamper-evident log, encrypted recordings with a storage period, S3 storage with object lock | Proven |
+| Log to Splunk, Sentinel or a webhook without gaps, ready-made rules | Proven with stand-ins, not with the products themselves |
+| Full backup and restore | Proven |
 | Web interface for admins and users: access, approvals, live sessions, terminal, SQL, Kubernetes, desktops, agents, vault, policy with impact preview, access review, audit | Proven in a real browser by two people's steps, on the live lab. WCAG 2.1 AA rules of axe pass on all pages |
 | Watching and ending a live session | Proven |
 | Two control servers, two gateways, several relays | Proven, killed with SIGKILL |

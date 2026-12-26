@@ -30,7 +30,8 @@ export interface Doc {
   created: string
   control?: string[]
   relays?: { url: string, stun?: string }[]
-  oidc?: { issuer: string, client_id: string, claim?: string, max_age: string, ca?: string, redirect_port?: number }
+  oidc?: { issuer: string, client_id: string, claim?: string, max_age: string, ca?: string, redirect_port?: number, groups?: Record<string, string[]>, groups_age?: string }
+  directory?: string[]
   dns: { upstreams?: string[], split?: Record<string, string> }
   groups?: Record<string, string[]>
   auditors?: { user: string, recipient: string }[]
@@ -42,6 +43,7 @@ export interface Doc {
   cedar: string
   tests?: PolicyTest[]
   offline_max: string
+  recordings?: { keep: string, by_resource?: Record<string, string>, hold?: string[] }
 }
 export interface Access { resource: string, type: string, address: string, logins?: string[], database?: string, actions: Record<string, string>, cells: Cell[] }
 export interface Request {
@@ -75,7 +77,7 @@ export interface AuditEvent {
 }
 export interface Session {
   id: string, gateway: string, principal: string, user: string, node: string, resource: string, type: string, action: string, login?: string, summary?: string
-  started: string, ends?: string, ended?: string, live: boolean, recorded: boolean, can_end: boolean, reason?: string, approvers?: string, task?: string, purpose?: string
+  started: string, ends?: string, ended?: string, live: boolean, recorded: boolean, can_end: boolean, reason?: string, approvers?: string, task?: string, purpose?: string, expired?: string
   rules?: string[], detail?: Record<string, string>
 }
 export interface Rule { id: string, effect: 'permit' | 'forbid', start: number, end: number, text: string, ast: any }

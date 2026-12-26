@@ -32,7 +32,7 @@ for a in amd64 arm64; do
   mkdir -p "$c/MacOS" "$c/Resources"
   cp dist/lockdown-darwin-$a "$c/MacOS/lockdown-app"
   chmod 755 "$c/MacOS/lockdown-app"
-  cp packaging/macos/lockdown.icns "$c/Resources/"
+  cp packaging/macos/lockdown.icns LICENSE NOTICE THIRD_PARTY_NOTICES.txt "$c/Resources/"
   sed "s/@VERSION@/$num/" packaging/macos/Info.plist > "$c/Info.plist"
   find "$W/$a" -exec touch -d "@$SOURCE_DATE_EPOCH" {} +
   (cd "$W/$a" && TZ=UTC zip -qXr "$OLDPWD/dist/Lockdown-$v-$a.zip" Lockdown.app)

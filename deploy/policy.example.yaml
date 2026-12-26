@@ -6,6 +6,14 @@ groups:
 auditors:
   - {user: "@ADMIN@", recipient: "@AUDITOR@"}
 
+# Sign-in and groups from your identity provider, see the README.
+# directory: ["tag:directory"]
+# oidc:
+#   issuer: https://login.example.com
+#   client_id: lockdown
+#   max_age: 8h
+#   groups: {admins: [ID-OF-A-GROUP]}
+
 # Approvals from a phone, see the README. The gateway needs --phone-listen too.
 # phones:
 #   - {host: approve.example.com, gateway: "tag:gw"}

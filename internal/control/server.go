@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -21,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/adamdekan/lockdown/internal/store"
 	"github.com/adamdekan/lockdown/internal/trust"
@@ -52,13 +52,16 @@ type Server struct {
 	fails    map[string]*rate.Limiter
 	seen     map[string]time.Time // last request of each node
 	budgets  map[string]*budget
+	signed   netx.Budget // bodies whose sender is proven, by key
+	unsigned netx.Budget // bodies whose sender isn't proven yet, by network
 	Requests atomic.Int64
 	Denied   atomic.Int64
 }
 
 func NewServer(net string, st *store.Store, log *slog.Logger) *Server {
 	return &Server{Net: net, Store: st, Ledger: trust.NewLedger(net), Log: log, changed: make(chan struct{}),
-		nonces: map[string]time.Time{}, fails: map[string]*rate.Limiter{}, seen: map[string]time.Time{}, budgets: map[string]*budget{}}
+		nonces: map[string]time.Time{}, fails: map[string]*rate.Limiter{}, seen: map[string]time.Time{}, budgets: map[string]*budget{},
+		signed: netx.Budget{Share: 32 << 20}, unsigned: netx.Budget{Total: 32 << 20, Share: 8 << 20}}
 }
 
 // budget is what a caller may still send.
@@ -206,9 +209,24 @@ func (c *Caller) auditor(st *trust.State) bool {
 	return c.Admin || st.Auditor(c.Node)
 }
 
-func authPayload(method, uri string, body []byte, ts, nonce string) []byte {
-	h := sha256.Sum256(body)
-	return []byte(strings.Join([]string{method, uri, hex.EncodeToString(h[:]), ts, nonce}, "\n"))
+func authPayload(method, uri, sum, ts, nonce string) []byte {
+	return []byte(strings.Join([]string{method, uri, sum, ts, nonce}, "\n"))
+}
+
+func bodyHash(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// sign proves who sends a request. The hash of the body goes along, so that the
+// server can check the signature before it reads the body.
+func sign(h http.Header, k *trust.Key, net, method, uri string, body []byte) {
+	ts, nonce, sum := strconv.FormatInt(time.Now().Unix(), 10), trust.NewID(), bodyHash(body)
+	h.Set("Lockdown-Key", k.Public())
+	h.Set("Lockdown-Time", ts)
+	h.Set("Lockdown-Nonce", nonce)
+	h.Set("Lockdown-Body", sum)
+	h.Set("Lockdown-Signature", hex.EncodeToString(k.SignRaw(net, "http", authPayload(method, uri, sum, ts, nonce))))
 }
 
 var errUnknown = errors.New("unknown, expired or revoked identity")
@@ -232,7 +250,7 @@ func (s *Server) caller(key string) *Caller {
 	return c
 }
 
-func (s *Server) authenticate(r *http.Request, body []byte) (*Caller, error) {
+func (s *Server) authenticate(r *http.Request, sum string) (*Caller, error) {
 	key, ts, nonce := r.Header.Get("Lockdown-Key"), r.Header.Get("Lockdown-Time"), r.Header.Get("Lockdown-Nonce")
 	sig, err := hex.DecodeString(r.Header.Get("Lockdown-Signature"))
 	t, err2 := strconv.ParseInt(ts, 10, 64)
@@ -242,7 +260,7 @@ func (s *Server) authenticate(r *http.Request, body []byte) (*Caller, error) {
 	if d := time.Since(time.Unix(t, 0)); d > 2*time.Minute || d < -2*time.Minute {
 		return nil, errors.New("clock differs too much")
 	}
-	if !trust.VerifyRaw(key, s.Net, "http", authPayload(r.Method, r.URL.RequestURI(), body, ts, nonce), sig) {
+	if !trust.VerifyRaw(key, s.Net, "http", authPayload(r.Method, r.URL.RequestURI(), sum, ts, nonce), sig) {
 		return nil, errors.New("bad signature")
 	}
 	c := s.caller(key)
@@ -266,6 +284,9 @@ func (s *Server) allowFail(ip string) bool {
 	defer s.mu.Unlock()
 	l := s.fails[ip]
 	if l == nil {
+		if len(s.fails) >= 10000 { // forgotten in tidy
+			return false
+		}
 		l = rate.NewLimiter(2, 30)
 		s.fails[ip] = l
 	}
@@ -285,44 +306,93 @@ type handler func(ctx context.Context, c *Caller, r *http.Request, body []byte) 
 func (s *Server) wrap(h handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.Requests.Add(1)
-		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+		from := netx.Network(r.RemoteAddr)
 		fail := func(code int, err error) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(code)
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		}
-		// Strangers are refused before they can send anything. One bad client
-		// must not lock out the others behind the same address.
-		known, limit := s.caller(r.Header.Get("Lockdown-Key")) != nil, int64(maxBody)
-		if !s.allowFail(ip) {
-			if limit = cramped; !known || r.ContentLength > limit {
-				fail(http.StatusTooManyRequests, errors.New("too many failed requests"))
+		deny := func(code int, err error) {
+			s.Denied.Add(1)
+			s.noteFail(from)
+			fail(code, err)
+		}
+		var c *Caller
+		var body []byte
+		var err error
+		if sum := r.Header.Get("Lockdown-Body"); sum != "" {
+			// The signature covers the hash of the body. It is checked before
+			// anything of the body is read, so a stranger can't take memory
+			// or keep a member out.
+			if s.caller(r.Header.Get("Lockdown-Key")) == nil {
+				deny(http.StatusUnauthorized, errUnknown)
+				return
+			}
+			if c, err = s.authenticate(r, sum); err != nil {
+				deny(http.StatusUnauthorized, err)
+				return
+			}
+			size := r.ContentLength
+			if size < 0 {
+				size = maxBody
+			}
+			if size > maxBody {
+				fail(http.StatusRequestEntityTooLarge, errors.New("request is too large"))
+				return
+			}
+			if !s.afford(c, int(size)) {
+				fail(http.StatusTooManyRequests, netx.ErrShare)
+				return
+			}
+			var done func()
+			body, done, err = s.signed.Read(c.Key, http.MaxBytesReader(w, r.Body, maxBody))
+			defer done()
+			if err != nil {
+				fail(tooMuch(err), err)
+				return
+			}
+			if bodyHash(body) != sum {
+				deny(http.StatusUnauthorized, errors.New("the body isn't what the signature covers"))
+				return
+			}
+		} else {
+			// Version 0.1.1 and older: the signature can only be checked once
+			// the whole body is here. Until then it counts against a small
+			// budget. If strangers use that up, only uploads from old
+			// versions have to wait.
+			known, limit := s.caller(r.Header.Get("Lockdown-Key")) != nil, int64(maxBody)
+			if !s.allowFail(from) {
+				if limit = cramped; !known || r.ContentLength > limit {
+					fail(http.StatusTooManyRequests, errors.New("too many failed requests"))
+					return
+				}
+			}
+			if !known {
+				deny(http.StatusUnauthorized, errUnknown)
+				return
+			}
+			var done func()
+			body, done, err = s.unsigned.Read(from, http.MaxBytesReader(w, r.Body, limit))
+			defer done()
+			if errors.Is(err, netx.ErrFull) { // not the fault of this client
+				s.Denied.Add(1)
+				fail(tooMuch(err), err)
+				return
+			}
+			if err != nil {
+				deny(tooMuch(err), err)
+				return
+			}
+			if c, err = s.authenticate(r, bodyHash(body)); err != nil {
+				deny(http.StatusUnauthorized, err)
+				return
+			}
+			if !s.afford(c, len(body)) {
+				fail(http.StatusTooManyRequests, netx.ErrShare)
 				return
 			}
 		}
-		if !known {
-			s.Denied.Add(1)
-			s.noteFail(ip)
-			fail(http.StatusUnauthorized, errUnknown)
-			return
-		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		http.NewResponseController(w).SetReadDeadline(time.Time{}) // a long poll goes on
-		if err != nil {
-			fail(http.StatusRequestEntityTooLarge, err)
-			return
-		}
-		c, err := s.authenticate(r, body)
-		if err != nil {
-			s.Denied.Add(1)
-			s.noteFail(ip)
-			fail(http.StatusUnauthorized, err)
-			return
-		}
-		if !s.afford(c, len(body)) {
-			fail(http.StatusTooManyRequests, errors.New("too much at once, try again in a moment"))
-			return
-		}
 		v, code, err := h(r.Context(), c, r, body)
 		if err != nil {
 			if code == 0 {
@@ -345,6 +415,16 @@ func (s *Server) wrap(h handler) http.HandlerFunc {
 	}
 }
 
+func tooMuch(err error) int {
+	switch {
+	case errors.Is(err, netx.ErrFull):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, netx.ErrShare):
+		return http.StatusTooManyRequests
+	}
+	return http.StatusRequestEntityTooLarge
+}
+
 func forbidden(msg string) (any, int, error) { return nil, http.StatusForbidden, errors.New(msg) }
 func internal(err error) (any, int, error)   { return nil, http.StatusInternalServerError, err }
 
@@ -361,6 +441,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /v1/audit/heads", s.wrap(s.auditHeads))
 	m.HandleFunc("PUT /v1/rec/{id}/{n}", s.wrap(s.recPut))
 	m.HandleFunc("GET /v1/rec/{id}/{n}", s.wrap(s.recGet))
+	m.HandleFunc("GET /v1/rec", s.wrap(s.recList))
+	m.HandleFunc("DELETE /v1/rec/{id}", s.wrap(s.recDelete))
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok\n") })
 	m.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, c := context.WithTimeout(r.Context(), 2*time.Second)
@@ -577,12 +659,16 @@ func (s *Server) auditPost(ctx context.Context, c *Caller, _ *http.Request, body
 }
 
 func (s *Server) auditGet(ctx context.Context, c *Caller, r *http.Request, _ []byte) (any, int, error) {
-	if !c.auditor(s.Ledger.State()) {
+	q := r.URL.Query()
+	if st := s.Ledger.State(); !c.Admin && !st.LogReader(c.Node) && !tends(st, c.Node, q.Get("emitter")) {
 		return forbidden("auditors only")
 	}
-	q := r.URL.Query()
 	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
-	recs, err := s.Store.Audit(ctx, q.Get("emitter"), after, 1000)
+	limit, err := strconv.Atoi(q.Get("limit"))
+	if err != nil || limit < 1 || limit > 1000 {
+		limit = 1000
+	}
+	recs, err := s.Store.Audit(ctx, q.Get("emitter"), after, limit)
 	if err != nil {
 		return internal(err)
 	}
@@ -626,7 +712,7 @@ func (s *Server) auditMine(ctx context.Context, c *Caller, _ *http.Request, _ []
 }
 
 func (s *Server) auditHeads(ctx context.Context, c *Caller, _ *http.Request, _ []byte) (any, int, error) {
-	if !c.auditor(s.Ledger.State()) {
+	if !c.Admin && !s.Ledger.State().LogReader(c.Node) {
 		return forbidden("auditors only")
 	}
 	h, err := s.Store.AuditHeads(ctx)
@@ -634,35 +720,4 @@ func (s *Server) auditHeads(ctx context.Context, c *Caller, _ *http.Request, _ [
 		return internal(err)
 	}
 	return h, 0, nil
-}
-
-func (s *Server) recPut(ctx context.Context, c *Caller, r *http.Request, body []byte) (any, int, error) {
-	if c.Node == nil || c.Node.Kind != "gateway" {
-		return forbidden("gateways only")
-	}
-	n, err := strconv.ParseInt(r.PathValue("n"), 10, 64)
-	if err != nil || n < 0 || !strings.HasPrefix(r.PathValue("id"), c.Node.ID+"-") {
-		return forbidden("not your recording")
-	}
-	if err := s.Store.PutChunk(ctx, r.PathValue("id"), n, body); errors.Is(err, store.ErrConflict) {
-		return nil, http.StatusConflict, err
-	} else if err != nil {
-		return internal(err)
-	}
-	return map[string]bool{"ok": true}, 0, nil
-}
-
-func (s *Server) recGet(ctx context.Context, c *Caller, r *http.Request, _ []byte) (any, int, error) {
-	if !c.auditor(s.Ledger.State()) {
-		return forbidden("auditors only")
-	}
-	n, _ := strconv.ParseInt(r.PathValue("n"), 10, 64)
-	b, err := s.Store.Chunk(ctx, r.PathValue("id"), n)
-	if err != nil {
-		return internal(err)
-	}
-	if b == nil {
-		return nil, http.StatusNotFound, errors.New("no such chunk")
-	}
-	return b, 0, nil
 }

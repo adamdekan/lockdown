@@ -400,16 +400,7 @@ func verdict(v policy.Verdict) string {
 }
 
 func groupsOf(st *trust.State, user string) []string {
-	out := []string{}
-	if st.Policy != nil && user != "" {
-		for g, us := range st.Policy.Groups {
-			if slices.Contains(us, strings.ToLower(user)) {
-				out = append(out, g)
-			}
-		}
-	}
-	slices.Sort(out)
-	return out
+	return append([]string{}, st.GroupsOf(user)...)
 }
 
 // pending lists changes that wait for the signatures of more admins.
@@ -541,7 +532,7 @@ func findings(st, admin *trust.State, now time.Time) []uiFinding {
 			continue
 		}
 		for _, r := range d.Resources {
-			if d.InGroup(n.User, r.Approval.By) {
+			if st.InGroup(n.User, r.Approval.By) {
 				bare[n.User] = true
 			}
 		}

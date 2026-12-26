@@ -3,7 +3,6 @@ package control
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -132,11 +130,7 @@ func (c *Client) once(ctx context.Context, hc *http.Client, u, method, uri strin
 	if err != nil {
 		return nil, err
 	}
-	ts, nonce := strconv.FormatInt(time.Now().Unix(), 10), trust.NewID()
-	req.Header.Set("Lockdown-Key", c.Key.Public())
-	req.Header.Set("Lockdown-Time", ts)
-	req.Header.Set("Lockdown-Nonce", nonce)
-	req.Header.Set("Lockdown-Signature", hex.EncodeToString(c.Key.SignRaw(c.Net, "http", authPayload(method, uri, body, ts, nonce))))
+	sign(req.Header, c.Key, c.Net, method, uri, body)
 	res, err := hc.Do(req)
 	if err != nil {
 		return nil, err
@@ -195,8 +189,8 @@ func (c *Client) PutAudit(ctx context.Context, envs []*trust.Envelope) error {
 	return c.call(ctx, "POST", "/v1/audit", envs, nil)
 }
 
-func (c *Client) Audit(ctx context.Context, emitter string, after int64) (out []*trust.Envelope, err error) {
-	return out, c.call(ctx, "GET", fmt.Sprintf("/v1/audit?emitter=%s&after=%d", emitter, after), nil, &out)
+func (c *Client) Audit(ctx context.Context, emitter string, after int64, limit int) (out []*trust.Envelope, err error) {
+	return out, c.call(ctx, "GET", fmt.Sprintf("/v1/audit?emitter=%s&after=%d&limit=%d", emitter, after, limit), nil, &out)
 }
 
 func (c *Client) AuditHeads(ctx context.Context) (out map[string]int64, err error) {

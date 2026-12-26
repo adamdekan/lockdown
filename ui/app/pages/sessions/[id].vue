@@ -51,6 +51,7 @@ const marks: Record<string, string> = { q: 'Statement', r: 'Result', e: 'Error',
           <TerminalReplay v-else :frames="rec.frames" :cols="rec.header.width || 80" :rows="rec.header.height || 24" :live="!rec.ended" />
         </Panel>
         <Panel v-else-if="s && !s.recorded"><Nothing icon="i-lucide-video-off" title="Not recorded" text="Plain TCP resources are forwarded without looking inside, so there is nothing to replay." /></Panel>
+        <Panel v-else-if="s?.expired"><Nothing icon="i-lucide-calendar-x-2" title="The recording was deleted when its time was over" :text="s.expired[0]!.toUpperCase() + s.expired.slice(1) + '.'" /></Panel>
         <Panel v-else>
           <Nothing icon="i-lucide-lock-keyhole" title="This recording is encrypted" :text="net.auditor.present ? 'Only the auditors can open it. It is decrypted on this device, not on a server.' : 'Only the auditors can open it, with a key that is not on this device.'">
             <UButton v-if="net.auditor.present" icon="i-lucide-lock-open" :loading="busy" @click="open()">Open recording</UButton>

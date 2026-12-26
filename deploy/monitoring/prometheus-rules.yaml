@@ -1,0 +1,30 @@
+# lockdown up, control and audit forward give these numbers with --metrics ADDRESS.
+groups:
+  - name: lockdown
+    rules:
+      - alert: LockdownPolicyUnreadable
+        expr: lockdown_policy_unreadable == 1
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.instance }} refuses all access until it is updated"}
+      - alert: LockdownNoControlServer
+        expr: time() - lockdown_control_last_contact_timestamp_seconds > 300
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.instance }} has had no control server for 5 minutes, revocations don't reach it"}
+      - alert: LockdownLogNotStored
+        expr: lockdown_audit_waiting > 1000 or lockdown_recording_parts_waiting > 500
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.instance }} can't hand its log or recordings to a control server"}
+      - alert: LockdownRecordingsOverdue
+        expr: lockdown_recordings_overdue > 0
+        for: 24h
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.instance }} can't delete recordings whose time is over"}
+      - alert: LockdownIdentityExpires
+        expr: lockdown_identity_expires_timestamp_seconds - time() < 14 * 86400
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.instance }} has to join again within 14 days"}
+      - alert: LockdownForwarderStuck
+        expr: lockdown_forward_waiting > 0 and time() - lockdown_forward_last_success_timestamp_seconds > 900
+        labels: {severity: critical}
+        annotations: {summary: "The SIEM has received nothing for 15 minutes although events wait"}

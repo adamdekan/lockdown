@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -637,12 +638,19 @@ def failure_checks():
     wait("control back", lambda: status("gw2")["Link"]["ok"] and status("gw1")["Link"]["ok"] and status("alice")["Link"]["ok"], 25)
 
     act = status("alice")["Mesh"]["Active"]["gateway tag:gw"]
+    cut = subprocess.Popen(["ip", "netns", "exec", "alice", str(BIN), "ssh", "--dir", str(RUN / "node/alice"), "lab-deploy@web1", "echo cut in the middle; sleep 60"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    cut.stdout.readline()
+    time.sleep(1.5)  # the recording is written every second
     t = time.time()
     stop(act)
     wait("gateway failover", lambda: "disk" in http("alice", "/tickets", "-m", "1").stdout, 25, 0.2)
     check(f"the active gateway ({act}) dies, the other takes over the same addresses", True, f"working again after {time.time()-t:.1f}s")
     lab.node(act)
     wait("gateway back", lambda: status(act)["Link"]["ok"], 15)
+    cut.kill()
+    s = wait("the end of the session that was cut", lambda: [e for e in map(json.loads, cli("bob", "audit", "tail", "--type", "session.end").stdout.splitlines()) if "stopped without closing" in e["detail"]["reason"]], 30, 1)[-1]["session"]
+    r = cli("bob", "replay", s, "--identity", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass")
+    check("a session cut by that gets its end in the log, its recording is complete up to there", "cut in the middle" in r.stdout and "matches the signed audit log" in r.stderr, out(r))
 
 
 def attack_checks():
@@ -854,15 +862,282 @@ def disaster_checks(ag):
         stop(x)
 
 
+def retention_checks():
+    section("Recordings: in S3 storage, for as long as the policy says and no longer")
+    lab.bucket()
+    for n in (1, 2):
+        stop(f"ctl{n}")
+        lab.control(n, None, "--recordings", "s3://recordings/lab?endpoint=http://203.0.113.15:7070&region=us-east-1&lock=compliance", "--recordings-key", RUN / "secret/s3")
+    wait("control back", lambda: all(status(x)["Link"]["ok"] for x in ("gw1", "gw2", "alice", "bob")), 30)
+    key = ["--identity", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass"]
+
+    def policy(hold=()):
+        text = (RUN / "policy.yaml").read_text() + f"\nrecordings:\n  keep: 60s\n  by_resource: {{web2: 90d}}\n  hold: {json.dumps(list(hold))}\n"
+        (RUN / "policy.keep.yaml").write_text(text)
+        ep = status("gw1")["Policy"] + 1
+        lab.admin("policy", "apply", RUN / "policy.keep.yaml")
+        wait("policy", lambda: all(status(x)["Policy"] == ep for x in ("gw1", "gw2")))
+
+    def ends():
+        return [e["session"] for e in map(json.loads, cli("bob", "audit", "tail", "--type", "session.end").stdout.splitlines())]
+
+    def record(target, word):
+        before = ends()
+        cli("alice", "ssh", target, f"echo {word}")
+        return wait("its end on record", lambda: [s for s in ends() if s not in before], 15)[-1]
+    versions = lambda s: re.findall(r"<Key>([^<]+)</Key>.*?<VersionId>([^<]+)</VersionId>", lab.s3("GET", f"/recordings?versions&prefix=lab/{s}"), re.S)
+    replay = lambda s: cli("bob", "replay", s, *key)
+    policy()
+    t = time.time()
+    short, long, held = record("lab-deploy@web1", "forget-me"), record("lab-legacy@web2", "ninety-days"), record("lab-deploy@web1", "on-hold")
+    policy([held])
+    wait("the recordings", lambda: all(versions(s) for s in (short, long, held)), 15)
+    raw = lab.s3("GET", f"/recordings/{versions(short)[0][0]}", "--output", str(RUN / "chunk"))
+    check("new recordings go to the bucket, encrypted, and not to the database", int(dbq(f"select count(*) from chunks where id='{short}'")) == 0 and (RUN / "chunk").read_bytes().startswith(b"age-encryption.org") and b"forget-me" not in (RUN / "chunk").read_bytes(), f"{len(versions(short))} objects")
+    r = replay(short)
+    check("the auditor replays from there as before", "forget-me" in r.stdout and "matches the signed audit log" in r.stderr, out(r))
+    k, v = versions(long)[0]
+    r = lab.s3("DELETE", f"/recordings/{k}?versionId={urllib.parse.quote(v)}")
+    check("before its time even the owner of the bucket can't delete one", not r.startswith("20") and "ninety-days" in replay(long).stdout, r[:150])
+    row = dbq(f"select n, at from recordings where id='{long}'").split("|")
+    dbq(f"delete from recordings where id='{long}'")
+    time.sleep(max(0, 62 - (time.time() - t)))
+    r = cli("bob", "audit", "verify")
+    check("one that disappears without a signed record is noticed", r.returncode != 0 and f"{long} is missing" in out(r), [x for x in out(r).splitlines() if "TAMPERED" in x])
+    dbq(f"insert into recordings values ('{long}', {row[0]}, {row[1]}, 0)")
+    wait("the end of its time", lambda: not versions(short), 60, 1)
+    check("a recording is deleted when its time is over, with every version in the bucket", True, f"{time.time()-t:.0f}s after the session, kept for 60s")
+    r = replay(short)
+    check("the auditor sees why it is gone and who signed that", "signed record: event" in out(r), out(r))
+    check("a longer time for one resource and a legal hold are respected", "ninety-days" in replay(long).stdout and "on-hold" in replay(held).stdout)
+    n = lambda: int(dbq("select count(*) from chunks"))
+    wait("old ones in the database", lambda: n() == int(dbq("select count(*) from chunks c join recordings r on c.id=r.id where r.gone=0")) and int(dbq("select count(*) from recordings where gone>0")) > 3, 60, 1)
+    r = wait("the log", lambda: (x := cli("bob", "audit", "verify")).returncode == 0 and x, 40, 1)
+    check("the log still verifies, deleted recordings are accounted for", "deleted after their time with a signed record" in r.stdout, r.stdout.splitlines()[-1])
+    lab.admin("policy", "apply", RUN / "policy.yaml")
+
+
+def directory_checks():
+    section("Groups and leavers from the identity provider")
+    text = (RUN / "policy.yaml").read_text()
+    new = text.replace("oidc:\n", "directory: [\"tag:directory\"]\noidc:\n  groups: {sre: [idp-sre], leads: [idp-dba]}\n", 1).replace("cedar: |\n", """cedar: |
+  @id("dora-bot") permit (principal == Agent::"dora-bot", action == Action::"http:read", resource == Resource::"tickets") when { context.task };
+""", 1).replace("max_window: 30m}\n    limits: {rows: 500}", "max_window: 1m}\n    limits: {rows: 500}", 1)  # earlier approvals are over
+    assert "max_window: 1m" in new
+    lab.idp_groups("dora@acme.test", "idp-sre", "idp-dba")
+    lab.invite("dora", "--user", "dora@acme.test")
+    lab.invite("dorabot", "--kind", "agent", "--name", "dora-bot", "--user", "dora@acme.test")
+    lab.invite("scim", "--kind", "service", "--name", "scim", "--tags", "tag:directory")
+    NODES["dora"] = NODES["dorabot"] = ("relay3", ["--userspace"])
+    lab.node("dora")
+    lab.node("dorabot", "--proxy", "127.0.0.1:1081")
+    wait("dora", lambda: all(cli(x, "status").returncode == 0 and status(x)["Link"]["ok"] for x in ("dora", "dorabot")), 30)
+    look = lambda: cli("dora", "ssh", "lab-deploy@web1", "echo in")
+    check("dora is in no group of the policy: no access", "in" != look().stdout.strip(), out(look()))
+    (RUN / "policy.groups.yaml").write_text(new)
+    lab.admin("policy", "apply", RUN / "policy.groups.yaml")
+    ep = status("gw1")["Policy"]
+    check("a mapping in the policy alone changes nothing before a login", look().stdout.strip() != "in", out(look()))
+    code, o = sign_in("dora", "dora@acme.test")
+    t = time.time()
+    r = wait("access", lambda: (x := look()).stdout.strip() == "in" and x, 15)
+    check("after signing in, the groups of the identity provider give access", code == 0, f"{time.time()-t:.1f}s after the login")
+    r = sql("alice", "orders-db", "write", "insert into orders values (7000, 'x')")
+    q = rid(out(r))
+    row = wait("the request at dora", lambda: next((x for x in json.loads(cli("dora", "requests", "--json").stdout) if x["id"] == q and x["can_decide"]), None), 5)
+    a = approve("dora", q)
+    x = cli("alice", "request", "orders-db", "db:write", "--reason", "month end").stdout.strip()
+    y = wait("the reason at dora", lambda: next((y for y in json.loads(cli("dora", "requests", "--json").stdout) if y["id"] == x), None), 5)
+    r = wait("the write", lambda: (x := sql("alice", "orders-db", "write", "insert into orders values (7000, 'x') returning item")).returncode == 0 and x, 10)
+    check("an approver by such a group reads the request and approves it", a.returncode == 0 and "orders-db" in row["resource"] and row["summary"] and y["reason"] == "month end", out(a))
+
+    # The provider's messages about people.
+    sec, base = RUN / "secret", "https://203.0.113.12:8444/scim/v2"
+    lab.certificate("scim", "203.0.113.12")
+    key = secrets.token_hex(24)
+    (sec / "scim-key").write_text(key)
+    start("scim", "relay3", [BIN, "up", "--userspace", "--dir", RUN / "node/scim", "--token-file", sec / "scim.token", "--scim-listen", ":8444", "--scim-cert", sec / "scim.crt", "--scim-key", sec / "scim.key", "--scim-token", sec / "scim-key"])
+
+    def scim(method, path, body=None, key=key):
+        a = ["-d", json.dumps(body), "-H", "Content-Type: application/scim+json"] if body else []
+        o = sh(["curl", "-s", "--noproxy", "*", "--cacert", sec / "scim.crt", "-w", "\n%{http_code}", "-X", method, "-H", f"Authorization: Bearer {key}", *a, base + path], ns="idp", check=False).stdout
+        b, _, c = o.rpartition("\n")
+        return int(c or 0), json.loads(b) if b.strip() else {}
+    wait("scim", lambda: scim("GET", "/ServiceProviderConfig")[0] == 200, 20)
+    revoked = lambda: dbq("select count(*) from items where kind='revoke'")
+    n, before = revoked(), lab.admin("nodes").stdout
+    ids = {}
+    for who in ("dora", "eve"):
+        c, u = scim("POST", "/Users", {"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": f"{who.title()}@acme.test", "active": True})
+        ids[who] = u["id"]
+    c, g = scim("POST", "/Groups", {"displayName": "SRE", "externalId": "idp-sre", "members": [{"value": ids["dora"]}]})
+    d = scim("POST", "/Groups", {"displayName": "idp-dba", "members": [{"value": ids["eve"]}]})[1]
+    e = scim("PATCH", f"/Users/{ids['dora']}", {"Operations": [{"op": "replace", "path": "active", "value": "False"}]}, key="0" * 48)
+    check("with a wrong token nothing happens", e[0] == 401 and look().stdout.strip() == "in", e)
+    cli("alice", "status")
+    r = cli("alice", "secret", "reveal", "tickets-token")
+    x = scim("POST", "/Users", {"userName": "alice@acme.test", "active": True})[1]
+    scim("PATCH", f"/Groups/{d['id']}", {"Operations": [{"op": "add", "path": "members", "value": [{"value": x["id"]}]}]})
+    time.sleep(2)
+    y = cli("alice", "secret", "reveal", "tickets-token")
+    check("messages that add people or members give nobody anything", r.returncode != 0 and y.returncode != 0 and revoked() == n and lab.admin("nodes").stdout == before, "alice is now in the provider's group of leads: " + out(y))
+
+    lab.idp_groups("dora@acme.test", "idp-dba")
+    t = time.time()
+    c, _ = scim("PATCH", f"/Groups/{g['id']}", {"Operations": [{"op": "Remove", "path": "members", "value": [{"value": ids["dora"]}]}]})
+    wait("no access", lambda: look().stdout.strip() != "in", 15)
+    check("taken out of a group: access is gone, the login no longer counts", c == 200, f"{time.time()-t:.1f}s")
+    time.sleep(1.1)  # the login has to be newer, and the provider counts in seconds
+    code, o = sign_in("dora", "dora@acme.test")
+    r = wait("the other group", lambda: (x := cli("dora", "secret", "reveal", "tickets-token")).returncode == 0 and x, 15)
+    check("a new login brings back only the groups that are left", code == 0 and look().stdout.strip() != "in", out(look()))
+    lab.idp_groups("dora@acme.test", "idp-dba", "idp-sre")
+    sign_in("dora", "dora@acme.test")
+    wait("access again", lambda: look().stdout.strip() == "in", 15)
+
+    cli("dora", "task", "dora-bot", "--purpose", "read tickets", "--resources", "tickets", "--for", "10m", "--passphrase-file", RUN / "secret/pass")
+    cred = (RUN / "node/dorabot/proxy.cred").read_text()
+    bot = lambda: sh(["curl", "-s", "-m", "2", "--noproxy", "", "-x", f"http://lockdown:{cred}@127.0.0.1:1081", "http://tickets/tickets"], ns="relay3", check=False).stdout
+    wait("dora's agent", lambda: "disk almost full" in bot(), 15)
+    p = subprocess.Popen(["ip", "netns", "exec", "relay3", str(BIN), "ssh", "--dir", str(RUN / "node/dora"), "lab-deploy@web1", "while true; do date; sleep 0.2; done"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p.stdout.readline()
+    t = time.time()
+    c, u = scim("PATCH", f"/Users/{ids['dora']}", {"Operations": [{"op": "Replace", "path": "active", "value": "False"}]})
+    while b"\n" in p.stdout.readline():
+        assert time.time() - t < 30, "the session goes on"
+    p.wait(10)
+    s = time.time() - t
+    wait("her agent", lambda: "disk almost full" not in bot(), 10)
+    check("account disabled: the open SSH session ends, the agent has no access either", c == 200 and u["active"] is False, f"session after {s:.2f}s, agent after {time.time()-t:.2f}s")
+    n = revoked()
+    scim("PATCH", f"/Users/{ids['dora']}", {"Operations": [{"op": "replace", "value": {"active": True}}]})
+    time.sleep(3)
+    check("enabling the account again gives nothing back, that needs an admin", look().stdout.strip() != "in" and "disk almost full" not in bot() and revoked() == n, out(look()))
+    r = wait("the events", lambda: (x := cli("bob", "audit", "tail", "--type", "directory.user").stdout) and "returned" in x and x, 10)
+    check("all of it is in the log", '"removed"' in r and "dora@acme.test" in r)
+    for x in ("scim", "dora", "dorabot"):
+        stop(x)
+    lab.admin("policy", "apply", RUN / "policy.yaml")
+
+
+def tailscale_checks():
+    section("On the same laptops as Tailscale")
+    lab.tailscale("alice", "bob")
+    addr = {h: lab.ts(h, "ip", "-4").stdout.strip() for h in ("alice", "bob")}
+    empty = RUN / "empty"
+    empty.mkdir(exist_ok=True)
+    start("ts-web", "bob", [sys.executable, "-I", "-m", "http.server", "8099", "--bind", addr["bob"], "--directory", empty])
+    over = lambda: sh(["curl", "-s", "-m", "5", "--noproxy", "*", "-o", "/dev/null", "-w", "%{http_code}", f"http://{addr['bob']}:8099/"], ns="alice", check=False).stdout == "200"
+    ours = lambda: "disk almost full" in http("alice", "/tickets").stdout and sh("ping -c1 -W3 bob-pc", ns="alice", check=False).returncode == 0
+    wait("Tailscale", over, 20)
+    me = status("alice")["Mesh"]["Self"]["ip4"]
+    check("Tailscale starts beside Lockdown: both work", over() and ours(), f"alice is {addr['alice']} there and {me} here")
+    r = sh("nft list ruleset; iptables-save", ns="alice", check=False).stdout
+    check("and that with its rule in place that drops its address range on other interfaces", "100.64.0.0/10" in r and "ts-input" in r, next((x.strip() for x in r.splitlines() if "100.64.0.0/10" in x and "drop" in x.lower()), ""))
+    stop("alice")
+    lab.node("alice")
+    wait("alice", lambda: cli("alice", "status").returncode == 0 and ours(), 30)
+    check("Lockdown starts beside Tailscale: both work", over() and ours())
+    p = wait("direct paths", lambda: (x := status("alice")["Mesh"]["Peers"]) and all(y["Addr"] for y in x if y["Name"] in ("bob-pc", "gw1")) and ours() and x)
+    check("no tunnel runs inside the other", not [x["Addr"] for x in p if x["Addr"].startswith("100.")] and me not in lab.ts("bob", "status", "--json").stdout, [x["Addr"] for x in p if x["Name"] in ("bob-pc", "gw1")])
+    for x in ("tailscaled-alice", "tailscaled-bob"):
+        stop(x, 15)
+    for x in ("headscale", "derper", "ts-web"):
+        stop(x)
+    time.sleep(1)
+    check("Tailscale goes, Lockdown stays", ours())
+
+
+def siem_checks():
+    section("The log in a SIEM: nothing lost, nothing doubled")
+    got_file, key = RUN / "siem.jsonl", secrets.token_hex(16)
+    (RUN / "secret/hec").write_text(key)
+    text = (RUN / "policy.yaml").read_text()
+    lab.invite("siem", "--kind", "service", "--name", "siem", "--tags", "tag:siem")
+    start("siem", "relay3", [BIN, "up", "--userspace", "--dir", RUN / "node/siem", "--token-file", RUN / "secret/siem.token"])
+    me = lambda *a: ld("audit", *a, "--dir", RUN / "node/siem", ns="relay3", check=False)
+    wait("siem", lambda: json.loads(ld("status", "--dir", RUN / "node/siem", "--json", ns="relay3", check=False).stdout or '{"Link":{"ok":false}}')["Link"]["ok"])
+    r = me("tail")
+    check("a service can't read the log just because it is in the network", "auditors only" in out(r), out(r))
+    (RUN / "policy.siem.yaml").write_text(text + '\nlog_readers: ["tag:siem"]\n')
+    lab.admin("policy", "apply", RUN / "policy.siem.yaml")
+    wait("the right to read", lambda: me("tail", "--type", "session.end").returncode == 0, 15, 0.5)
+    r = me("verify")
+    check("with the tag from the policy it reads the log, but not what is stored of recordings", "auditors only" in out(r), out(r).splitlines()[-1])
+
+    def receiver(slow=0.0):
+        start("hec", "relay3", [sys.executable, "-u", "-I", lab.ROOT / "siem.py", key, got_file, str(slow)])
+
+    def forwarder():
+        start("forward", "relay3", [BIN, "audit", "forward", "--dir", RUN / "node/siem", "--format", "splunk", "--to", "http://127.0.0.1:8088/services/collector/event", "--key", RUN / "secret/hec", "--metrics", "127.0.0.1:9102"])
+    arrived = lambda: [json.loads(x)["id"] for x in got_file.read_text().splitlines()] if got_file.exists() else []
+    truth = lambda: [f"{e['emitter']}/{e['seq']}" for e in map(json.loads, cli("bob", "audit", "tail").stdout.splitlines())]
+    work = lambda: [cli("alice", "ssh", "lab-deploy@web1", "true"), http("alice", "/tickets"), ag_curl("http://tickets/tickets")]
+
+    def settled():
+        want, have = set(truth()), arrived()
+        return want <= set(have) and (len(want), len(have))
+    receiver()
+    forwarder()
+    n = wait("the first delivery", settled, 40, 0.5)
+    check("everything there is arrives", n[0] == n[1], f"{n[0]} events, {n[1]} delivered")
+    stop("hec")
+    t, before = time.time(), len(arrived())
+    for i in range(6):
+        work()
+        if i % 2:
+            stop("forward")
+            forwarder()
+        time.sleep(3)
+    m = sh("curl -s --noproxy '*' http://127.0.0.1:9102/", ns="relay3").stdout
+    waiting = int(re.search(r"lockdown_forward_waiting (\d+)", m).group(1))
+    check("while the SIEM is down the forwarder waits and its metrics say so", len(arrived()) == before and waiting > 10, f"{waiting} events wait, down for {time.time()-t:.0f}s, forwarder killed 3 times")
+    receiver()
+    n = wait("the rest", settled, 90, 0.5)
+    check("SIEM back, forwarder killed meanwhile: no event lost, none doubled", n[0] == n[1] == len(set(arrived())), f"{n[0]} events, {n[1]} delivered")
+    stop("hec")
+    receiver(0.3)
+    for i in range(6):  # killed at any moment, also between delivery and saving the place
+        work()
+        time.sleep(0.4 * i)
+        stop("forward")
+        forwarder()
+    n = wait("the rest", settled, 90, 0.5)
+    have = arrived()
+    check("killed during deliveries: nothing lost, and what came twice has the same id", n[0] == len(set(have)), f"{n[0]} events, {len(have) - len(set(have))} came twice")
+    newest = lambda: dict(x.split("|") for x in dbq("select emitter, max(seq) from audit group by emitter").splitlines())
+    time.sleep(2)
+    stop("forward")
+    was = newest()
+    work()
+    time.sleep(3)
+    grown = {k: int(v) - int(was.get(k, 0)) for k, v in newest().items()}
+    gw = max(grown, key=grown.get)  # one with news that the forwarder has not seen
+    s = int(newest()[gw]) - 1
+    dbq(f"create table stash as select * from audit where emitter='{gw}' and seq={s}")
+    dbq(f"delete from audit where emitter='{gw}' and seq={s}")
+    forwarder()
+    wait("the alarm", lambda: any(x == f"{gw}/{s}/damaged" for x in arrived()), 20, 0.5)
+    check("an event removed from the database raises an alarm in the SIEM", f"{gw}/{s+1}" in arrived(), next(x for x in got_file.read_text().splitlines() if "damaged" in x)[:170])
+    dbq("insert into audit select * from stash; drop table stash")
+    m = sh("curl -s --noproxy '*' http://127.0.0.1:9101/", ns="gw1").stdout
+    ok = sh(["docker", "run", "--rm", "-i", "--entrypoint", "promtool", "prom/prometheus:v3.9.1", "check", "metrics"], input=m, check=False)
+    val = lambda k: float(re.search(rf"^lockdown_{k} (\S+)$", m, re.M).group(1))
+    check("gateways have metrics that Prometheus accepts, without names of people", ok.returncode == 0 and val("policy_epoch") == status("gw1")["Policy"] and time.time() - val("control_last_contact_timestamp_seconds") < 60 and "@" not in m, out(ok) or f"{len(re.findall('^# TYPE', m, re.M))} metrics, for example sessions {val('sessions')}, audit_events_total {val('audit_events_total')}")
+    for x in ("forward", "hec", "siem"):
+        stop(x)
+    lab.admin("policy", "apply", RUN / "policy.yaml")
+
+
 def version_checks():
     section("An update in which not every gateway has the new version yet")
     # The next version is this one with one more kind of restriction.
     root = lab.ROOT.parent
     over = {}
-    for f, old, new in (("doc.go", "\tTests        []Test        `", '\tQuarantine []string `json:"quarantine,omitempty" yaml:"quarantine"`\n'), ("format.go", '\t"needs": 2,\n', '\t"quarantine": Format,\n')):
+    for f, old, new in (("doc.go", "\tTests        []Test        `", '\tQuarantine []string `json:"quarantine,omitempty" yaml:"quarantine"`\n'), ("format.go", "var since = map[string]int{\n", '\t"quarantine": Format,\n')):
         text = (root / "internal/policy" / f).read_text()
         assert text.count(old) == 1, f"{f} looks different now"
-        (RUN / f).write_text(re.sub(r"const Format = (\d+)", lambda m: f"const Format = {int(m[1]) + 1}", text.replace(old, new + old)))
+        (RUN / f).write_text(re.sub(r"const Format = (\d+)", lambda m: f"const Format = {int(m[1]) + 1}", text.replace(old, old + new if old.endswith("{\n") else new + old)))
         over[str(root / "internal/policy" / f)] = str(RUN / f)
     (RUN / "overlay.json").write_text(json.dumps({"Replace": over}))
     newer = RUN / "newer"
@@ -897,25 +1172,102 @@ def version_checks():
     stop("gw2")
     wait("gw1 serves", lambda: cli("alice", "ssh", "lab-deploy@web1", "echo in").stdout == "in\n", 30, 0.5)
     check("with a policy it can read, the old one gives access again", True)
-    if sh("git rev-parse -q --verify v0.1.1^{commit}", check=False, cwd=root).returncode == 0:
-        (RUN / "v011").mkdir()
-        sh(f"git archive v0.1.1 | tar x -C {RUN}/v011 && mkdir -p {RUN}/v011/cmd/lockdown/web {RUN}/v011/internal/phone/web && touch {RUN}/v011/cmd/lockdown/web/.keep {RUN}/v011/internal/phone/web/.keep", cwd=root)
-        sh(f"go build -ldflags '-X github.com/adamdekan/lockdown/internal/mesh.Version=v0.1.1' -o {RUN}/released ./cmd/lockdown", cwd=RUN / "v011")
-        stop("gw1")
-        lab.node("gw1", prog=RUN / "released")
-        wait("gw1 of 0.1.1", lambda: cli("alice", "ssh", "lab-deploy@web1", "echo in").stdout == "in\n", 30, 0.5)
-        r = wait("its presence", lambda: "gw1 (v0.1.1)" in out(x := lab.admin("policy", "apply", RUN / "policy.newer.yaml", prog=newer, check=False)) and x, 15, 0.5)
-        check("a gateway of the released 0.1.1 is named as well", r.returncode != 0, out(r))
-        lab.admin("policy", "apply", RUN / "policy.yaml", prog=newer)
-        wait("the plain policy", lambda: status("gw1")["Policy"] > ep + 2, 15)
-        check("what 0.1.1 can read still reaches it", cli("alice", "ssh", "lab-deploy@web1", "echo in").stdout == "in\n")
-        stop("gw1")
-        lab.node("gw1")
     for n in (1, 2):
         stop(f"ctl{n}")
         lab.control(n)
     lab.node("gw2")
     wait("all as before", lambda: all(status(x)["Link"]["ok"] for x in ("gw1", "gw2", "alice", "agent")), 30)
+
+
+FLOOD = """
+import socket, ssl, sys, time
+key, seconds = sys.argv[1], float(sys.argv[2])
+c = ssl._create_unverified_context()
+socks = []
+for i in range(120):
+    try:
+        s = c.wrap_socket(socket.create_connection(("203.0.113.10", 8443), 5, (f"203.0.113.{200 + i % 12}", 0)))
+        s.settimeout(5)
+        s.sendall(f"POST /v1/put HTTP/1.1\\r\\nHost: x\\r\\nLockdown-Key: {key}\\r\\nLockdown-Time: {int(time.time())}\\r\\nLockdown-Nonce: {i:032d}\\r\\nLockdown-Signature: 00\\r\\nContent-Length: 4000000\\r\\n\\r\\n".encode())
+        s.sendall(bytes(3999999))
+    except OSError:
+        pass
+    socks.append(s)
+print("sent", flush=True)
+time.sleep(seconds)
+"""
+
+
+def load_checks():
+    section("Unfinished and unsigned requests")
+    pid = lab.pids()["ctl1"]
+    mem = lambda: int(re.search(r"VmRSS:\s+(\d+)", pathlib.Path(f"/proc/{pid}/status").read_text())[1]) // 1024
+    key = json.loads(sh(["curl", "-s", "--unix-socket", RUN / "node/alice/lockdown.sock", "http://x/self"]).stdout)["sign_key"]
+    for i in range(12):
+        sh(f"ip addr add 203.0.113.{200+i}/24 dev $(ip -o route get 203.0.113.10 | grep -o 'dev [^ ]*' | cut -d' ' -f2)", ns="idp", check=False)
+    before = mem()
+    p = subprocess.Popen(["ip", "netns", "exec", "idp", sys.executable, "-c", FLOOD, key, "20"], stdout=subprocess.PIPE, text=True)
+    top = []
+    threading.Thread(target=lambda: [top.append(mem()) or time.sleep(0.1) for _ in range(100)], daemon=True).start()
+    p.stdout.readline()
+    ep, t = status("gw1")["Policy"], time.time()
+    r = lab.admin("policy", "apply", RUN / "policy.yaml", check=False)
+    wait("the policy arrives", lambda: status("gw1")["Policy"] > ep, 15)
+    took = time.time() - t
+    check("120 unsigned requests of 4 MB from 12 addresses take little memory from the control server", max(top) - before < 150, f"{before} MB before, {max(top)} MB at most")
+    check("members work on during that", r.returncode == 0 and p.poll() is None, f"a new policy reached the gateway in {took:.1f}s")
+    p.kill()
+    sh("for i in $(seq 200 211); do ip addr del 203.0.113.$i/24 dev $(ip -o route get 203.0.113.10 | grep -o 'dev [^ ]*' | cut -d' ' -f2); done", ns="idp", check=False)
+    r = sh([sys.executable, "-c", """if 1:
+        import socket, time
+        s = socket.create_connection(("127.0.0.1", 1080)); s.settimeout(20)
+        s.sendall(b"GET http://x/ HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"); t = time.time(); b = b""
+        while x := s.recv(4096): b += x
+        print(b.split(b"\\r")[0].decode(), "closed after", round(time.time() - t, 1), "s")"""], ns="agent", check=False)
+    check("the local proxy closes a connection that it has refused", "407" in r.stdout and "closed after 0" in r.stdout, out(r))
+
+
+def upgrade_checks():
+    """A network made with the released 0.1.1 moves to this version, one program at a time."""
+    section("Upgrade of a running network from the released 0.1.1")
+    root, new, old = lab.ROOT.parent, lab.BIN, pathlib.Path("/tmp/lockdown-v0.1.1/lockdown")
+    if not old.exists():
+        src = old.parent / "src"
+        src.mkdir(parents=True)
+        sh(f"git archive v0.1.1 | tar x -C {src} && mkdir -p {src}/cmd/lockdown/web {src}/internal/phone/web && touch {src}/cmd/lockdown/web/.keep {src}/internal/phone/web/.keep", cwd=root)
+        sh(["go", "build", "-ldflags", "-X github.com/adamdekan/lockdown/internal/mesh.Version=v0.1.1", "-o", str(old), "./cmd/lockdown"], cwd=src)
+    lab.BIN, lab.RANGE, lab.DNS = old, [], "100.100.100.53"
+    lab.NODES["gw1"] = ("gw1", [])
+    lab.up()
+    works = lambda: (cli("alice", "ssh", "lab-deploy@web1", "echo in").stdout == "in\n"
+                     and "disk" in sh("curl -s --noproxy '*' -m 5 http://tickets.acme.internal/tickets", ns="alice", check=False).stdout)
+    wait("0.1.1 serves", works, 30, 0.5)
+    ip = status("alice")["Mesh"]["Self"]["ip4"]
+    check("everything runs on 0.1.1", ip.startswith("100."), ip)
+    r = lab.admin("nodes", prog=new)
+    check("the new admin program reads the old network", r.stdout.count("gateway") == 2, r.stdout.splitlines()[0])
+    for step in ("ctl1", "ctl2", "gw2", "gw1", "router", "agent", "bob", "alice"):
+        stop(step)
+        if step in ("gw2", "gw1"):
+            wait("the other gateway takes over", works, 30, 0.5)
+        lab.BIN = new
+        lab.control(int(step[3])) if step.startswith("ctl") else lab.node(step)
+        lab.BIN = old
+        if not step.startswith("ctl"):
+            wait(step, lambda: status(step)["Link"]["ok"], 20)
+        t = time.time()
+        wait(f"access after the update of {step}", works, 30, 0.5)
+        check(f"after the update of {step} access works", True, f"checked in {time.time()-t:.1f}s")
+        if step == "gw2":
+            (RUN / "policy.newer.yaml").write_text((RUN / "policy.yaml").read_text() + '\nlog_readers: ["tag:siem"]\n')
+            r = wait("presence", lambda: "gw1 (v0.1.1)" in out(x := lab.admin("policy", "apply", RUN / "policy.newer.yaml", prog=new, check=False)) and x, 15, 0.5)
+            check("a policy that 0.1.1 can't read isn't published while gw1 still has it", r.returncode != 0, out(r))
+    lab.BIN = new
+    check("addresses stay as they were", status("alice")["Mesh"]["Self"]["ip4"] == ip, ip)
+    r = lab.admin("policy", "apply", RUN / "policy.newer.yaml", check=False)
+    check("now the new policy is accepted", r.returncode == 0, out(r))
+    r = cli("bob", "audit", "verify")
+    check("the audit trail from before and after is one chain", r.returncode == 0, out(r).splitlines()[-1] if out(r) else "")
 
 
 def kill_checks(ag):
@@ -978,7 +1330,23 @@ def admin_checks():
     check("the second signature puts it in force", True, r.stdout.splitlines()[-1])
 
 
+def finish():
+    n = sum(r[0] == "pass" for r in RESULTS)
+    f = [r for r in RESULTS if r[0] == "FAIL"]
+    print(f"\n{n} passed, {len(f)} failed in {time.time()-T0:.0f}s")
+    (RUN / "results.json").write_text(json.dumps(RESULTS, indent=1))
+    if "--keep" not in sys.argv:
+        lab.down()
+    sys.exit(bool(f))
+
+
 def main():
+    if "--upgrade" in sys.argv:
+        try:
+            upgrade_checks()
+        except BaseException as e:  # noqa: BLE001 - report, then fail
+            check("the run completed", False, f"{type(e).__name__}: {e}")
+        finish()
     if "--no-up" not in sys.argv and "--only-console" not in sys.argv:
         lab.up()
         print(f"lab started in {time.time()-T0:.0f}s")
@@ -1008,7 +1376,12 @@ def main():
             failure_checks()
             audit_checks()
             attack_checks()
+            load_checks()
             disaster_checks(ag)
+            retention_checks()
+            siem_checks()
+            directory_checks()
+            tailscale_checks()
         version_checks()
         kill_checks(ag)
         admin_checks()
@@ -1018,13 +1391,7 @@ def main():
         check("the run completed", False, f"{type(e).__name__}: {e}")
         import traceback
         traceback.print_exc()
-    n = sum(r[0] == "pass" for r in RESULTS)
-    f = [r for r in RESULTS if r[0] == "FAIL"]
-    print(f"\n{n} passed, {len(f)} failed in {time.time()-T0:.0f}s")
-    (RUN / "results.json").write_text(json.dumps(RESULTS, indent=1))
-    if "--keep" not in sys.argv:
-        lab.down()
-    sys.exit(bool(f))
+    finish()
 
 
 if __name__ == "__main__":

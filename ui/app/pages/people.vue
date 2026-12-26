@@ -16,9 +16,19 @@ const people = computed(() => {
   }).filter(p => p.u.includes(q.value.toLowerCase()))
 })
 const cur = computed(() => people.value.find(p => p.u === look.value) || (look.value ? { u: look.value, groups: [], devices: [], agents: [], roles: [], gone: false, sso: '' } : undefined))
-const groups = computed(() => Object.keys(doc.value.groups || {}).sort())
+const groups = computed(() => [...new Set([...Object.keys(doc.value.groups || {}), ...Object.keys(doc.value.oidc?.groups || {})])].sort())
+const theirs = (g: string) => doc.value.oidc?.groups?.[g]
+function link(g: string, text: string) {
+  const ids = [...new Set(text.split(',').map(x => x.trim()).filter(Boolean))]
+  if (ids.join() === (theirs(g) || []).join()) return
+  edit((d) => {
+    const all = Object.fromEntries(Object.entries({ ...d.oidc!.groups, [g]: ids }).filter(x => x[1].length))
+    if (Object.keys(all).length) d.oidc!.groups = all
+    else delete d.oidc!.groups
+  })
+}
 const uses = (g: string) => doc.value.cedar.split(`Group::"${g}"`).length - 1 + (doc.value.resources || []).filter(r => r.approval.by?.includes('group:' + g)).length
-function toggle(g: string, u: string) { edit((d) => { const l = d.groups![g]!; d.groups![g] = l.includes(u) ? l.filter(x => x !== u) : [...l, u] }) }
+function toggle(g: string, u: string) { edit((d) => { d.groups ||= {}; const l = d.groups[g] || []; d.groups![g] = l.includes(u) ? l.filter(x => x !== u) : [...l, u] }) }
 const offers = computed(() => net.value.key_offers.filter(o => !doc.value.security_keys?.some(k => k.id === o.key.id)))
 const keysOf = (u: string) => (doc.value.security_keys || []).filter(k => k.user === u)
 const accept = (o: KeyOffer) => edit((d) => { (d.security_keys ||= []).push({ ...o.key }) })
@@ -33,7 +43,7 @@ function add() {
 }
 const fresh = ref('')
 function create() { const g = fresh.value.trim(); if (/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(g)) { edit((d) => { d.groups ||= {}; d.groups[g] ||= [] }); fresh.value = '' } }
-const drop = (g: string) => edit((d) => { d.groups = Object.fromEntries(Object.entries(d.groups!).filter(x => x[0] !== g)) })
+const drop = (g: string) => edit((d) => { d.groups = Object.fromEntries(Object.entries(d.groups!).filter(x => x[0] !== g)); if (d.oidc?.groups) d.oidc.groups = Object.fromEntries(Object.entries(d.oidc.groups).filter(x => x[0] !== g)) })
 </script>
 
 <template>
@@ -62,7 +72,8 @@ const drop = (g: string) => edit((d) => { d.groups = Object.fromEntries(Object.e
       <article v-for="g in groups" :key="g" class="rounded-lg bg-default ring ring-default p-4">
         <div class="flex items-center gap-2"><UIcon name="i-lucide-users" class="size-5 text-muted" /><h2 class="font-semibold flex-1 truncate">{{ g }}</h2><UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-trash-2" :aria-label="'Delete group ' + g" :disabled="uses(g) > 0" :title="uses(g) ? 'Still used by rules or approvals' : ''" @click="drop(g)" /></div>
         <p class="text-xs text-muted">used in {{ plural(uses(g), 'place') }}</p>
-        <ul class="mt-3 space-y-1"><li v-for="u in doc.groups![g]" :key="u" class="flex items-center gap-2 text-sm"><span class="flex-1 truncate">{{ u }}</span><UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-x" :aria-label="`Remove ${u} from ${g}`" @click="toggle(g, u)" /></li></ul>
+        <ul class="mt-3 space-y-1"><li v-for="u in doc.groups?.[g]" :key="u" class="flex items-center gap-2 text-sm"><span class="flex-1 truncate">{{ u }}</span><UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-x" :aria-label="`Remove ${u} from ${g}`" @click="toggle(g, u)" /></li></ul>
+        <UFormField v-if="doc.oidc" label="Also everybody in these groups of the identity provider" :name="'idp-' + g" class="mt-3" size="sm"><UInput :model-value="(theirs(g) || []).join(', ')" class="w-full" placeholder="none" autocomplete="off" @change="link(g, ($event.target as HTMLInputElement).value)" /></UFormField>
         <UButton size="sm" color="neutral" variant="subtle" icon="i-lucide-plus" class="mt-3" @click="group = g; adding = true">Add person</UButton>
       </article>
       <form class="rounded-lg ring ring-dashed ring-accented p-4 flex flex-col justify-center gap-2" @submit.prevent="create"><UFormField label="New group" name="group"><UInput v-model="fresh" placeholder="platform-team" pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" /></UFormField><UButton type="submit" variant="subtle" class="self-start" :disabled="!fresh">Create group</UButton></form>

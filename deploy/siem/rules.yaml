@@ -1,0 +1,156 @@
+# One source for both products. After a change run: python3 scripts/siem.py
+# every and look_back are in minutes. once names the Splunk field that keeps one thing from being reported twice.
+- id: log-damaged
+  name: The signed log was changed or has a gap
+  why: Somebody altered the control server's database, or events were lost in a disaster. Run lockdown audit verify.
+  severity: High
+  tactics: [DefenseEvasion]
+  techniques: [T1070]
+  every: 5
+  look_back: 60
+  entity: Gateway
+  kql: |
+    Lockdown_CL
+    | where EventType == "log.damaged"
+    | where ingestion_time() > ago(5m)
+    | summarize arg_max(TimeGenerated, *) by EventId
+    | project TimeGenerated, Gateway, Reason = tostring(Detail.reason)
+  once: id
+  spl: type="log.damaged" | dedup id | table _time id host detail.reason
+- id: agent-probing
+  name: An agent is refused on several resources
+  why: The agent tries what its task doesn't cover. It may follow injected instructions. Stop it with lockdown kill agent NAME, then read its recording.
+  severity: High
+  tactics: [Discovery, LateralMovement]
+  techniques: [T1046]
+  every: 15
+  look_back: 15
+  entity: Principal
+  kql: |
+    Lockdown_CL
+    | where EventType in ("session.request", "http.request", "secret.reveal.request") and Outcome == "deny" and Principal startswith "agent:"
+    | summarize arg_max(TimeGenerated, *) by EventId
+    | summarize Refused = count(), Resources = make_set(Resource, 20), Sponsor = take_any(AccountableUser), TimeGenerated = max(TimeGenerated) by Principal
+    | where array_length(Resources) >= 3
+  once: principal
+  spl: type IN ("session.request", "http.request", "secret.reveal.request") outcome="deny" principal="agent:*" | dedup id | stats count AS refused dc(resource) AS n values(resource) AS resources latest(user) AS sponsor by principal | where n >= 3
+- id: many-refusals
+  name: Many refusals for one person or agent
+  why: A misconfigured tool, a stolen device, or an attempt to find a way in. Ask the person first.
+  severity: Medium
+  tactics: [CredentialAccess]
+  techniques: [T1110]
+  every: 10
+  look_back: 10
+  entity: Principal
+  kql: |
+    Lockdown_CL
+    | where EventType endswith ".request" and Outcome == "deny"
+    | summarize arg_max(TimeGenerated, *) by EventId
+    | summarize Refused = count(), Resources = make_set(Resource, 20), User = take_any(AccountableUser), TimeGenerated = max(TimeGenerated) by Principal
+    | where Refused >= 20
+  once: principal
+  spl: type="*.request" outcome="deny" | dedup id | stats count AS refused values(resource) AS resources latest(user) AS user by principal | where refused >= 20
+- id: secret-revealed
+  name: A credential was shown in plain text
+  why: Whoever saw it can use it without the gateway. Rotate it when the work is done with lockdown secret rotate NAME.
+  severity: Medium
+  tactics: [CredentialAccess]
+  techniques: [T1555]
+  every: 5
+  look_back: 60
+  entity: Principal
+  kql: |
+    Lockdown_CL
+    | where EventType == "secret.reveal.request" and Outcome == "allow"
+    | where ingestion_time() > ago(5m)
+    | summarize arg_max(TimeGenerated, *) by EventId
+    | project TimeGenerated, Principal, AccountableUser, Secret = Resource, Device
+  once: id
+  spl: type="secret.reveal.request" outcome="allow" | dedup id | table _time id principal user resource node_name
+- id: approval-haste
+  name: One person approves very many exact calls
+  why: Tired approvers confirm without reading. Narrow the task or the resource instead.
+  severity: Low
+  tactics: [PrivilegeEscalation]
+  techniques: [T1621]
+  every: 60
+  look_back: 60
+  entity: Approver
+  kql: |
+    Lockdown_CL
+    | where EventType endswith ".request" and Outcome == "allow" and isnotempty(tostring(Detail.approved_by))
+    | summarize arg_max(TimeGenerated, *) by EventId
+    | mv-expand Approver = split(tostring(Detail.approved_by), ",") to typeof(string)
+    | summarize Approved = dcount(tostring(Detail.request)), Agents = make_set(Principal, 20), TimeGenerated = max(TimeGenerated) by Approver
+    | where Approved >= 30
+  once: detail.approved_by
+  spl: type="*.request" outcome="allow" detail.approved_by="*" | dedup id | makemv delim="," detail.approved_by | mvexpand detail.approved_by | stats dc(detail.request) AS approved values(principal) AS agents by detail.approved_by | where approved >= 30
+- id: first-access
+  name: First access of a person or agent to a resource in 14 days
+  why: Usually new work. Worth a look for databases and production hosts.
+  severity: Informational
+  tactics: [InitialAccess]
+  techniques: [T1078]
+  every: 60
+  look_back: 20160
+  entity: Principal
+  kql: |
+    Lockdown_CL
+    | where EventType == "session.start"
+    | summarize First = min(TimeGenerated), Sessions = dcount(SessionId) by Principal, Resource
+    | where First > ago(1h)
+    | project TimeGenerated = First, Principal, Resource, Sessions
+  once: principal, resource
+  spl: type="session.start" | stats earliest(_time) AS first dc(session) AS sessions by principal resource | where first > relative_time(now(), "-1h") | convert ctime(first)
+- id: recording-failed
+  name: A session ended because it could not be recorded
+  why: The gateway fails closed. Its disk may be full, or somebody floods the recording to hide something.
+  severity: Medium
+  tactics: [DefenseEvasion]
+  techniques: [T1562]
+  every: 5
+  look_back: 60
+  entity: Principal
+  kql: |
+    Lockdown_CL
+    | where EventType == "session.end" and tostring(Detail.reason) startswith "recording failed"
+    | where ingestion_time() > ago(5m)
+    | summarize arg_max(TimeGenerated, *) by EventId
+    | project TimeGenerated, Principal, Resource, Gateway, Reason = tostring(Detail.reason)
+  once: id
+  spl: type="session.end" detail.reason="recording failed*" | dedup id | table _time id principal resource host detail.reason
+- id: gateway-silent
+  name: A gateway sends no events any more
+  why: The gateway, its link to the control servers or the forwarder is down, or somebody holds events back. No other rule can fire for it meanwhile.
+  severity: Medium
+  tactics: [DefenseEvasion]
+  techniques: [T1562]
+  every: 60
+  look_back: 1440
+  entity: Gateway
+  kql: |
+    Lockdown_CL
+    | where EventType endswith ".request" or EventType == "session.end"
+    | summarize Last = max(TimeGenerated), Events = count() by Gateway
+    | where Last < ago(4h) and Events > 20
+    | project TimeGenerated = Last, Gateway, Events
+  once: host
+  spl: type IN ("*.request", "session.end") | stats latest(_time) AS last count AS events by host | where last < relative_time(now(), "-4h") AND events > 20 | convert ctime(last)
+- id: leavers-held
+  name: The identity provider reports very many leavers
+  why: A wrong setting at the provider, a stolen SCIM token, or a real wave. The rest is held back. Check at the provider, then raise --scim-max-leavers or revoke the token.
+  severity: High
+  tactics: [Impact]
+  techniques: [T1531]
+  every: 5
+  look_back: 60
+  entity: AccountableUser
+  kql: |
+    Lockdown_CL
+    | where EventType == "directory.user" and Outcome == "held"
+    | where ingestion_time() > ago(5m)
+    | summarize arg_max(TimeGenerated, *) by EventId
+    | project TimeGenerated, AccountableUser, Reason = tostring(Detail.reason)
+  once: id
+  spl: type="directory.user" outcome="held" | dedup id | table _time id user detail.reason

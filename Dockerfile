@@ -19,6 +19,7 @@ RUN mkdir -p /out/data
 
 # Nothing but the binary: no shell, no package manager.
 FROM scratch
+LABEL org.opencontainers.image.licenses="Apache-2.0" org.opencontainers.image.source="https://github.com/adamdekan/lockdown"
 COPY --from=build /out/lockdown /lockdown
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build --chown=65532:65532 /out/data /data

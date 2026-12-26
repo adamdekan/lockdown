@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"filippo.io/age"
+	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/node"
 	"github.com/adamdekan/lockdown/internal/trust"
 )
@@ -105,7 +106,7 @@ func newConsole(ctx context.Context, dir, addr, identity, adminDir string) (*con
 }
 
 func serveConsole(ctx context.Context, h http.Handler, lns []net.Listener) error {
-	s := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	s := netx.LocalServer(h)
 	context.AfterFunc(ctx, func() { s.Close() })
 	for _, l := range lns[1:] {
 		go s.Serve(l)

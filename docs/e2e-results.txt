@@ -1,16 +1,16 @@
 policy 1 is in force
 lab is up: /tmp/lockdown-lab
-lab started in 30s
+lab started in 31s
 
 == Network: encrypted, direct where possible, relayed where not, closed by default
   pass  laptop and gateway, each behind its own NAT, connect directly
-        alice-pc to gw1 at 203.0.113.103:50004, 250µs
+        alice-pc to gw1 at 203.0.113.103:58351, 1.55ms
   pass  agent behind a symmetric NAT falls back to a relay
         triage-bot to gw1: relay via https://203.0.113.12:8443
   pass  every peer has a post-quantum key (ML-KEM-768) in place
         5 peers
   pass  a capture on the internet link shows neither content nor credential
-        22466 bytes captured
+        10406 bytes captured
   pass  control: the same capture method at the target does see both
   pass  alice cannot reach the data center subnet directly
         timeout, packets dropped by policy at the router
@@ -19,22 +19,22 @@ lab started in 30s
   pass  but only on the port that policy names
         10.10.0.10:5432 dropped
   pass  names resolve and ping works between laptops
-        64 bytes from 100.66.0.150: icmp_seq=1 ttl=64 time=2.43 ms
+        64 bytes from 198.18.127.222: icmp_seq=1 ttl=64 time=2.76 ms
   pass  an open port that no policy allows stays closed
         bob-pc:2222 dropped
   pass  throughput through the mesh
-        1.58 Gbit/s encrypted, 13.8 Gbit/s raw veth, both ends and iperf on this shared 4 core machine
+        2.83 Gbit/s encrypted, 13.4 Gbit/s raw veth, both ends and iperf on this shared 4 core machine
 
 == Brokered access: the credential stays in the gateway
   pass  alice reads the database under a one-session role
-        ld_7vvbl7akzuwrk2jt|1000
+        ld_tip54see2eemorhh|1000
   pass  the read profile cannot write, the database itself refuses
         ERROR: permission denied for table orders
   pass  bulk extraction stops at the row limit
         rminated abnormally before or while processing the request. connection to server was lost
   pass  session roles are gone afterwards
   pass  writing needs approval, a request was filed
-        psql: error: connection to server on socket "/tmp/lockdown-db-382560085/.s.PGSQL.5432" failed: FATAL: lockdown: approval required, request lrxnas47pssszi6e is waiting for
+        psql: error: connection to server on socket "/tmp/lockdown-db-3711687258/.s.PGSQL.5432" failed: FATAL: lockdown: approval required, request dzwr2tfvixnie7sl is waiting fo
   pass  alice cannot approve herself
         lockdown: not an approver for this resource
   pass  a wrong passphrase approves nothing
@@ -46,7 +46,7 @@ lab started in 30s
   pass  SSH with a certificate that lives for minutes, exit code intact
         uid=30034(lab-deploy) gid=30034(lab-deploy) groups=30034(lab-deploy)
   pass  the server's own log names the human
-        Accepted publickey for lab-deploy from 10.10.0.3 port 33680 ssh2: ED25519-CERT SHA256:yugd1xPiGtKXWsC6Dc1zHgHKfXgKkVHoF7bgQ7oBsPA ID alice@acme.test via lockdown session 
+        Accepted publickey for lab-deploy from 10.10.0.3 port 48812 ssh2: ED25519-CERT SHA256:6CD+bn333zAqFkmWiwINKmHS4XnJOex7fXa14T+d7kk ID alice@acme.test via lockdown session 
   pass  logins that are not offered are refused
         lockdown: login mail is not offered on web1
   pass  API call without holding the token
@@ -68,17 +68,17 @@ lab started in 30s
   pass  files go both ways with plain sftp, unchanged
         200000 bytes
   pass  audit events reach a SIEM webhook
-        55 events delivered
+        61 events delivered
 
 == Speed (four virtual CPUs shared by all 20 machines of the lab)
   pass  API call: policy, credential, durable audit and mesh together
         median 3.2 ms through Lockdown, 0.7 ms without
   pass  database session with a fresh role, from start to finish
-        62 ms on average
+        66 ms on average
   pass  SSH command with a fresh certificate, from start to finish
-        114 ms on average
+        122 ms on average
   pass  memory per process
-        {'ctl1': 33, 'gw1': 45, 'agent': 31} MiB
+        {'ctl1': 34, 'gw1': 47, 'agent': 32} MiB
 
 == Single sign-on: verified by the gateway itself against a real Dex server
   pass  root login asks for a fresh sign-on
@@ -88,7 +88,7 @@ lab started in 30s
   pass  alice signs in
         signed in as alice@acme.test
   pass  sign-on alone is not enough for root, approval is next
-        lockdown: approval required, request nqkehf2xj7v3xmak is waiting for group:leads
+        lockdown: approval required, request c4jhsfet57ptwpti is waiting for group:leads
   pass  with both, root access works
         uid=0(root) gid=0(root) groups=0(root)
 
@@ -100,25 +100,25 @@ lab started in 30s
   pass  only its sponsor can give it one
         lockdown: you are not the sponsor of a live agent with this name
   pass  alice signs a 30 minute task
-        ji63i2w5efcbmnls
+        bizb4j4ynrgoqqii
   pass  now it can query
         {'columns': ['id', 'item'], 'result': 'SELECT 2', 'rows': [[1, 'item 1'], [2, 'item 2']], 'truncated': False}
   pass  never beyond its policy, even with a task
         {'error': 'failed to connect to `user=write database=orders`: lockdown:5432 (lockdown): server error: FATAL: lockdown: denied by policy: db:write on orders-db (SQLSTATE 2
   pass  an allowed command runs
-        {'exit': 0, 'stderr': '', 'stdout': 'up 27 minutes\n'}
+        {'exit': 0, 'stderr': '', 'stdout': 'up 2 hours, 39 minutes\n'}
   pass  command chaining past the allowed prefix is refused
         {'error': 'denied by policy: ssh:exec on web1'}
   pass  a write pauses for a human
-        {"error":"approval_required","message":"approval required, request xls2etmpabjrqgu5 is waiting for group:sre","request":"xls2etmpabjrqgu5"}
+        {"error":"approval_required","message":"approval required, request 24bej6hrp6tdqzsc is waiting for group:sre","request":"24bej6hrp6tdqzsc"}
   pass  the human sees the exact call
-        waiting agent:triage-bot wants http:write on tickets (11:36) POST /tickets {"title":"from the agent"} reason: triage ticket 1 nqkehf2xj7v3xmak approved alice@acme.test wa
+        waiting agent:triage-bot wants http:write on tickets (13:47) POST /tickets {"title":"from the agent"} reason: triage ticket 1 c4jhsfet57ptwpti approved alice@acme.test wa
   pass  the agent cannot approve itself
         lockdown: only a human can approve
   pass  after approval exactly this call works
         {"title": "from the agent", "id": 2, "by": "agent:triage-bot"}
   pass  once: repeating it needs a new approval
-        {"error":"approval_required","message":"approval required, request 76q5pl4apbsnysqe is waiting for group:sre","request":"76q5pl4apbsnysqe"}
+        {"error":"approval_required","message":"approval required, request 6lblewxxl6rev3oy is waiting for group:sre","request":"6lblewxxl6rev3oy"}
   pass  a different body was never covered
   pass  the agent cannot trick the API into showing the token
   pass  proxied MCP server: allowed tool runs
@@ -134,7 +134,7 @@ lab started in 30s
   pass  control: a human with the right can reveal it
         value matches (not shown)
   pass  no credential is anywhere in the agent's files
-        120556 bytes searched
+        120650 bytes searched
 
 == Credential rotation
   pass  alice may not rotate
@@ -151,21 +151,21 @@ lab started in 30s
 
 == MySQL 8.4 and MariaDB 10.11: the same rules, another wire protocol
   pass  alice reads MySQL under an account made for this session, over checked TLS
-        ld_ghwgkv65jxoaq3tx_6b301729@10.10.0.3 1000
+        ld_ubhaumankg7omseo_6b3035f7@10.10.0.3 1000
   pass  the MySQL 8.4 client connects by name, without a password
         8.4.13 own client
   pass  the same with MariaDB
         10.11.14-MariaDB-0ubuntu0.24.04.1-log Person One 10.11.14-MariaDB-0ubuntu0.24.04.1-log Person Two
   pass  the read profile cannot write, MySQL itself refuses
-        RROR 1142 (42000) at line 1: DELETE command denied to user 'ld_sdkzoedgcspaikod_6b301729'@'10.10.0.3' for table 'orders'
+        RROR 1142 (42000) at line 1: DELETE command denied to user 'ld_ayj6qlctamp7goae_6b3035f7'@'10.10.0.3' for table 'orders'
   pass  bulk extraction stops at the row limit
         ERROR 1053 (08S01) at line 1: lockdown: session ended: row limit of 500 reached
   pass  a server cannot ask the client for its files
         at line 1: Loading local data is disabled; this must be enabled on both the client and server sides
   pass  a real database account cannot be named, only a profile
-        ERROR 1045 (28000): lockdown: connect with one of these profiles as user name: write, read
+        ERROR 1045 (28000): lockdown: connect with one of these profiles as user name: read, write
   pass  writing needs approval
-        ERROR 1045 (28000): lockdown: approval required, request hhpbbju3bkfncgoh is waiting for group:leads
+        ERROR 1045 (28000): lockdown: approval required, request p7525qzl4t5u6if2 is waiting for group:leads
   pass  after approval the write goes through
         1
   pass  Ctrl-C stops the running statement on the server
@@ -186,11 +186,11 @@ lab started in 30s
   pass  the kubeconfig holds no credential
         { "apiVersion": "v1", "clusters": [ { "cluster": { "server": "http://cluster.acme.internal" }, "name": "cluster" } ], "contexts": [ { "context": { "cluster": "cluster", "
   pass  plain kubectl works with it by name
-        NAME READY STATUS RESTARTS AGE web-846c57d6c4-w2cbr 1/1 Running 0 41s
+        NAME READY STATUS RESTARTS AGE web-846c57d6c4-qrl94 1/1 Running 0 42s
   pass  secrets stay closed, also through a change that returns them
         Error from server (Forbidden): lockdown: denied by policy: k8s:secrets on cluster
   pass  a command in a pod, exit code intact
-        in-web-846c57d6c4-w2cbr command terminated with exit code 4
+        in-web-846c57d6c4-qrl94 command terminated with exit code 4
   pass  not in another namespace
         error: unable to upgrade connection: lockdown: denied by policy: k8s:exec on cluster
   pass  nobody can act as somebody else
@@ -200,15 +200,15 @@ lab started in 30s
   pass  port-forward reaches the pod
         hello from shop
   pass  kubectl cp moves 3 MB unchanged
-        f073aea196f5005765b3d8fb1518574aa7f70397e0a2d26e3d7c244082351db2 /tmp/f
+        8e9482016e4c5c35b1f395402294eedc667de2dbe885b9aaebfda84a36d4dcc8 /tmp/f
   pass  a change waits for approval
-        Error from server (Forbidden): lockdown: approval required, request jilgtfnjnq4t3wr3 is waiting for group:leads
+        Error from server (Forbidden): lockdown: approval required, request kv63xaiua3fekvs7 is waiting for group:leads
   pass  the approver sees the exact change
-        waiting alice@acme.test wants k8s:write on cluster (11:36) patch deployments/scale web in shop {"spec":{"replicas":2}} hhpbbju3bkfncgoh approved alice@acme.test wants db:
+        waiting alice@acme.test wants k8s:write on cluster (13:47) patch deployments/scale web in shop {"spec":{"replicas":2}} p7525qzl4t5u6if2 approved alice@acme.test wants db:
   pass  after approval exactly this change works
         deployment.apps/web scaled
   pass  another number needs another approval
-        Error from server (Forbidden): lockdown: approval required, request 3u3ypp47q66uyh4e is waiting for group:leads
+        Error from server (Forbidden): lockdown: approval required, request fams6f6gnxef7fpy is waiting for group:leads
   pass  the agent reads its namespace, deletes nothing and sees no other one
         {"apiVersion":"v1","code":403,"kind":"Status","message":"lockdown: denied by policy: k8s:write on cluster","metadata":{},"reason":"Forbidden","status":"Failure"}
   pass  the gateway's own token reads nothing and can't become cluster admin
@@ -241,7 +241,7 @@ lab started in 30s
   pass  VNC over checked TLS: alice may watch, input is dropped
   pass  control needs approval, after that it works
   pass  a server with another certificate gets no password
-        [11:36:39:513] [24352:00005f20] [WARN][com.freerdp.client.common.cmdline] - [warn_credential_args]: Using /p is insecure [11:36:39:514] [24352:00005f20] [WARN][com.freerd
+        [13:48:06:183] [7484:00001d3c] [WARN][com.freerdp.client.common.cmdline] - [warn_credential_args]: Using /p is insecure [13:48:06:183] [7484:00001d3c] [WARN][com.freerdp.
   pass  an agent without a rule gets no desktop
         lockdown: denied by policy: desktop:view on office-pc
 
@@ -251,94 +251,169 @@ lab started in 30s
   pass  one control server down: nothing changes for users
         1
   pass  approvals keep working on the second one
-        ke6ne3vn2vatse2v
+        przcttmauzcujefc
   pass  both control servers down: new sessions still work
         served from verified local state
   pass  a gateway even restarts without any control server
         policy 3 from its cache, link ok: False
   pass  what needs the server fails closed
-        {"error":"approval_required","message":"approval is required but the request could not be filed: no control server reachable: Post \"https://203.0.113.11:8443/v1/put\": d
+        {"error":"approval_required","message":"approval is required but the request could not be filed: no control server reachable: Post \"https://203.0.113.10:8443/v1/put\": d
   pass  the active gateway (gw1) dies, the other takes over the same addresses
         working again after 3.7s
+  pass  a session cut by that gets its end in the log, its recording is complete up to there
+        0.09s x echo cut in the middle; sleep 60 0.09s o cut in the middle recording: complete, matches the signed audit log
 
 == Audit and recordings
   pass  every agent action names agent, sponsor, task and purpose
-        {'principal': 'agent:triage-bot', 'user': 'alice@acme.test', 'task': 'ji63i2w5efcbmnls', 'purpose': 'triage ticket 1', 'resource': 'orders-db', 'action': 'db:read', 'poli
+        {'principal': 'agent:triage-bot', 'user': 'alice@acme.test', 'task': 'bizb4j4ynrgoqqii', 'purpose': 'triage ticket 1', 'resource': 'orders-db', 'action': 'db:read', 'poli
   pass  denials are on record too
-        16 denials of 378 events, for example agent:triage-bot desktop:view office-pc
+        28 denials of 397 events, for example alice@acme.test udp/53819 10.10.0.2
   pass  the auditor replays what the agent did, and it matches the signed log
-        0.08s x uptime -p 0.08s o up 27 minutes recording: complete, matches the signed audit log
+        0.07s x uptime -p 0.08s o up 2 hours, 39 minutes recording: complete, matches the signed audit log
   pass  SQL statements are in the recording
         0.02s q select current_user, count(*) from orders 0.02s r SELECT 1 recording: complete, matches the signed audit log
 
 == A fully compromised control server (attacker can write its database)
   pass  before: every node's log verifies
-        router 3 events, signatures and chain intact gw2 347 events, signatures and chain intact gw1 29 events, signatures and chain intact bob-pc 3 events, signatures and chain 
+        router 15 events, signatures and chain intact gw2 349 events, signatures and chain intact gw1 33 events, signatures and chain intact bob-pc 3 events, signatures and chain
   pass  only auditors can read it
         gw2 cannot be asked for its newest event: auditors only gw1 cannot be asked for its newest event: auditors only lockdown: auditors only
   pass  a full database dump holds no credential, command, SQL or request text
-        21686496 bytes searched, control word found, leaks: []
+        21698803 bytes searched, control word found, leaks: []
   pass  a forged allow-everything policy is ignored by every node
         nodes stay on policy 3
   pass  a forged approval grants nothing
-        {"error":"approval_required","message":"approval required, request 42d4sndjofounnpg is waiting for group:sre","request":"42d4sndjofounnpg"}
+        {"error":"approval_required","message":"approval required, request jb7djnnds24b23ry is waiting for group:sre","request":"jb7djnnds24b23ry"}
   pass  deleting one audit event is detected
         ['gw2 TAMPERED: event 5 is missing (found 6)']
   pass  replacing one is detected
         ['gw2 TAMPERED: event 7 is missing (found 6)']
   pass  hiding the newest events is detected
-        ['gw2 TAMPERED: the control server shows 352 events but the gateway has written 355']
+        ['gw2 TAMPERED: the control server shows 353 events but the gateway has written 356']
   pass  control: restored, it verifies again
+
+== Unfinished and unsigned requests
+  pass  120 unsigned requests of 4 MB from 12 addresses take little memory from the control server
+        34 MB before, 125 MB at most
+  pass  members work on during that
+        a new policy reached the gateway in 0.9s
+  pass  the local proxy closes a connection that it has refused
+        HTTP/1.1 407 Proxy Authentication Required closed after 0.0 s
 
 == Disaster: both control servers and their database are destroyed
   pass  a backup is made while everything runs, encrypted to the auditors
-        /tmp/lockdown-lab/night.backup written, 26871 KB, 1 keys can open it.
+        /tmp/lockdown-lab/night.backup written, 26734 KB, 1 keys can open it.
   pass  servers, their keys and the database are deleted, sessions still work
         served without any server
   pass  the backup can be checked without writing anything
-        network 744c7c39a0f65eee280d7007e76988a6, backup of 2026-12-26T11:37:28Z 82 signed statements, policy 3, 8 nodes 393 log events 51 recordings, 51 complete and matching th
+        network 7e4db19984fdb1b76c2b495da7a488ec, backup of 2026-12-26T13:49:21Z 82 signed statements, policy 4, 8 nodes 410 log events 52 recordings, 52 complete and matching th
   pass  it does not write over a database in use
         lockdown: the database is not empty
   pass  a backup of PostgreSQL also restores into a single file
-        20980 KB
+        20996 KB
   pass  both servers are back under their old identity, nobody has to join again
-        9s after the restore began
+        11s after the restore began
   pass  the nodes returned what was newer: enrollment, revocation, rotated password, policy
-        {'node': 9, 'revoke': 1, 'secret': 30, 'policy': 4}
+        {'node': 9, 'revoke': 1, 'secret': 30, 'policy': 5}
   pass  a node that joins only now learns of the revocation as well
-        policy 4
+        policy 5
   pass  the log of every node verifies without a gap
-        router 3 events, signatures and chain intact gw2 369 events, signatures and chain intact gw1 33 events, signatures and chain intact bob-pc 4 events, signatures and chain 
+        router 23 events, signatures and chain intact gw2 370 events, signatures and chain intact gw1 35 events, signatures and chain intact bob-pc 4 events, signatures and chain
   pass  a recording made after the backup is back too
-        0.08s x echo written after the backup 0.08s o written after the backup recording: complete, matches the signed audit log
+        0.07s x echo written after the backup 0.08s o written after the backup recording: complete, matches the signed audit log
   pass  sessions work, also with the password rotated after the backup
         with the rotated password
   pass  a one-time approval used after the backup can't be used again
-        {"error":"approval_required","message":"approval required, request 2epia3x2ggvvre5m is waiting for group:sre","request":"2epia3x2ggvvre5m"}
+        {"error":"approval_required","message":"approval required, request btgs5zgdnxuytcl4 is waiting for group:sre","request":"btgs5zgdnxuytcl4"}
   pass  new approvals work
         {"title": "once", "id": 4, "by": "agent:triage-bot"}
 
+== Recordings: in S3 storage, for as long as the policy says and no longer
+  pass  new recordings go to the bucket, encrypted, and not to the database
+        2 objects
+  pass  the auditor replays from there as before
+        0.08s x echo forget-me 0.09s o forget-me recording: complete, matches the signed audit log
+  pass  before its time even the owner of the bucket can't delete one
+        403 <?xml version="1.0" encoding="UTF-8"?> <Error><Code>AccessDenied</Code><Message>Access Denied because object protected by object lock.</Message><R
+  pass  one that disappears without a signed record is noticed
+        ['recordings TAMPERED: recording giucztw4jdphbva5-oumzmbymbe6l6hna is missing and nobody signed that its time was over']
+  pass  a recording is deleted when its time is over, with every version in the bucket
+        67s after the session, kept for 60s
+  pass  the auditor sees why it is gone and who signed that
+        lockdown: this recording was kept for 1m0s and then deleted, as policy 7 says; signed record: event 442 of giucztw4jdphbva5, 2026-12-26T13:51:12Z
+  pass  a longer time for one resource and a legal hold are respected
+  pass  the log still verifies, deleted recordings are accounted for
+        recordings 3 stored, 55 deleted after their time with a signed record
+
+== The log in a SIEM: nothing lost, nothing doubled
+  pass  a service can't read the log just because it is in the network
+        lockdown: auditors only
+  pass  with the tag from the policy it reads the log, but not what is stored of recordings
+        lockdown: auditors only
+  pass  everything there is arrives
+        512 events, 512 delivered
+  pass  while the SIEM is down the forwarder waits and its metrics say so
+        43 events wait, down for 19s, forwarder killed 3 times
+  pass  SIEM back, forwarder killed meanwhile: no event lost, none doubled
+        556 events, 556 delivered
+  pass  killed during deliveries: nothing lost, and what came twice has the same id
+        598 events, 0 came twice
+  pass  an event removed from the database raises an alarm in the SIEM
+        {"id": "giucztw4jdphbva5/536/damaged", "emitter_name": "gw2", "emitter": "giucztw4jdphbva5", "seq": 536, "prev": "", "time": "2026-12-26T13:52:07.888822784Z", "type": "lo
+  pass  gateways have metrics that Prometheus accepts, without names of people
+        13 metrics, for example sessions 0.0, audit_events_total 41.0
+
+== Groups and leavers from the identity provider
+  pass  dora is in no group of the policy: no access
+        lockdown: denied by policy: ssh:exec on web1
+  pass  a mapping in the policy alone changes nothing before a login
+        lockdown: denied by policy: ssh:exec on web1
+  pass  after signing in, the groups of the identity provider give access
+        0.8s after the login
+  pass  an approver by such a group reads the request and approves it
+        alice@acme.test (answers to alice@acme.test) wants db:write on orders-db database session on orders with profile write approved
+  pass  with a wrong token nothing happens
+        (401, {'detail': 'wrong token', 'schemas': ['urn:ietf:params:scim:api:messages:2.0:Error'], 'status': '401'})
+  pass  messages that add people or members give nobody anything
+        alice is now in the provider's group of leads: lockdown: denied by policy: reveal on tickets-token
+  pass  taken out of a group: access is gone, the login no longer counts
+        0.8s
+  pass  a new login brings back only the groups that are left
+        lockdown: denied by policy: ssh:exec on web1
+  pass  account disabled: the open SSH session ends, the agent has no access either
+        session after 0.07s, agent after 2.08s
+  pass  enabling the account again gives nothing back, that needs an admin
+        lockdown: context deadline exceeded
+  pass  all of it is in the log
+
+== On the same laptops as Tailscale
+  pass  Tailscale starts beside Lockdown: both work
+        alice is 100.105.3.250 there and 198.18.144.197 here
+  pass  and that with its rule in place that drops its address range on other interfaces
+        ip saddr 100.64.0.0/10 iifname != "tailscale0" counter packets 0 bytes 0 drop
+  pass  Lockdown starts beside Tailscale: both work
+  pass  no tunnel runs inside the other
+        ['192.168.1.3:40828', '203.0.113.103:56147']
+  pass  Tailscale goes, Lockdown stays
+
 == An update in which not every gateway has the new version yet
   pass  a policy can't be published while a gateway or router is too old for it
-        lockdown: "quarantine" in this policy is too new for after (dev), fresh (dev), gw1 (dev), gw2 (dev), router (dev). Update them first, or revoke those that are gone
+        lockdown: "quarantine" in this policy is too new for after (dev), fresh (dev), gw1 (dev), gw2 (dev), router (dev), scim (dev), siem (dev). Update them first, or revoke th
   pass  a gateway too old for the policy in force ends what is open
         after 0.0s: lockdown: session ended: the policy in force needs a newer version of Lockdown than this gateway runs, access is refused until it is updated
   pass  and refuses what is new, instead of using the policy before
         lockdown: the policy in force needs a newer version of Lockdown than this gateway runs, access is refused until it is updated
   pass  its status says why
-        policy 5 can't be read by this version of Lockdown: json: unknown field "quarantine"
+        policy 13 can't be read by this version of Lockdown: json: unknown field "quarantine"
   pass  an admin's program that is too old can't drop the new restriction by accident
-        lockdown: policy 5 can't be read by this version of Lockdown: json: unknown field "quarantine". Update this program first, or what the newer policy restricts would be los
+        lockdown: policy 13 can't be read by this version of Lockdown: json: unknown field "quarantine". Update this program first, or what the newer policy restricts would be lo
   pass  an updated gateway takes over, although the other one still runs
         after 1.3s
   pass  with a policy it can read, the old one gives access again
-  pass  a gateway of the released 0.1.1 is named as well
-        lockdown: "quarantine" in this policy is too new for after (dev), fresh (dev), gw1 (v0.1.1), router (dev). Update them first, or revoke those that are gone
-  pass  what 0.1.1 can read still reaches it
 
 == Kill switch and revocation
   pass  the sponsor kills the agent, it is cut off
-        1.01s after the command returned (upper bound, includes a 1s probe)
+        1.03s after the command returned (upper bound, includes a 1s probe)
   pass  an admin revokes alice, her running SSH session ends
         after 0.78s: client_loop: send disconnect: Broken pipe
   pass  her device has no network any more
@@ -351,9 +426,9 @@ lab started in 30s
   pass  break glass: the admin key opens a secret offline from a backup
         matches the live password (not shown)
   pass  raising the quorum too early would cut off the gateways, so it is refused
-        lockdown: this change would cut off the network, because these don't carry 2 signature(s) of the new admins yet: gateway gw1, gateway gw2, policy 0000000007, relay relay3
+        lockdown: this change would cut off the network, because these don't carry 2 signature(s) of the new admins yet: gateway gw1, gateway gw2, policy 0000000014, relay relay3
   pass  with two admins required, one signature changes nothing
-        policy 8 proposed, 1 more admin(s) must run: lockdown admin cosign policy 0000000008
+        policy 15 proposed, 1 more admin(s) must run: lockdown admin cosign policy 0000000015
   pass  the second signature puts it in force
         signed, 2 of 2
 
@@ -382,7 +457,7 @@ lab is up: /tmp/lockdown-lab
   pass  a cluster is opened by name: pods, logs and a shell
   pass  a restart waits for approval and then runs exactly as it was asked
   pass  the workbench works the same on MySQL, down to the server's own refusal
-        Error 1142 (42000): DROP command denied to user 'ld_6f72glmwq7syubgs_6b30180b'@'10.10.0.3' for table 'orders'
+        Error 1142 (42000): DROP command denied to user 'ld_u2ox4kj33p7f6hmg_6b3037dd'@'10.10.0.3' for table 'orders'
   pass  alice works in a terminal in the browser
   pass  single sign-on works from the page, against a real identity provider
   pass  bob watches the live session after unlocking the auditor key, not before
@@ -401,13 +476,13 @@ lab is up: /tmp/lockdown-lab
   pass  alice has no way to see a value, not in the page and not past it
         {"error":"denied by policy: reveal on orders-admin"}
   pass  bob registers a security key, an admin compares the code and accepts it
-        the passphrase does not open your approval key; code 95b2 7402 8cc6
+        the passphrase does not open your approval key; code dfc8 75d6 f7c5
   pass  the passphrase alone approves nothing any more, not on the page and not past it
         alice@acme.test (answers to alice@acme.test) wants db:write on orders-db reason: Check the third order lockdown: your decisions need your security key, use lock
   pass  with a touch of the key the approval counts and alice's write runs
   pass  a task for bob's agent needs the touch as well
   pass  a phone is added with a code from the screen, both sides show the same key
-        7fa5 cbc0 62b5
+        4945 0bd0 92e1
   pass  before an admin has accepted it, the phone gets in nowhere
         this phone isn't accepted yet, or not any more
   pass  an admin accepts the phone, then it signs in with the passkey
@@ -420,7 +495,7 @@ lab is up: /tmp/lockdown-lab
   pass  a refusal from the phone counts as well
   pass  the phone pages have no accessibility violation, light and dark
   pass  the iPhone app's own code is added, signs in, approves one call and denies another
-        fbfd 7f1c 4354
+        6267 2696 f51d
   pass  bob stops his agent from the phone, it is out for good
         control: NOT IN THE NETWORK ANY MORE: revoked: stopped from the phone policy: 4 relay: https://203.0.113.10:8443
   pass  a phone taken out of the policy is signed out at once and stays out
@@ -439,7 +514,7 @@ lab is up: /tmp/lockdown-lab
   pass  alice is no auditor: no log, no recording, only her own sessions
   pass  offboarding a person ends every device, and takes the person out of the groups
   pass  a signed backup can be downloaded, without a readable secret in it
-        751442 bytes
+        751153 bytes
   pass  locking wipes the admin key, the next change asks again
   pass  search jumps to a resource with the keyboard alone
   pass  a second admin is added, and from then on a change needs both
@@ -455,4 +530,38 @@ lab is up: /tmp/lockdown-lab
   pass  the browser run came to its end
         67 steps
 
-240 passed, 0 failed in 487s
+274 passed, 0 failed in 752s
+
+== Upgrade of a running network from the released 0.1.1
+policy 1 is in force
+lab is up: /tmp/lockdown-lab
+  pass  everything runs on 0.1.1
+        100.68.208.1
+  pass  the new admin program reads the old network
+        alice-pc human alice@acme.test cp525vjvn6yjvahu live until 2027-06-24
+  pass  after the update of ctl1 access works
+        checked in 0.2s
+  pass  after the update of ctl2 access works
+        checked in 0.2s
+  pass  after the update of gw2 access works
+        checked in 0.1s
+  pass  a policy that 0.1.1 can't read isn't published while gw1 still has it
+        lockdown: "log_readers" in this policy is too new for gw1 (v0.1.1), router (v0.1.1). Update them first, or revoke those that are gone
+  pass  after the update of gw1 access works
+        checked in 0.1s
+  pass  after the update of router access works
+        checked in 0.1s
+  pass  after the update of agent access works
+        checked in 0.1s
+  pass  after the update of bob access works
+        checked in 0.1s
+  pass  after the update of alice access works
+        checked in 1.2s
+  pass  addresses stay as they were
+        100.68.208.1
+  pass  now the new policy is accepted
+        policy 2 is in force
+  pass  the audit trail from before and after is one chain
+        recordings 10 stored, 0 deleted after their time with a signed record
+
+14 passed, 0 failed in 51s

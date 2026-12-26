@@ -17,6 +17,11 @@
               <Shortcut Id="menu" Directory="ProgramMenuFolder" Name="Lockdown" WorkingDirectory="INSTALLDIR" Icon="app.ico" Advertise="yes"/>
             </File>
           </Component>
+          <Component Id="Licenses" Guid="3D7B0F2A-94C1-4E86-A0B5-7F1C2E9D5B63" Win64="yes">
+            <File Id="license" Name="LICENSE.txt" Source="LICENSE" KeyPath="yes"/>
+            <File Id="notice" Name="NOTICE.txt" Source="NOTICE"/>
+            <File Id="third" Name="THIRD_PARTY_NOTICES.txt" Source="THIRD_PARTY_NOTICES.txt"/>
+          </Component>
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder"/>
@@ -24,6 +29,7 @@
     <Feature Id="All" Level="1">
       <ComponentRef Id="Cli"/>
       <ComponentRef Id="App"/>
+      <ComponentRef Id="Licenses"/>
     </Feature>
   </Product>
 </Wix>

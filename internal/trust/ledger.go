@@ -36,6 +36,15 @@ type Ledger struct {
 	sigOK   map[string]bool
 	state   *State
 	dirty   bool
+	groups  map[string][]string
+}
+
+// SetGroups adds what this node has verified itself about the groups of people
+// at the identity provider: lower case user, then groups of the policy.
+func (l *Ledger) SetGroups(g map[string][]string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.groups, l.dirty = g, true
 }
 
 func NewLedger(net string) *Ledger {
@@ -251,6 +260,9 @@ type State struct {
 	// here, usually because this version is too old for them. Policy is then the
 	// one before. It still helps to reach the others, but it gives no access.
 	Unread      string
+	Groups      map[string][]string // from the identity provider, see SetGroups
+	addrs       Addrs
+	SignInAfter map[string]time.Time // logins of this user up to then no longer count
 	Delegations map[string]*Delegation
 	Nodes       map[string]*Node // cryptographically valid, check Live before trusting
 	Dead        map[string]string
@@ -283,7 +295,7 @@ func (l *Ledger) current() *State {
 }
 
 func (l *Ledger) fold() *State {
-	s := &State{Net: l.Net, Delegations: map[string]*Delegation{}, Nodes: map[string]*Node{}, Dead: map[string]string{},
+	s := &State{Net: l.Net, Groups: l.groups, SignInAfter: map[string]time.Time{}, Delegations: map[string]*Delegation{}, Nodes: map[string]*Node{}, Dead: map[string]string{},
 		Secrets: map[string][]*Secret{}, Requests: map[string]*Request{}, ReqHash: map[string]string{},
 		Approvals: map[string][]*Approval{}, Tasks: map[string]*Task{}, Presence: map[string]*Presence{}, SSO: map[string]*SSO{},
 		byWG: map[string]*Node{}, byIP: map[netip.Addr]*Node{}, byName: map[string]*Node{}}
@@ -297,6 +309,10 @@ func (l *Ledger) fold() *State {
 	a := parsed[Authority](l, g.Env)
 	if a == nil || a.Epoch != 0 || a.check() != nil || !l.quorum(g.Env, a) {
 		prob("invalid genesis")
+		return s
+	}
+	if s.addrs, _ = ParseRange(a.Range4); !s.addrs.Range.IsValid() {
+		prob("invalid address range")
 		return s
 	}
 	s.Authority, s.AuthHash, s.EverAdmin = a, g.Env.Hash(), a.Keys()
@@ -387,7 +403,7 @@ func (l *Ledger) fold() *State {
 			prob("node %s: bad signature", n.ID)
 			continue
 		}
-		if err := checkNode(l.Net, n, d); err != nil {
+		if err := checkNode(l.Net, s.addrs, n, d); err != nil {
 			prob("node %s: %v", n.ID, err)
 			continue
 		}
@@ -408,6 +424,9 @@ func (l *Ledger) fold() *State {
 			continue
 		}
 		admin := slices.ContainsFunc(s.EverAdmin, func(k string) bool { return l.signedBy(it.Env, k) })
+		if !admin && (r.Kind == "user" || r.Kind == "login") {
+			admin = l.directoryEver(s, it.Env)
+		}
 		var by []string // lower case
 		if !admin {
 			by = l.signers(s, it.Env, r)
@@ -435,6 +454,9 @@ func (l *Ledger) fold() *State {
 				((r.Kind == "user" && d.User != "" && strings.EqualFold(d.User, r.Target)) || (r.Kind == "agent" && d.Kind == "agent" && d.Name == r.Target))) {
 				s.Dead["delegation/"+id] = why
 			}
+		}
+		if u := strings.ToLower(r.Target); r.Kind == "login" && mine(u) && r.At.After(s.SignInAfter[u]) {
+			s.SignInAfter[u] = r.At
 		}
 		if r.Kind == "task" || r.Kind == "approval" {
 			// Resolved below once owners are known.
@@ -606,6 +628,38 @@ func (s *State) withdrawn(kind, id, user string) bool {
 	return s.Dead[kind+"/"+id+"/"] != "" || s.Dead[kind+"/"+id+"/"+strings.ToLower(user)] != ""
 }
 
+// IsDirectory tells whether a node may pass on that somebody has left.
+func (s *State) IsDirectory(n *Node) bool {
+	return n != nil && n.Kind == "service" && s.Policy != nil && slices.ContainsFunc(s.Policy.Directory, n.HasTag)
+}
+
+// directoryEver tells whether a service signed this that had the right to under
+// any policy so far. Who has left must not come back because the service was
+// replaced.
+func (l *Ledger) directoryEver(s *State, e *Envelope) bool {
+	var by *Node
+	for _, n := range s.Nodes {
+		if n.Kind == "service" && len(n.Tags) > 0 && l.signedBy(e, n.SignKey) {
+			by = n
+		}
+	}
+	if by == nil {
+		return false
+	}
+	for _, it := range l.sorted(KPolicy) {
+		if !slices.ContainsFunc(s.EverAdmin, func(k string) bool { return l.signedBy(it.Env, k) }) {
+			continue
+		}
+		var d struct {
+			Directory []string `json:"directory"`
+		}
+		if json.Unmarshal(it.Env.Payload, &d) == nil && slices.ContainsFunc(d.Directory, by.HasTag) {
+			return true
+		}
+	}
+	return false
+}
+
 // signers names the people, in lower case, whose key signed a revocation. An
 // enrollment can claim any public key as its own, so all of them count, not one.
 func (l *Ledger) signers(s *State, e *Envelope, r *Revocation) []string {
@@ -657,7 +711,7 @@ func (l *Ledger) standing(s *State, e *Envelope) (int, *Node) {
 			}
 		}
 	case KRevoke:
-		if r := parsed[Revocation](l, e); r != nil && (slices.ContainsFunc(s.EverAdmin, func(k string) bool { return l.signedBy(e, k) }) || len(l.signers(s, e, r)) > 0) {
+		if r := parsed[Revocation](l, e); r != nil && (slices.ContainsFunc(s.EverAdmin, func(k string) bool { return l.signedBy(e, k) }) || len(l.signers(s, e, r)) > 0 || (r.Kind == "user" || r.Kind == "login") && l.directoryEver(s, e)) {
 			return 1, nil
 		}
 	case KSecret:
@@ -701,13 +755,13 @@ func (l *Ledger) standing(s *State, e *Envelope) (int, *Node) {
 	return 0, nil
 }
 
-func checkNode(net string, n *Node, d *Delegation) error {
+func checkNode(net string, a Addrs, n *Node, d *Delegation) error {
 	switch {
 	case n.ID != NodeID(n.SignKey):
 		return errors.New("id does not match key")
 	case n.IP6 != NodeIP6(net, n.ID):
 		return errors.New("address does not match key")
-	case !Range4.Contains(n.IP4) || policy.VIPRange4.Contains(n.IP4) || n.IP4 == DNSAddr:
+	case !a.ForNode(n.IP4):
 		return errors.New("address out of range")
 	case n.Kind != d.Kind || !strings.EqualFold(n.User, d.User) || !slices.Equal(n.Tags, d.Tags):
 		return errors.New("claims exceed the join token")
@@ -761,6 +815,11 @@ func (s *State) Auditor(n *Node) bool {
 	return n != nil && n.Kind == "human" && s.Policy != nil && s.Unread == "" && s.Policy.IsAuditor(n.User)
 }
 
+// LogReader is an Auditor, or a service that the policy lets read the log.
+func (s *State) LogReader(n *Node) bool {
+	return s.Auditor(n) || n != nil && n.Kind == "service" && s.Policy != nil && s.Unread == "" && slices.ContainsFunc(s.Policy.LogReaders, n.HasTag)
+}
+
 func (s *State) UsableIP4(n *Node) bool   { return s.byIP[n.IP4] == n }
 func (s *State) LiveNode(id string) *Node { return s.live(s.Nodes[id]) }
 
@@ -781,7 +840,26 @@ func (s *State) Principal(n *Node) policy.Principal {
 	if k != "human" && k != "agent" {
 		k = "service"
 	}
-	return policy.Principal{Kind: k, Name: n.Name, User: strings.ToLower(n.User), Tags: n.Tags}
+	return policy.Principal{Kind: k, Name: n.Name, User: strings.ToLower(n.User), Tags: n.Tags, Groups: s.Groups[strings.ToLower(n.User)]}
+}
+
+// InGroup is the same question for the policy and the identity provider.
+func (s *State) InGroup(user string, list []string) bool {
+	return s.Policy.InGroup(user, list) || slices.ContainsFunc(s.Groups[strings.ToLower(user)], func(g string) bool { return slices.Contains(list, "group:"+g) })
+}
+
+// GroupsOf lists all groups of a person.
+func (s *State) GroupsOf(user string) []string {
+	out := slices.Clone(s.Groups[strings.ToLower(user)])
+	if s.Policy != nil && user != "" {
+		for g := range s.Policy.Groups {
+			if s.Policy.InGroup(user, []string{"group:" + g}) && !slices.Contains(out, g) {
+				out = append(out, g)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // ActiveSecret is the newest usable version.
@@ -816,8 +894,9 @@ func (s *State) ActiveTask(agent *Node, resource string, now time.Time) *Task {
 }
 
 // SealRequest encrypts the request text to everyone who may approve it, plus
-// the requester.
-func (s *State) SealRequest(r *Request, t RequestText) error {
+// the requester. more are nodes that can read it too: approvers through a group
+// of the identity provider, whom only the gateway knows.
+func (s *State) SealRequest(r *Request, t RequestText, more ...string) error {
 	res := s.Policy.Resource(r.Resource)
 	req := s.Nodes[r.Node]
 	if res == nil || req == nil {
@@ -830,7 +909,7 @@ func (s *State) SealRequest(r *Request, t RequestText) error {
 		}
 		// The gateway shows it on the approver's phone, where that is set up.
 		page := n.Kind == "gateway" && n.HasTag(res.Gateway) && slices.ContainsFunc(s.Policy.Phones, func(p policy.Phone) bool { return p.Gateway == res.Gateway })
-		if page || s.mayApprove(r, n) == nil {
+		if page || s.mayApprove(r, n) == nil || n.Kind == "human" && slices.Contains(more, n.ID) {
 			to = append(to, n.Recipient)
 		}
 	}
@@ -838,6 +917,29 @@ func (s *State) SealRequest(r *Request, t RequestText) error {
 	var err error
 	r.Sealed, err = Seal(b, to)
 	return err
+}
+
+// ProvidesApprovers tells whether a group of the identity provider approves here.
+func (s *State) ProvidesApprovers(resource string) bool {
+	if s.Policy == nil || s.Policy.OIDC == nil {
+		return false
+	}
+	r := s.Policy.Resource(resource)
+	return r != nil && slices.ContainsFunc(r.Approval.By, func(b string) bool {
+		g, ok := strings.CutPrefix(b, "group:")
+		return ok && s.Policy.OIDC.Groups[g] != nil
+	})
+}
+
+// Approvers lists the devices of all who may approve a request.
+func (s *State) Approvers(r *Request) []string {
+	var out []string
+	for id, n := range s.Nodes {
+		if s.live(n) != nil && s.mayApprove(r, n) == nil {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // Grant is an approval in force.
@@ -866,7 +968,7 @@ func (s *State) mayApprove(r *Request, approver *Node) error {
 		return errors.New("unknown resource or requester")
 	case approver == nil || approver.Kind != "human":
 		return errors.New("only a human can approve")
-	case !s.Policy.InGroup(approver.User, res.Approval.By):
+	case !s.InGroup(approver.User, res.Approval.By):
 		return errors.New("not an approver for this resource")
 	case strings.EqualFold(approver.User, req.User) && req.Kind != "agent":
 		return errors.New("you cannot approve your own request")
@@ -989,7 +1091,7 @@ func (l *Ledger) Check(e *Envelope) error {
 		if !l.signedBy(e, d.Key) || !l.signedBy(e, n.SignKey) {
 			return bad
 		}
-		if err := checkNode(l.Net, n, d); err != nil {
+		if err := checkNode(l.Net, st.Addrs(), n, d); err != nil {
 			return err
 		}
 		used := 0
@@ -1026,6 +1128,12 @@ func (l *Ledger) Check(e *Envelope) error {
 		}
 		if r, err := decode[Revocation](e); err == nil && l.phoneEver(st, e, r.Key) != "" {
 			return nil
+		} else if err == nil && (r.Kind == "user" || r.Kind == "login") {
+			for _, n := range st.Nodes {
+				if st.IsDirectory(n) && st.Live(n, now) == nil && l.signedBy(e, n.SignKey) && now.Sub(r.At).Abs() < maxAhead {
+					return nil
+				}
+			}
 		}
 		return bad
 	default:
@@ -1115,6 +1223,13 @@ func (s *State) Revocable(kind, target, user string) error {
 			found = found || slices.ContainsFunc(us, func(u string) bool { return strings.EqualFold(u, target) })
 		}
 		mine = found
+	}
+	if kind == "login" {
+		for _, n := range s.Nodes {
+			if n.Kind == "human" && strings.EqualFold(n.User, target) && s.Dead["node/"+n.ID] == "" {
+				see(n.User)
+			}
+		}
 	}
 	if t := s.Tasks[target]; kind == "task" && t != nil {
 		see(s.Nodes[t.Node].User)

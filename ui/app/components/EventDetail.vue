@@ -2,7 +2,7 @@
 import type { AuditEvent } from '~/utils/types'
 
 const e = defineModel<AuditEvent | undefined>()
-const names: Record<string, string> = { reason: 'Reason', duration: 'Duration', recording_chunks: 'Recording parts', recording_sha256: 'Recording hash', op_sha256: 'Hash of the call', approved_by: 'Approved by', request: 'Request', db_role: 'Database account', rows: 'Rows', statements: 'Statements', status: 'Status', bytes: 'Bytes' }
+const names: Record<string, string> = { reason: 'Reason', duration: 'Duration', recording_chunks: 'Recording parts', recording_sha256: 'Recording hash', recording: 'Recording', keep: 'Kept for', ended: 'Session ended', ended_event: 'Proof of the end', policy: 'Policy', op_sha256: 'Hash of the call', approved_by: 'Approved by', request: 'Request', db_role: 'Database account', rows: 'Rows', statements: 'Statements', status: 'Status', bytes: 'Bytes' }
 const facts = computed(() => {
   const x = e.value
   if (!x) return []

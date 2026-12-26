@@ -15,10 +15,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adamdekan/lockdown/internal/bucket"
 	"github.com/adamdekan/lockdown/internal/control"
 	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/node"
 	"github.com/adamdekan/lockdown/internal/relay"
+	"github.com/adamdekan/lockdown/internal/scim"
 	"github.com/adamdekan/lockdown/internal/store"
 	"github.com/adamdekan/lockdown/internal/trust"
 )
@@ -67,7 +69,7 @@ func metrics(ctx context.Context, addr string, f func(w io.Writer)) error {
 	if err != nil {
 		return err
 	}
-	s := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { f(w) })}
+	s := netx.LocalServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { f(w) }))
 	context.AfterFunc(ctx, func() { s.Close() })
 	go s.Serve(ln)
 	return nil
@@ -93,6 +95,8 @@ func cmdControl(ctx context.Context, args []string) error {
 	listen := f.String("listen", ":8443", "address for nodes")
 	db := f.String("db", "", "PostgreSQL URL or SQLite file (default DIR/lockdown.db)")
 	dbFile := f.String("db-file", "", "file that holds the PostgreSQL URL")
+	recs := f.String("recordings", "", "keep recordings in S3 storage instead of the database: s3://BUCKET/PREFIX?endpoint=https://HOST&region=REGION&lock=compliance")
+	recsKey := f.String("recordings-key", "", "file with the access key id and the secret on two lines (default: the usual AWS sources)")
 	stunAddr := f.String("stun", ":3478", "UDP address for STUN, empty to disable")
 	noRelay := f.Bool("no-relay", false, "do not offer a relay")
 	metricsAddr := f.String("metrics", "", "address for Prometheus metrics, for example 127.0.0.1:9100")
@@ -119,6 +123,11 @@ func cmdControl(ctx context.Context, args []string) error {
 		return err
 	}
 	defer st.Close()
+	if *recs != "" {
+		if st.Blobs, err = bucket.Open(ctx, *recs, *recsKey); err != nil {
+			return err
+		}
+	}
 	if _, err := st.Put(ctx, trust.KGenesis, "0", b, true); err != nil && !errors.Is(err, store.ErrConflict) {
 		return err
 	}
@@ -276,10 +285,16 @@ func cmdUp(ctx context.Context, args []string) error {
 	routes := f.Bool("accept-routes", false, "use subnet routes from policy")
 	dnsUp := f.String("dns-upstream", "", "resolvers for other names when policy names none")
 	passFile := f.String("passphrase-file", "", "file with the passphrase for your approval key (humans, first start)")
+	metricsAddr := f.String("metrics", "", "address for Prometheus metrics, for example 127.0.0.1:9101")
 	phone := f.String("phone-listen", "", "gateways: serve the page for approvals from a phone, for example :443")
 	phoneCert := f.String("phone-cert", "", "certificate chain for the phone page (PEM), read again when it changes")
 	phoneKey := f.String("phone-key", "", "private key for the phone page (PEM)")
 	phoneAPNs := f.String("phone-apns", "", "file with the access to Apple's push service, for the iPhone app (see ios/README.md)")
+	scimListen := f.String("scim-listen", "", "services named in the policy's directory: take leavers from the identity provider, for example :8443")
+	scimCert := f.String("scim-cert", "", "certificate chain for SCIM (PEM), read again when it changes")
+	scimKey := f.String("scim-key", "", "private key for SCIM (PEM)")
+	scimToken := f.String("scim-token", "", "file with the token that the identity provider shows, 32 characters or more")
+	scimMax := f.Int("scim-max-leavers", scim.DefaultMaxLeavers, "people it may remove within an hour")
 	debug := f.Bool("debug", false, "verbose log")
 	if err := f.parse(args); err != nil {
 		return err
@@ -303,7 +318,13 @@ func cmdUp(ctx context.Context, args []string) error {
 	if *phone != "" && id.Node.Kind != "gateway" {
 		return errors.New("only a gateway can serve the phone page")
 	}
-	o := node.Options{PhoneListen: *phone, PhoneCert: *phoneCert, PhoneKey: *phoneKey, PhoneAPNs: *phoneAPNs, Dir: *dir, Userspace: *user, Interface: *iface, Port: uint16(*port), Proxy: *proxy, ExitNode: *exit, AcceptRoutes: *routes, Log: logger(*debug)}
+	o := node.Options{Metrics: *metricsAddr, PhoneListen: *phone, PhoneCert: *phoneCert, PhoneKey: *phoneKey, PhoneAPNs: *phoneAPNs, Dir: *dir, Userspace: *user, Interface: *iface, Port: uint16(*port), Proxy: *proxy, ExitNode: *exit, AcceptRoutes: *routes, Log: logger(*debug)}
+	if *scimListen != "" {
+		if id.Node.Kind != "service" {
+			return errors.New("SCIM runs on a service node, so that no person and no gateway holds this right")
+		}
+		o.SCIM = &scim.Server{Listen: *scimListen, CertFile: *scimCert, KeyFile: *scimKey, TokenFile: *scimToken, MaxLeavers: *scimMax}
+	}
 	if *dnsUp != "" {
 		o.DNSUpstreams = strings.Split(*dnsUp, ",")
 	}

@@ -154,6 +154,7 @@ const (
 // Resend hands the kept recordings to a server that was restored.
 func (g *Gateway) Resend() {
 	g.resend.Store(true)
+	g.redo.Store(true)
 	select {
 	case g.recq <- struct{}{}:
 	default:

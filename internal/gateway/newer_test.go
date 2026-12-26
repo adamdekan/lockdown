@@ -43,8 +43,11 @@ func TestPolicyOfANewerVersionClosesTheGateway(t *testing.T) {
 		now := time.Now()
 		id := trust.NodeID(nk.Public())
 		d := trust.Delegation{ID: trust.NewID(), Key: dk.Public(), Kind: kind, User: user, Tags: tags, MaxUses: 1, NodeTTL: time.Hour, NotBefore: now, NotAfter: now.Add(time.Hour)}
-		n := &trust.Node{ID: id, Name: name, Kind: kind, User: user, Tags: tags, SignKey: nk.Public(), WGKey: base64.RawURLEncoding.EncodeToString(wg.Seed()), IP4: trust.PickIP4(id, 0), IP6: trust.NodeIP6(net, id),
+		n := &trust.Node{ID: id, Name: name, Kind: kind, User: user, Tags: tags, SignKey: nk.Public(), WGKey: base64.RawURLEncoding.EncodeToString(wg.Seed()), IP4: trust.OldAddrs.Pick(id, 0), IP6: trust.NodeIP6(net, id),
 			Delegation: d.ID, NotBefore: now, NotAfter: now.Add(time.Hour)}
+		for i := 1; trust.OldAddrs.VIPs.Contains(n.IP4) || n.IP4 == trust.OldAddrs.DNS; i++ {
+			n.IP4 = trust.OldAddrs.Pick(id, i)
+		}
 		put(trust.KDelegation, d, admin)
 		put(trust.KNode, n, dk, nk)
 		return n
@@ -53,7 +56,7 @@ func TestPolicyOfANewerVersionClosesTheGateway(t *testing.T) {
 	doc := func(epoch int64, more map[string]any) map[string]any {
 		d := &policy.Doc{Epoch: epoch, Auditors: []policy.Auditor{{User: "alice@x.test"}}, Cedar: `permit(principal, action, resource);`,
 			Resources: []*policy.Resource{{Name: "api", Type: "tcp", Gateway: "tag:gw", Upstream: "10.0.0.1:1", Port: 1}}}
-		d.AssignVIPs(nil, func(s string) netip.Addr { return trust.VIP6(net, s) })
+		d.AssignVIPs(nil, trust.OldAddrs.VIPs, func(s string) netip.Addr { return trust.VIP6(net, s) })
 		b, _ := json.Marshal(d)
 		m := map[string]any{}
 		json.Unmarshal(b, &m)

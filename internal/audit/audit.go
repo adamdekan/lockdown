@@ -69,6 +69,7 @@ type Log struct {
 	fail               error
 	wake               chan struct{}
 	again              atomic.Bool
+	sent               atomic.Int64
 }
 
 func Open(dir, net string, key *trust.Key, log *slog.Logger) (*Log, error) {
@@ -126,8 +127,11 @@ func readFile(path string) ([]*trust.Envelope, int64, error) {
 
 // Write records an event. When it returns nil the event is on disk; when it
 // returns an error the caller must not go ahead.
-func (l *Log) Write(ev Event) error {
-	p := pending{&ev, make(chan error, 1)}
+func (l *Log) Write(ev Event) error { return l.Append(&ev) }
+
+// Append is Write that also fills in the place of the event in the log.
+func (l *Log) Append(ev *Event) error {
+	p := pending{ev, make(chan error, 1)}
 	select {
 	case l.in <- p:
 	case <-l.quit:
@@ -220,6 +224,9 @@ func (l *Log) Head() (int64, string) {
 	return l.seq, l.prev
 }
 
+// Waiting is how many events no server has yet.
+func (l *Log) Waiting() int64 { n, _ := l.Head(); return n - l.sent.Load() }
+
 func (l *Log) Close() { close(l.quit); <-l.stopped; l.f.Close() }
 
 // Resend asks the server again how much it has, because it may have been
@@ -240,6 +247,7 @@ func (l *Log) Ship(ctx context.Context, put func(context.Context, []*trust.Envel
 	if b, err := os.ReadFile(mark); err == nil {
 		sent, _ = strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	}
+	l.sent.Store(sent)
 	backoff := time.Second
 	l.again.Store(head != nil)
 	for {
@@ -250,6 +258,7 @@ func (l *Log) Ship(ctx context.Context, put func(context.Context, []*trust.Envel
 				l.log.Info("the server lacks events, sending them again", "from", n+1, "to", sent)
 				sent = n
 			}
+			l.sent.Store(sent)
 		}
 		last, _ := l.Head()
 		for sent < last && ctx.Err() == nil {
@@ -271,6 +280,7 @@ func (l *Log) Ship(ctx context.Context, put func(context.Context, []*trust.Envel
 				break
 			}
 			sent = ev.Seq
+			l.sent.Store(sent)
 			trust.WriteFile(mark, []byte(strconv.FormatInt(sent, 10)))
 			backoff = time.Second
 			l.compact(sent)

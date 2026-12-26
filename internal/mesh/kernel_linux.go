@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/adamdekan/lockdown/internal/netx"
-	"github.com/adamdekan/lockdown/internal/trust"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 	"golang.zx2c4.com/wireguard/tun"
@@ -30,7 +29,7 @@ type kernelStack struct {
 }
 
 // NewKernelStack creates a TUN interface. It needs CAP_NET_ADMIN.
-func NewKernelStack(name string, net6 netip.Prefix) (Stack, error) {
+func NewKernelStack(name string, net4, net6 netip.Prefix) (Stack, error) {
 	d, err := tun.CreateTUN(name, MTU)
 	// After a crash the kernel needs a moment to let go of the old interface.
 	for i := 0; i < 30 && errors.Is(err, unix.EBUSY); i++ {
@@ -54,7 +53,7 @@ func NewKernelStack(name string, net6 netip.Prefix) (Stack, error) {
 		b, _ := os.ReadFile("/proc/sys/net/ipv6/conf/" + name + "/disable_ipv6")
 		k.has6 = strings.TrimSpace(string(b)) != "1"
 	}
-	for _, p := range []netip.Prefix{trust.Range4, net6} {
+	for _, p := range []netip.Prefix{net4, net6} {
 		if p.Addr().Is6() && !k.has6 {
 			continue
 		}
