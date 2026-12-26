@@ -47,13 +47,30 @@ func cmdConsole(ctx context.Context, args []string) error {
 	if err := f.parse(args); err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", *addr)
+	c, lns, err := newConsole(ctx, *dir, *addr, *idf, *ad)
 	if err != nil {
 		return err
 	}
+	h, err := c.handler()
+	if err != nil {
+		return err
+	}
+	// The token is in the fragment, which browsers don't send or log.
+	fmt.Println(c.link())
+	return serveConsole(ctx, h, lns)
+}
+
+func (c *console) link() string { return fmt.Sprintf("http://%s/#%s", c.host, c.token) }
+
+// newConsole takes a port on the loopback addresses and makes a token for it.
+func newConsole(ctx context.Context, dir, addr, identity, adminDir string) (*console, []net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
 	if !ln.Addr().(*net.TCPAddr).IP.IsLoopback() {
 		ln.Close()
-		return errors.New("the console only listens on a loopback address")
+		return nil, nil, errors.New("the console only listens on a loopback address")
 	}
 	// The page's address says localhost, because browsers use security keys only
 	// with a name. That name can lead to either loopback address, so nobody else
@@ -63,36 +80,37 @@ func cmdConsole(ctx context.Context, args []string) error {
 	if ln.Addr().(*net.TCPAddr).IP.To4() == nil {
 		other = "127.0.0.1"
 	}
+	lns := []net.Listener{ln}
 	ln2, err := net.Listen("tcp", fmt.Sprintf("%s:%d", other, port))
 	if errors.Is(err, syscall.EADDRINUSE) {
 		ln.Close()
-		return fmt.Errorf("port %d is in use on %s, choose another one with --listen", port, other)
+		return nil, nil, fmt.Errorf("port %d is in use on %s, choose another one with --listen", port, other)
+	} else if err == nil {
+		lns = append(lns, ln2)
 	}
 	b := make([]byte, 24)
 	rand.Read(b)
-	c := &console{ctx: ctx, l: node.NewLocal(*dir), dir: *dir, identity: *idf, adminDir: *ad, host: fmt.Sprintf("localhost:%d", port), token: base64.RawURLEncoding.EncodeToString(b),
+	c := &console{ctx: ctx, l: node.NewLocal(dir), dir: dir, identity: identity, adminDir: adminDir, host: fmt.Sprintf("localhost:%d", port), token: base64.RawURLEncoding.EncodeToString(b),
 		logs: map[string]*chain{}, forwards: map[string]*forward{},
 		deskWhy: map[string]string{}, films: map[string]*film{}, players: map[string]*deskPlayer{}, touch: map[string]waiting{}}
 	if c.identity == "" {
-		c.identity = filepath.Join(*dir, "auditor.key")
+		c.identity = filepath.Join(dir, "auditor.key")
 	}
 	if c.adminDir == "" {
-		c.adminDir = filepath.Join(*dir, "admin")
+		c.adminDir = filepath.Join(dir, "admin")
 	}
-	h, err := c.handler()
-	if err != nil {
-		return err
-	}
-	s := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
-	context.AfterFunc(ctx, func() { s.Close() })
 	go c.autoLock()
 	go c.watchSeen()
-	// The token is in the fragment, which browsers don't send or log.
-	fmt.Printf("http://%s/#%s\n", c.host, c.token)
-	if ln2 != nil {
-		go s.Serve(ln2)
+	return c, lns, nil
+}
+
+func serveConsole(ctx context.Context, h http.Handler, lns []net.Listener) error {
+	s := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	context.AfterFunc(ctx, func() { s.Close() })
+	for _, l := range lns[1:] {
+		go s.Serve(l)
 	}
-	if err := s.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+	if err := s.Serve(lns[0]); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
