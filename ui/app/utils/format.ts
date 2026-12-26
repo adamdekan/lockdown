@@ -119,3 +119,5 @@ export function bundle<T extends { who: string, plan?: string, step?: number }>(
   for (const x of out) if (x.steps) { x.steps.sort((a, b) => a.step! - b.step!); x.r = x.steps[0]! }
   return out
 }
+
+export const runs = (t: { not_after: string, withdrawn?: boolean }, now: number) => !t.withdrawn && Date.parse(t.not_after) > now

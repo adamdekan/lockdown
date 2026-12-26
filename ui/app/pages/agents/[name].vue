@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AuditEvent, Cell } from '~/utils/types'
+import type { AuditEvent, Cell, Task } from '~/utils/types'
 
 const { net, now } = useNet()
 const api = useApi()
@@ -7,11 +7,20 @@ const revoke = useRevoke()
 const name = String(useRoute().params.name)
 const n = computed(() => net.value.nodes.find(x => x.name === name && x.kind === 'agent' && !x.dead) || net.value.nodes.find(x => x.name === name && x.kind === 'agent'))
 const tasks = computed(() => net.value.tasks.filter(t => t.agent === name))
-const running = computed(() => !n.value?.dead && tasks.value.find(t => Date.parse(t.not_after) > now.value))
+const running = computed(() => !n.value?.dead && tasks.value.find(t => runs(t, now.value)))
 const { data: log } = usePoll(() => net.value.is_auditor ? api.get<{ events: AuditEvent[], total: number }>(`audit?who=agent:${name}&limit=30`) : Promise.resolve(undefined), 4000)
 const { data: matrix } = usePoll(() => api.get<{ who: string, cells: Cell[] }[]>('matrix'), 0)
 const cells = computed(() => (matrix.value?.find(m => m.who === 'agent:' + name)?.cells || []).filter(c => c.outcome !== 'deny'))
 const tasking = ref()
+const toast = useToast(), saving = ref('')
+async function evidence(t: Task) {
+  saving.value = t.id
+  try {
+    const r = await api.get<{ file: string, net: string, missing?: string[] }>('evidence?task=' + t.id)
+    download(`evidence-${name}-${t.id}.jsonl`, new Blob([r.file], { type: 'application/x-ndjson' }))
+    toast.add({ title: 'Evidence file saved', description: `Anybody can check it without Lockdown: lockdown-verify --network ${r.net} FILE` + (r.missing?.length ? `. Not in the file: ${r.missing.join('; ')}` : ''), color: 'success', duration: 20000 })
+  } catch (e) { toast.add({ title: (e as Error).message, color: 'error' }) } finally { saving.value = '' }
+}
 const hosts = computed(() => [...new Set([...(net.value.policy?.agent_hosts?.[name] || []), ...(net.value.policy?.agent_hosts?.['*'] || [])])])
 const mcp = computed(() => JSON.stringify({ mcpServers: { lockdown: { command: 'lockdown', args: ['mcp'] } } }, null, 2))
 </script>
@@ -33,6 +42,7 @@ const mcp = computed(() => JSON.stringify({ mcpServers: { lockdown: { command: '
             <div v-for="t in tasks" :key="t.id" class="px-4 lg:px-5 py-3 flex items-start gap-3">
               <UIcon :name="t === running ? 'i-lucide-circle-play' : 'i-lucide-circle-check'" class="size-5 mt-0.5" :class="t === running ? 'text-success' : 'text-dimmed'" />
               <div class="flex-1 min-w-0"><p class="text-sm font-medium">{{ t.purpose }}</p><p class="text-xs text-muted">{{ t.resources.join(', ') }} · started {{ ago(t.created, now) }} · {{ t === running ? left(t.not_after, now) : 'ended' }}</p><p v-if="t.limits" class="text-xs text-muted">At most {{ [t.limits.calls && plural(t.limits.calls, 'call'), t.limits.rows && plural(t.limits.rows, 'row') + ' read', t.limits.changes && plural(t.limits.changes, 'change')].filter(Boolean).join(', ') }}</p></div>
+              <UButton v-if="net.auditor.present" size="xs" color="neutral" variant="ghost" icon="i-lucide-file-check-2" :loading="saving === t.id" :aria-label="`Evidence file for ${t.purpose}`" @click="evidence(t)">Evidence</UButton>
               <UButton v-if="t === running && (n.mine || net.admin.present)" size="xs" color="neutral" variant="subtle" @click="revoke.task(t)">End</UButton>
             </div>
             <Nothing v-if="!tasks.length" icon="i-lucide-clipboard-list" title="No tasks in the last seven days" />

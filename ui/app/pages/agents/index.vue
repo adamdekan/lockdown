@@ -6,7 +6,7 @@ const revoke = useRevoke()
 const inviting = ref(false), tasking = ref<NetNode>(), dead = ref(false)
 const agents = computed(() => net.value.nodes.filter(n => n.kind === 'agent' && (dead.value || !n.dead)).sort((a, b) => Number(!!a.dead) - Number(!!b.dead) || a.name.localeCompare(b.name)))
 const gone = computed(() => net.value.nodes.filter(n => n.kind === 'agent' && n.dead).length)
-const task = (n: NetNode) => n.dead ? undefined : net.value.tasks.find(t => t.agent === n.name && Date.parse(t.not_after) > now.value)
+const task = (n: NetNode) => n.dead ? undefined : net.value.tasks.find(t => t.agent === n.name && runs(t, now.value))
 const part = (t: { created: string, not_after: string }) => Math.max(0, Math.min(100, (Date.parse(t.not_after) - now.value) / (Date.parse(t.not_after) - Date.parse(t.created)) * 100))
 </script>
 

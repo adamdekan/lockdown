@@ -420,16 +420,9 @@ func (c *console) replay(ctx context.Context, q *consoleCall) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var chunks [][]byte
-	for i := 0; ; i++ {
-		b, err := c.l.Raw(ctx, "GET", fmt.Sprintf("/control/v1/rec/%s/%d", q.Session, i), nil)
-		if err != nil {
-			if strings.Contains(err.Error(), "no such chunk") {
-				break
-			}
-			return nil, err
-		}
-		chunks = append(chunks, b)
+	chunks, err := chunksOf(ctx, c.l, q.Session)
+	if err != nil {
+		return nil, err
 	}
 	if len(chunks) == 0 {
 		evs := map[string][]audit.Event{}
@@ -484,6 +477,9 @@ func (c *console) replay(ctx context.Context, q *consoleCall) (any, error) {
 		}
 		at, _ := ev[0].(float64)
 		k, t := fmt.Sprint(ev[1]), fmt.Sprint(ev[2])
+		if k == "request" || k == "op" { // proof for evidence files, the call itself is shown anyway
+			continue
+		}
 		if k != "o" { // terminal output goes to a terminal, the rest is shown as text
 			t = trust.Printable(t)
 		}

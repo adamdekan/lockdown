@@ -147,7 +147,7 @@ func (a *Access) command(login, cmd string) {
 	a.Action = "ssh:exec"
 	a.describe(login + "$ " + cmd)
 	a.Facts.Command, a.Facts.Simple = cmd, simpleRE.MatchString(cmd)
-	a.Op = policy.Digest("ssh:exec", login, cmd)
+	a.exact("ssh:exec", login, cmd)
 }
 
 func (g *Gateway) sshSession(ctx context.Context, n *trust.Node, name, login string, ch ssh.Channel, rq <-chan *ssh.Request) {

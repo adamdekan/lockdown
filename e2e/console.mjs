@@ -361,6 +361,29 @@ await check("a task with limits says so on the page, and ends at them", async ()
   await sign(alice, "End task", {});
   return r;
 });
+await check("bob saves the evidence for the agent's task from the page, and a separate program finds it valid", async () => {
+  await bob.go("/agents/triage-bot");
+  const b = bob.getByRole("button", { name: "Evidence file for Sort the open tickets" });
+  await b.waitFor();
+  const [file] = await Promise.all([bob.waitForEvent("download"), b.click()]);
+  await toast(bob, "Evidence file saved");
+  await bob.screenshot({ path: `${shots}/evidence.png` });
+  const f = `${shots}/evidence.jsonl`;
+  await file.saveAs(f);
+  const said = execFileSync(`${RUN}/evidence/verify`, ["--full", f], { encoding: "utf8" });
+  must(said.startsWith("VALID") && said.includes("close 12") && said.includes("approved by bob@acme.test"), said);
+  return said.split("\n").find(l => l.includes("allowed within"));
+});
+await check("an approved call can be read among the sessions", async () => {
+  await bob.go("/sessions", "Sessions");
+  await bob.getByRole("row").filter({ hasText: "triage-bot" }).filter({ hasText: "tickets" }).first().click();
+  const open = btn(bob, "Open recording");
+  await bob.getByText(/close 1[123]/).or(open).first().waitFor();
+  await open.click({ timeout: 1500 }).catch(() => {}); // it opens by itself while the key is unlocked
+  await bob.getByText(/close 1[123]/).first().waitFor();
+  must(await bob.getByText("ed25519:").count() === 0, "the proof is shown as text");
+  await bob.screenshot({ path: `${shots}/call.png` });
+});
 await check("bob sees how fast people approve", async () => {
   await bob.go("/review", "Access review");
   await bob.getByText("How fast people approve").waitFor();

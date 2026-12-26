@@ -271,6 +271,7 @@ type State struct {
 	ReqHash     map[string]string
 	Approvals   map[string][]*Approval // by request
 	Tasks       map[string]*Task
+	Withdrawn   []*Task // ended by a person before their time
 	Presence    map[string]*Presence
 	SSO         map[string]*SSO
 	KeyOffers   []*KeyOffer
@@ -574,6 +575,7 @@ func (l *Ledger) fold() *State {
 			continue
 		}
 		if s.withdrawn("task", t.ID, n.User) {
+			s.Withdrawn = append(s.Withdrawn, t)
 			continue
 		}
 		s.Tasks[t.ID] = t

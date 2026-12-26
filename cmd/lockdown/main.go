@@ -64,6 +64,7 @@ func init() {
 		"secret":     {"secret reveal|rotate NAME", "use the vault", cmdSecret},
 		"mcp":        {"mcp", "serve agent tools over MCP on stdio", cmdMCP},
 		"audit":      {"audit verify|tail|forward", "check and read the audit log, or hand it to a SIEM", cmdAudit},
+		"evidence":   {"evidence TASK --out FILE [--identity FILE] [--whole-log]", "write all that proves what an agent did for a task, checkable with lockdown-verify", cmdEvidence},
 		"replay":     {"replay SESSION --identity FILE", "decrypt a session recording", cmdReplay},
 		"console":    {"console", "open the local web console", cmdConsole},
 		"app":        {"app", "run the node and the console for one person, without a terminal", cmdApp},

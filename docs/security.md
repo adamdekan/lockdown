@@ -47,8 +47,8 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   form, for example reversed, gets past it. Don't expose such endpoints.
 - **SSH recordings contain what people type**, including passwords for sudo. They
   are encrypted to the auditors only.
-- **HTTP bodies aren't recorded**, only method, path, status and, for approvals,
-  the approved call.
+- **HTTP bodies aren't recorded**, only method, path and status. A call that somebody approved exactly is
+  kept with its body, encrypted to the auditors like a recording and for the same time.
 - **`ssh:shell` can't be limited by command.** Use `ssh:exec` with `context.simple`
   for agents, and least privilege on the target.
 - **Raw TCP resources** are neither recorded nor inspected.
@@ -73,6 +73,12 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
     require an approval for it.
   - Rows count as changed when the database reports them. Changes inside a function that a SELECT calls aren't seen.
   - Gateways take parts of a limit in advance. A gateway that restarts loses its part, so a task can end early, never late.
+- **Evidence files** prove what gateways and people have signed.
+  - A captured gateway can leave out or invent what the agent did there. It can't invent a task or an approval of a person.
+  - The checker compares approvals with the policy, but it doesn't evaluate the Cedar rules again. It shows which rule the gateway named.
+  - Membership in a group that comes from the identity provider isn't provable from the file. The report says so.
+  - What an approval was for can be proven from this version on. Older gateways didn't keep the request.
+  - Times come from the clocks of gateways and people's devices, not from a time-stamping service.
 - **The report on approval speed** shows how named people work. In Austria and Germany that can need the consent of the
   works council. Only auditors can read it.
 - **MCP servers** are reachable only at the address in the policy. Name the full path in `upstream`.

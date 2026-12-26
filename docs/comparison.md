@@ -61,6 +61,7 @@ code is there but no test covers it.
 | Approvals with time window, for one exact call | Proven |
 | Approval of one exact SQL statement, PostgreSQL, MySQL and MariaDB | Proven |
 | One approval for a plan of exact calls over several resources, in order | Proven with 20 steps |
+| Evidence file for a task, checked by a separate program without Lockdown | Proven with a 20-step task. Not reviewed by an outside auditor |
 | Limits for a task: calls, rows read, rows changed, over all gateways | Proven |
 | Several approvers for one request | Unit tested |
 | Single sign-on with OIDC and groups from the provider, checked by the gateway | Proven with Dex |

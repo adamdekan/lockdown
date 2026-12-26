@@ -761,6 +761,7 @@ def console_checks():
     got = [page("/api/state"), page("/api/state", "-b", "__Host-lockdown=x"), page("/api/decide", *post), page("/api/decide", *post, "-H", f"Origin: https://{lab.PHONE}"),
            page("/", "-H", "Host: evil.test"), page("/api/admin/publish", *post)]
     check("the phone page gives strangers nothing: no session, a made-up one, another site, another name, console calls", got == ["401", "401", "403", "401", "421", "405"], got)
+    build_verifier(RUN / "evidence")
     env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/node22/bin", HOME="/root", LAB=str(RUN), BIN=str(BIN), OLD=str(released_011()), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
     if only := os.environ.get("ONLY"):  # names of steps, for work on one of them
         env["ONLY"] = only
@@ -1558,7 +1559,7 @@ def approval_checks(ag):
     r2 = mysql("alice", "shop-db", "write", "update orders set item = 'exact' where id = 3")
     check("the same with MySQL", "exact" in mysql("alice", "shop-db", "read", "select item from orders where id = 2").stdout and rid(out(r2)) not in ("", q), out(r2))
 
-    cli("alice", "task", "triage-bot", "--purpose", "clean up orders", "--resources", "orders-db,shop-db,tickets", "--for", "20m", *p)
+    long = cli("alice", "task", "triage-bot", "--purpose", "clean up orders", "--resources", "orders-db,shop-db,tickets", "--for", "20m", *p).stdout.split()[-1]
     wait("task", lambda: "rows" in ag.tool("db_query", resource="orders-db", profile="read", sql="select 1"), 6)
     def step(i):
         if i % 5 == 0:
@@ -1622,7 +1623,48 @@ def approval_checks(ag):
     rows = json.loads(cli("bob", "audit", "approvals", "--json").stdout)
     b = next(x for x in rows if x["who"] == "bob@acme.test")
     check("the report says how fast people approve", b["decisions"] >= 3 and b["quick"] >= 1, rows)
+    evidence_checks(long, steps)
     lab.admin("policy", "apply", RUN / "policy.yaml")
+
+
+def build_verifier(d):
+    (d / "src").mkdir(parents=True)
+    shutil.copy(pathlib.Path(__file__).parent.parent / "cmd/lockdown-verify/main.go", d / "src")
+    return subprocess.run(["go", "build", "-o", d / "verify", "main.go"], cwd=d / "src", env={**os.environ, "GOFLAGS": "", "GOPROXY": "off", "CGO_ENABLED": "0"}, capture_output=True, text=True)
+
+
+def evidence_checks(task, steps):
+    section("Evidence file: what the agent did for that task, checked without Lockdown and without a network")
+    d = RUN / "evidence"
+    r = build_verifier(d)
+    check("the checker builds from its one file, with the standard library only", r.returncode == 0, out(r) or f"{len((d / 'src/main.go').read_text().splitlines())} lines")
+    net = json.loads(cli("bob", "status", "--json").stdout)["Net"]
+    key = ["--identity", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass"]
+    verify = lambda f, *a: sh(["unshare", "-n", d / "verify", *a, f], check=False)
+    r = cli("alice", "evidence", task, "--out", d / "x")
+    check("only an auditor can make one", r.returncode != 0 and "auditor" in out(r), out(r))
+    r = cli("bob", "evidence", task, "--out", d / "task.jsonl", *key)
+    check("the auditor makes one with one command", r.returncode == 0 and net in r.stdout, out(r))
+    r = verify(d / "task.jsonl", "--network", net, "--full")
+    o = r.stdout
+    (d / "report.txt").write_text(o)
+    check("it is valid, and says who gave the task", r.returncode == 0 and o.startswith("VALID") and "alice@acme.test gave it to agent triage-bot" in o, out(r)[:600])
+    text = [s.get("sql") or json.loads(s["body"])["title"] for s in steps]
+    check("all 20 steps are in it, word for word, each with the name of who approved it", all(t in o for t in text) and o.count("approved by bob@acme.test") >= 20, [t for t in text if t not in o] or o.count("approved by bob@acme.test"))
+    check("so are the refusals", "later step" in o or "out of order" in o, [x for x in o.splitlines() if "REFUSED" in x][:2])
+    r = cli("bob", "evidence", task, "--out", d / "whole.jsonl", "--whole-log", *key)
+    r = verify(d / "whole.jsonl", "--network", net)
+    check("with the whole log it proves that no event is missing", r.returncode == 0 and "log of gw1 is complete from the start" in r.stdout and "log of gw2 is complete from the start" in r.stdout, out(r)[-500:])
+    b = (d / "task.jsonl").read_bytes()
+    missed = []
+    for i in range(0, len(b), max(1, len(b) // 60)):
+        (d / "bad").write_bytes(b[:i] + bytes([b[i] ^ 1]) + b[i + 1:])
+        x = verify(d / "bad", "--network", net)
+        if x.returncode != 1 or not x.stdout.startswith("NOT VALID"):
+            missed.append(i)
+    check("a changed byte is noticed, tried all over the file", not missed, missed or f"60 places in {len(b)} bytes")
+    r = verify(d / "task.jsonl", "--network", "0" * 32)
+    check("a file from another network is refused", r.returncode == 1 and "another network" in r.stdout, r.stdout[:120])
 
 
 def upgrade_checks():

@@ -296,7 +296,7 @@ func kubeAccess(n *trust.Node, name string, k kubeCall, method string, u *url.UR
 	a := &Access{Node: n, Resource: name, Action: k.action, Summary: k.String(),
 		Facts: policy.Facts{Method: method, Path: u.Path, Namespace: k.namespace, Kind: k.kind, Object: k.object, Verb: k.verb}}
 	if k.action != "" {
-		a.Op = policy.Digest(method, u.RequestURI(), string(body))
+		a.exact(method, u.RequestURI(), string(body))
 		a.describe(kubeText(k, u.Query(), body))
 	}
 	return a

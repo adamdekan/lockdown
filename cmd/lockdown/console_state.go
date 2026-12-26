@@ -19,6 +19,11 @@ import (
 	"github.com/adamdekan/lockdown/internal/trust"
 )
 
+type uiTask struct {
+	*trust.Task
+	Withdrawn bool `json:"withdrawn,omitempty"`
+}
+
 type uiNode struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
@@ -114,7 +119,7 @@ type uiState struct {
 	Access    []uiAccess          `json:"access"`
 	Requests  []requestRow        `json:"requests"`
 	Nodes     []uiNode            `json:"nodes"`
-	Tasks     []*trust.Task       `json:"tasks"`
+	Tasks     []uiTask            `json:"tasks"`
 	Secrets   []uiSecret          `json:"secrets"`
 	Pending   []uiPending         `json:"pending"`
 	KeyOffers []*trust.KeyOffer   `json:"key_offers"` // security keys that no admin has accepted yet
@@ -262,7 +267,7 @@ func (c *console) build(ctx context.Context) (*uiState, *uiLive, error) {
 		}
 	}
 	out := &uiState{Net: st.Authority.Name, NetID: st.Net, Domain: mesh.Domain(st), Version: mesh.Version, Online: self == nil || s.Link.OK, LinkError: s.Link.Error,
-		Policy: st.Policy, Problems: append([]string{}, st.Problems...), Access: []uiAccess{}, Requests: []requestRow{}, Nodes: []uiNode{}, Tasks: []*trust.Task{}, Secrets: []uiSecret{},
+		Policy: st.Policy, Problems: append([]string{}, st.Problems...), Access: []uiAccess{}, Requests: []requestRow{}, Nodes: []uiNode{}, Tasks: []uiTask{}, Secrets: []uiSecret{},
 		Pending: []uiPending{}, KeyOffers: []*trust.KeyOffer{}, Tokens: []uiToken{}, Forwards: c.forwardList(), Services: map[string][]string{},
 		Authority: uiAuthority{Epoch: st.Authority.Epoch, Threshold: st.Authority.Threshold}}
 	live := &uiLive{RTT: map[string]string{}, Tx: map[string]int64{}, Rx: map[string]int64{}, Direct: s.Mesh.DirectTx, Relayed: s.Mesh.RelayTx, LastSeen: s.Link.At, Seen: c.seenAgo()}
@@ -341,9 +346,11 @@ func (c *console) build(ctx context.Context) (*uiState, *uiLive, error) {
 		slices.Sort(v)
 	}
 	slices.SortFunc(out.Nodes, func(a, b uiNode) int { return strings.Compare(a.Name+a.ID, b.Name+b.ID) })
-	for _, t := range st.Tasks {
-		if now.Sub(t.NotAfter) < 7*24*time.Hour {
-			out.Tasks = append(out.Tasks, t)
+	for i, ts := range [][]*trust.Task{slices.Collect(maps.Values(st.Tasks)), st.Withdrawn} {
+		for _, t := range ts {
+			if now.Sub(t.NotAfter) < 7*24*time.Hour {
+				out.Tasks = append(out.Tasks, uiTask{t, i == 1})
+			}
 		}
 	}
 	sort.Slice(out.Tasks, func(i, j int) bool { return out.Tasks[i].Created.After(out.Tasks[j].Created) })

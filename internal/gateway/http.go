@@ -144,7 +144,7 @@ func httpAccess(n *trust.Node, res *policy.Resource, r *http.Request, body []byt
 		inject = res.Inject.Header
 	}
 	head := strings.Join(append([]string{r.Method + " " + r.URL.RequestURI()}, callHeaders(r.Header, inject)...), "\n")
-	a.Op = policy.Digest(head, string(body))
+	a.exact(head, string(body))
 	if len(body) > 0 {
 		head += "\n\n" + string(body)
 	}
@@ -177,9 +177,21 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 		return
 	}
 	red := &redactor{values: values}
-	// The authorization is checked again while a response is streaming.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	// A call that somebody approved is kept like a session, so that the approval
+	// can be compared with it later.
+	var s *Session
+	if z.grant != nil && res.Approval.PerRequest {
+		if s, err = g.begin(ctx, a, z, map[string]any{"type": res.Type, "timestamp": time.Now().Unix()}); err != nil {
+			refuse(w, http.StatusForbidden, "denied", err.Error(), "")
+			return
+		}
+		ctx = s.Ctx
+		defer s.End("closed") // unless it ended before
+		s.Rec.Add("q", a.Summary)
+	}
+	// The authorization is checked again while a response is streaming.
 	go func() {
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
@@ -258,7 +270,14 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 		return
 	}
 	ev := g.event("http.response", a, nil)
-	ev.Detail["status"] = fmt.Sprint(status)
+	ofTask(&ev, z.task)
+	ev.Detail["status"], ev.Detail["answers"] = fmt.Sprint(status), fmt.Sprint(z.seq)
+	if s != nil {
+		ev.Session = s.ID
+		s.Rec.Add("r", "HTTP "+fmt.Sprint(status))
+		s.Note("status", fmt.Sprint(status))
+		s.End("closed")
+	}
 	if red.hits > 0 {
 		ev.Detail["credential_redacted"] = fmt.Sprint(red.hits)
 	}
@@ -387,7 +406,7 @@ func mcpAccess(a *Access, r *http.Request, body []byte) ([]byte, error) {
 		}
 		args, _ := json.Marshal(params["arguments"])
 		a.Action, a.Facts.Tool = "mcp:call", name
-		a.Op = policy.Digest("mcp", name, string(args))
+		a.exact("mcp", name, string(args))
 		a.describe("tool " + name + " " + string(args))
 	case "resources/read", "prompts/get", "resources/subscribe", "completion/complete":
 		a.Action = "mcp:read"

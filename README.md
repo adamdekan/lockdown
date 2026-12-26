@@ -62,6 +62,7 @@ Installers for Linux, Windows and macOS, and an icon that needs no terminal: [pa
 | Start an AI agent so that it can't use your own access | `lockdown agent run -- COMMAND`, see [below](#run-an-agent-confined) |
 | Connect an AI agent | MCP server over stdio: `lockdown mcp` |
 | Connect an assistant that runs elsewhere | `lockdown agent serve`, see [below](#assistants-that-run-elsewhere) |
+| Prove what an agent did for a task | `lockdown evidence TASK --out FILE`, see [below](#evidence-for-an-auditor) |
 | Check the log, replay a session | `lockdown audit verify`, `lockdown replay SESSION` |
 | Hand the log to Splunk, Sentinel or another SIEM | `lockdown audit forward`, see [deploy/siem](deploy/siem/README.md) |
 | Rotate a credential | `lockdown secret rotate orders-admin` |
@@ -242,6 +243,26 @@ Tested with Dex and with messages in the form Entra ID and Okta send, not yet wi
   `lockdown task triage-bot --purpose "..." --resources orders-db --for 30m --max-rows 500 --max-changes 20`
 - **Rubber stamps.** `lockdown audit approvals` and the page Access review show how long people take before they approve.
 
+### Evidence for an auditor
+
+One file holds everything about a task: who gave it, each call with its outcome, who approved it, and what was recorded.
+Every part keeps the signature it was made with.
+
+```sh
+lockdown evidence TASK --out task.jsonl --identity auditor.key     # or the button Evidence at the agent
+lockdown-verify --network NETWORK_ID task.jsonl                    # anywhere, offline
+```
+
+- **The checker is a program of its own:** one Go file, standard library only, no code shared with Lockdown.
+  An auditor can read it and build it alone: `go build cmd/lockdown-verify/main.go`
+- **What it checks:** the chain from the network's first admins to each device, the task, every event, every approval against
+  the exact call that ran, the order of plans, the limits and the recordings. One changed byte makes the file invalid.
+- **Get the network ID from the owner of the network**, not from the file. `lockdown status` shows it.
+- **`--whole-log`** adds every event since the task began. The file then proves itself that none is missing, but it also
+  holds the events of other people. Without it, the person who makes the file vouches for that by signature.
+
+The file is readable for everybody who gets it. It contains names, statements and results, so hand it on accordingly.
+
 ### Approvals with a hardware key
 
 Add a FIDO2 key under Settings in the console. An admin compares a short code with you and
@@ -334,7 +355,7 @@ and `npm ci` in `ui`. The section about Tailscale needs `tailscale`, `tailscaled
 
 ## Layout
 
-`cmd/lockdown` commands and the local API of the console, `ui` the web interface, `internal/trust` signed statements and their
+`cmd/lockdown` commands and the local API of the console, `cmd/lockdown-verify` the checker for evidence files, `ui` the web interface, `internal/trust` signed statements and their
 verification, `internal/policy` Cedar, `internal/mesh` WireGuard, NAT traversal
 and packet filter, `internal/relay`, `internal/control`, `internal/store`,
 `ios` the iPhone app, `internal/phone` the page for approvals from a phone, `internal/gateway` SSH, PostgreSQL, MySQL, Kubernetes, RDP, VNC, HTTP, MCP and TCP brokers, `internal/audit`.

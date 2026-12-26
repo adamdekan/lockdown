@@ -280,6 +280,7 @@ func (c *console) routes(m *http.ServeMux) {
 	api("GET /api/approvals", c.approvals)
 	api("GET /api/audit", c.audit)
 	raw("GET /api/audit/export", c.export)
+	api("GET /api/evidence", c.evidence)
 	api("GET /api/matrix", c.matrix)
 	api("GET /api/history", c.history)
 	api("POST /api/simulate", c.simulate)

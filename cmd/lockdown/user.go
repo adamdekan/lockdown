@@ -59,7 +59,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 	if s.Dead != "" {
 		link = "NOT IN THE NETWORK ANY MORE: " + s.Dead
 	}
-	fmt.Printf("%s (%s) %s %s\ncontrol: %s   policy: %d   relay: %s\n", n.Name, n.Kind, n.IP4, n.IP6, link, s.Policy, strings.SplitN(s.Mesh.Home, "#", 2)[0])
+	fmt.Printf("%s (%s) %s %s\ncontrol: %s   policy: %d   relay: %s\nnetwork: %s\n", n.Name, n.Kind, n.IP4, n.IP6, link, s.Policy, strings.SplitN(s.Mesh.Home, "#", 2)[0], s.Net)
 	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "PEER\tKIND\tPATH\tADDRESS\tRTT\tPOST-QUANTUM\tUSER")
 	for _, p := range s.Mesh.Peers {

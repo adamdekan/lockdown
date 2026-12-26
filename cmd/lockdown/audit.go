@@ -22,29 +22,42 @@ import (
 	"github.com/adamdekan/lockdown/internal/trust"
 )
 
-// chains downloads and verifies the logs of all nodes.
-func chains(ctx context.Context, l *node.Local, st *trust.State) (map[string][]audit.Event, map[string]error, error) {
+// rawLogs downloads the logs of all nodes as they are.
+func rawLogs(ctx context.Context, l *node.Local) (map[string][]*trust.Envelope, error) {
 	var heads map[string]int64
 	if err := l.Call(ctx, "GET", "/control/v1/audit/heads", nil, &heads); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	evs, bad := map[string][]audit.Event{}, map[string]error{}
+	out := map[string][]*trust.Envelope{}
 	for id := range heads {
-		n := st.Nodes[id]
-		if n == nil {
-			bad[id] = errors.New("events from an unknown node")
-			continue
-		}
-		var all []*trust.Envelope
+		all := []*trust.Envelope{}
 		for {
 			var page []*trust.Envelope
 			if err := l.Call(ctx, "GET", fmt.Sprintf("/control/v1/audit?emitter=%s&after=%d", id, len(all)), nil, &page); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			all = append(all, page...)
 			if len(page) < 1000 {
 				break
 			}
+		}
+		out[id] = all
+	}
+	return out, nil
+}
+
+// chains downloads and verifies the logs of all nodes.
+func chains(ctx context.Context, l *node.Local, st *trust.State) (map[string][]audit.Event, map[string]error, error) {
+	logs, err := rawLogs(ctx, l)
+	if err != nil {
+		return nil, nil, err
+	}
+	evs, bad := map[string][]audit.Event{}, map[string]error{}
+	for id, all := range logs {
+		n := st.Nodes[id]
+		if n == nil {
+			bad[id] = errors.New("events from an unknown node")
+			continue
 		}
 		ev, err := audit.Verify(st.Net, n, all)
 		evs[id] = ev
@@ -236,17 +249,25 @@ func post(ctx context.Context, url string, e audit.Event) error {
 	return fmt.Errorf("webhook: %w", last)
 }
 
-func fetchRecording(ctx context.Context, l *node.Local, st *trust.State, session string, id age.Identity) ([]byte, string, error) {
-	var chunks [][]byte
+// chunksOf downloads a recording, still encrypted.
+func chunksOf(ctx context.Context, l *node.Local, session string) (chunks [][]byte, err error) {
 	for i := 0; ; i++ {
 		b, err := l.Raw(ctx, "GET", fmt.Sprintf("/control/v1/rec/%s/%d", session, i), nil)
 		if err != nil {
 			if strings.Contains(err.Error(), "no such chunk") {
 				break
 			}
-			return nil, "", err
+			return nil, err
 		}
 		chunks = append(chunks, b)
+	}
+	return chunks, nil
+}
+
+func fetchRecording(ctx context.Context, l *node.Local, st *trust.State, session string, id age.Identity) ([]byte, string, error) {
+	chunks, err := chunksOf(ctx, l, session)
+	if err != nil {
+		return nil, "", err
 	}
 	evs, bad, err := chains(ctx, l, st)
 	if err != nil {
@@ -272,6 +293,18 @@ func fetchRecording(ctx context.Context, l *node.Local, st *trust.State, session
 	return b, note, err
 }
 
+func auditorKey(file, pass string) (age.Identity, error) {
+	pw, err := passphrase(pass, "Auditor passphrase", false)
+	if err != nil {
+		return nil, err
+	}
+	b, err := trust.UnlockFile(file, pw)
+	if err != nil {
+		return nil, err
+	}
+	return age.ParseHybridIdentity(string(b))
+}
+
 func cmdReplay(ctx context.Context, args []string) error {
 	f := newFlags("replay")
 	dir := f.dir()
@@ -281,15 +314,7 @@ func cmdReplay(ctx context.Context, args []string) error {
 	if err := f.parse(args); err != nil {
 		return err
 	}
-	pw, err := passphrase(*pass, "Auditor passphrase", false)
-	if err != nil {
-		return err
-	}
-	b, err := trust.UnlockFile(*idf, pw)
-	if err != nil {
-		return err
-	}
-	id, err := age.ParseHybridIdentity(string(b))
+	id, err := auditorKey(*idf, *pass)
 	if err != nil {
 		return err
 	}
@@ -309,7 +334,7 @@ func cmdReplay(ctx context.Context, args []string) error {
 	}
 	for i, line := range bytes.Split(bytes.TrimSpace(rec), []byte("\n")) {
 		var ev []any
-		if i == 0 || json.Unmarshal(line, &ev) != nil || len(ev) != 3 {
+		if i == 0 || json.Unmarshal(line, &ev) != nil || len(ev) != 3 || ev[1] == "request" || ev[1] == "op" {
 			continue
 		}
 		fmt.Printf("%8.2fs %s %s\n", ev[0], ev[1], strings.TrimRight(trust.Printable(fmt.Sprint(ev[2])), "\n"))

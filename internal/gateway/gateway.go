@@ -256,10 +256,11 @@ type Access struct {
 	Node     *trust.Node
 	Resource string
 	Action   string
-	Op       string // digest of the exact operation, for per request approval
-	Summary  string // shown to approvers, sealed
-	cut      bool   // Summary leaves something out, see describe
-	plan     *plan  // only announced, as a step of it
+	Op       string   // digest of the exact operation, for per request approval
+	parts    [][]byte // what Op is the digest of
+	Summary  string   // shown to approvers, sealed
+	cut      bool     // Summary leaves something out, see describe
+	plan     *plan    // only announced, as a step of it
 	Facts    policy.Facts
 }
 
@@ -268,6 +269,15 @@ type authz struct {
 	v     policy.Verdict
 	grant *trust.Grant
 	task  *trust.Task
+	seq   int64 // of the event that says so
+}
+
+// exact names the operation by everything that defines it.
+func (a *Access) exact(parts ...string) {
+	a.Op, a.parts = policy.Digest(parts...), nil
+	for _, p := range parts {
+		a.parts = append(a.parts, []byte(p))
+	}
 }
 
 // fresh fails when what this gateway knows may be too old, so that a
@@ -334,10 +344,18 @@ func (g *Gateway) evaluate(a *Access, wait bool) (authz, error) {
 func (g *Gateway) event(typ string, a *Access, z *authz) audit.Event {
 	st := g.Ledger.State()
 	ev := audit.Event{Type: typ, Principal: st.Principal(a.Node).String(), User: a.Node.User, Node: a.Node.ID, Resource: a.Resource, Action: a.Action, Detail: map[string]string{}}
+	if st.Policy != nil {
+		ev.Detail["policy"] = fmt.Sprint(st.Policy.Epoch)
+	}
+	if c := a.Facts; c.Tool != "" {
+		ev.Detail["call"] = "tool " + c.Tool
+	} else if c.Method != "" {
+		ev.Detail["call"] = strings.TrimSpace(c.Method + " " + c.Path) // without the query, which can hold anything
+	}
 	if z != nil {
 		ev.Outcome, ev.Policies = string(z.v.Outcome), z.v.Policies
 		if z.task != nil {
-			ev.Task, ev.Purpose = z.task.ID, z.task.Purpose
+			ofTask(&ev, z.task)
 		}
 		if z.grant != nil {
 			ev.Detail["request"] = z.grant.Request
@@ -351,6 +369,7 @@ func (g *Gateway) event(typ string, a *Access, z *authz) audit.Event {
 					after = append(after, fmt.Sprint(int(at.Sub(r.Created).Seconds())))
 				}
 				ev.Detail["decided_after"] = strings.Join(after, ",") // seconds, one for each approver
+				ev.Detail["request_sha256"] = st.ReqHash[z.grant.Request]
 			}
 		}
 	}
@@ -370,6 +389,13 @@ func (g *Gateway) event(typ string, a *Access, z *authz) audit.Event {
 		ev.Detail["op_sha256"] = a.Op
 	}
 	return ev
+}
+
+// ofTask says for which task something happened.
+func ofTask(ev *audit.Event, t *trust.Task) {
+	if t != nil {
+		ev.Task, ev.Purpose = t.ID, t.Purpose
+	}
 }
 
 // DeniedError explains a refusal to the caller.
@@ -444,9 +470,11 @@ func (g *Gateway) admit(ctx context.Context, typ string, a *Access) (z authz, er
 	de := &DeniedError{Outcome: z.v.Outcome}
 	switch z.v.Outcome {
 	case policy.Allow:
-		if err := g.Audit.Write(g.event(typ, a, &z)); err != nil {
+		ev := g.event(typ, a, &z)
+		if err := g.Audit.Append(&ev); err != nil {
 			return z, &DeniedError{policy.Deny, "", "the audit log is unavailable, access refused"}
 		}
+		z.seq = ev.Seq
 		return z, nil
 	case policy.NeedsApproval:
 		id, err := g.fileRequest(ctx, a, z.res)
@@ -587,32 +615,39 @@ type Session struct {
 
 // open admits an access and starts a recorded session.
 func (g *Gateway) open(ctx context.Context, a *Access, header any) (*Session, *authz, error) {
-	id := g.Self.ID + "-" + trust.NewID()
 	z, err := g.admit(ctx, "session.request", a)
 	if err != nil {
 		return nil, nil, err
 	}
+	s, err := g.begin(ctx, a, &z, header)
+	return s, &z, err
+}
+
+// begin starts the session of an admitted access.
+func (g *Gateway) begin(ctx context.Context, a *Access, z *authz, header any) (_ *Session, err error) {
+	id := g.Self.ID + "-" + trust.NewID()
 	s := &Session{ID: id, Access: a, Started: time.Now(), g: g, task: z.task, max: z.res.Limits.MaxSession.D(), detail: map[string]string{}}
 	s.Ctx, s.cancel = context.WithCancel(ctx)
 	if z.res.Type != "tcp" {
 		if s.Rec, err = g.newRecorder(id, header, func(err error) { s.End("recording failed: " + err.Error()) }); err != nil {
 			s.cancel()
-			return nil, nil, &DeniedError{policy.Deny, "", "the session cannot be recorded, access refused"}
+			return nil, &DeniedError{policy.Deny, "", "the session cannot be recorded, access refused"}
 		}
+		g.prove(s.Rec, a, z)
 	}
-	ev := g.event("session.start", a, &z)
+	ev := g.event("session.start", a, z)
 	ev.Session = id
 	if err := g.Audit.Write(ev); err != nil {
 		s.cancel()
 		if s.Rec != nil {
 			s.Rec.Close()
 		}
-		return nil, nil, &DeniedError{policy.Deny, "", "the audit log is unavailable, access refused"}
+		return nil, &DeniedError{policy.Deny, "", "the audit log is unavailable, access refused"}
 	}
 	g.mu.Lock()
 	g.sessions[id] = s
 	g.mu.Unlock()
-	return s, &z, nil
+	return s, nil
 }
 
 // Note adds a value to the closing audit event.
@@ -633,9 +668,11 @@ func (s *Session) End(reason string) {
 		if s.Rec != nil {
 			n, sum := s.Rec.Close()
 			det["recording_chunks"], det["recording_sha256"] = fmt.Sprint(n), sum
+			det["content_sha256"] = s.Rec.Content()
 		}
 		ev := s.g.event("session.end", s.Access, nil)
 		ev.Session, ev.Detail = s.ID, det
+		ofTask(&ev, s.task)
 		if err := s.g.Audit.Write(ev); err != nil {
 			s.g.Log.Error("audit", "err", err)
 		}

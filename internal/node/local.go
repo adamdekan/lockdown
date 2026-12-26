@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/adamdekan/lockdown/internal/audit"
+	"github.com/adamdekan/lockdown/internal/evidence"
 	"github.com/adamdekan/lockdown/internal/mesh"
 	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/trust"
@@ -134,6 +136,13 @@ func (n *Node) serveLocal(ctx context.Context) error {
 			err = json.Unmarshal(b, &q)
 			q.Node, q.At = n.ID.Node.ID, time.Now()
 			v = q
+		case evidence.Kind:
+			var q evidence.Seal
+			err = json.Unmarshal(b, &q)
+			q.Net, q.Node = n.ID.Net, n.ID.Node.ID
+			e, err2 := trust.Sign(n.ID.Net, evidence.Kind, q, n.Key)
+			reply(w, e, cmp.Or(err, err2))
+			return
 		default:
 			err = errors.New("not allowed")
 		}

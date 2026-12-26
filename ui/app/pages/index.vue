@@ -12,7 +12,7 @@ const open = computed(() => (ses.value?.sessions || []).filter(s => s.live))
 const alive = computed(() => net.value.nodes.filter(n => !n.dead))
 const count = (k: string) => alive.value.filter(n => n.kind === k).length
 const waiting = computed(() => bundle(net.value.requests.filter(r => r.state === 'waiting' && r.can_decide && now.value - Date.parse(r.created) < 864e5)))
-const tasks = computed(() => net.value.tasks.filter(t => Date.parse(t.not_after) > now.value))
+const tasks = computed(() => net.value.tasks.filter(t => runs(t, now.value)))
 const tiles = computed(() => [
   { to: '/sessions', label: 'Open sessions', n: open.value.length, sub: ins.value ? plural(ins.value.sessions, 'session') + (hours.value === 24 ? ' today' : ' in this period') : 'yours and your agents\'' },
   { to: '/requests', label: 'Waiting for you', n: waiting.value.length, sub: waiting.value.length ? 'oldest ' + ago(waiting.value.at(-1)!.r.created, now.value) : 'nothing to decide', hot: waiting.value.length > 0 },

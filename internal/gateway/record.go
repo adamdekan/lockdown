@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,6 +38,7 @@ type Recorder struct {
 	buf    bytes.Buffer
 	n      int
 	sum    []byte
+	plain  hash.Hash // over what auditors read
 	closed bool
 	stop   chan struct{}
 	bytes  int64
@@ -55,11 +57,16 @@ const (
 
 func (g *Gateway) newRecorder(id string, header any, fail func(error)) (*Recorder, error) {
 	st := g.Ledger.State()
-	r := &Recorder{id: id, dir: filepath.Join(g.Dir, "rec"), kick: g.recq, fail: fail, start: time.Now(), stop: make(chan struct{})}
+	r := &Recorder{id: id, dir: filepath.Join(g.Dir, "rec"), kick: g.recq, fail: fail, start: time.Now(), stop: make(chan struct{}), plain: sha256.New()}
 	for _, a := range st.Policy.Auditors {
 		r.to = append(r.to, a.Recipient)
 	}
 	b, _ := json.Marshal(header)
+	if len(b) > 2 && b[0] == '{' {
+		// The log names a hash of the content. With the salt nobody can find the
+		// content by guessing.
+		b = append([]byte(`{"salt":"`+trust.NewID()+trust.NewID()+`",`), b[1:]...)
+	}
 	r.buf.Write(append(b, '\n'))
 	if err := r.flush(); err != nil {
 		return nil, err
@@ -117,6 +124,7 @@ func (r *Recorder) flush() error {
 	s := sha256.Sum256(append(r.sum, ct...))
 	r.sum = s[:]
 	r.n++
+	r.plain.Write(r.buf.Bytes())
 	r.buf.Reset()
 	if r.bytes += int64(len(ct)); r.bytes > maxRecording {
 		return errors.New("the recording has reached its size limit")
@@ -142,6 +150,27 @@ func (r *Recorder) Close() (int, string) {
 	defer r.mu.Unlock()
 	r.closed = true
 	return r.n, hex.EncodeToString(r.sum)
+}
+
+// Content is a hash of the readable recording, valid after Close. An evidence
+// file holds the readable form, and this ties it to the signed log.
+func (r *Recorder) Content() string { return hex.EncodeToString(r.plain.Sum(nil)) }
+
+// prove puts the signed request and the exact call into the recording. With the
+// approval, which names the request by its hash, this shows for good what
+// somebody approved, also when the server has long dropped the request.
+func (g *Gateway) prove(r *Recorder, a *Access, z *authz) {
+	if z.grant == nil {
+		return
+	}
+	if it := g.Ledger.Get(trust.KRequest, z.grant.Request); it != nil {
+		b, _ := json.Marshal(it.Env)
+		r.Add("request", string(b))
+	}
+	if z.res.Approval.PerRequest {
+		b, _ := json.Marshal(a.parts)
+		r.Add("op", string(b))
+	}
 }
 
 // Stored chunks stay here, still encrypted, for a few days. If the servers are

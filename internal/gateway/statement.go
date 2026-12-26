@@ -27,7 +27,8 @@ func (g *Gateway) byStatement(a *Access) bool {
 
 // statement describes one statement to policies, approvers and the log.
 func statement(n *trust.Node, res *policy.Resource, profile, sql string) *Access {
-	a := &Access{Node: n, Resource: res.Name, Action: "db:" + profile, Op: policy.Digest("sql", res.Database, profile, sql)}
+	a := &Access{Node: n, Resource: res.Name, Action: "db:" + profile}
+	a.exact("sql", res.Database, profile, sql)
 	a.describe(fmt.Sprintf("on %s with profile %s:\n%s", res.Database, profile, sql))
 	return a
 }
