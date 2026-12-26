@@ -2,10 +2,7 @@
 # macOS minutes count tenfold against the free minutes of a private repository.
 name: iPhone app
 on:
-  push:
-    branches: [main]
-    paths: ["ios/**"]
-  workflow_dispatch:
+  workflow_dispatch: # by hand, because of the minutes
 permissions:
   contents: read
 concurrency:

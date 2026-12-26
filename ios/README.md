@@ -56,6 +56,8 @@ Apple learns that something waits and when, never what.
 - `LockdownKit` holds everything that decides what gets signed. Its unit tests pass on Linux, and the
   same code was added as a phone to a real gateway, signed in, approved, denied and stopped an agent.
 - The notifications were tested against a stand-in for Apple's service.
+- The whole app compiles with Xcode 26 on a Mac at GitHub, without signing. Start that check by hand under
+  Actions, "iPhone app". It costs macOS minutes of the repository's owner.
 - **Not tested:** the screens, the camera, Face ID and the Secure Enclave, signing, TestFlight. That needs a Mac and an iPhone.
 
 The app knows one gateway at a time. It has no VPN and opens no sessions.
