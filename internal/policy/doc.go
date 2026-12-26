@@ -48,7 +48,10 @@ func (d Duration) D() time.Duration { return time.Duration(d) }
 // Doc is the whole authorization state of a network. It is written as YAML,
 // stored as JSON and only takes effect once a quorum of admins has signed it.
 type Doc struct {
-	Epoch     int64               `json:"epoch" yaml:"-"`
+	Epoch int64 `json:"epoch" yaml:"-"`
+	// Needs is the format a node must be able to read, set when the policy is
+	// signed. It is left out as long as every version can read the document.
+	Needs     int                 `json:"needs,omitempty" yaml:"-"`
 	Created   time.Time           `json:"created" yaml:"-"`
 	Control   []string            `json:"control,omitempty" yaml:"control"`
 	Relays    []Relay             `json:"relays,omitempty" yaml:"relays"`
@@ -336,6 +339,9 @@ func Rotates(kind string) bool { return kind == "postgres" || kind == "mysql" ||
 
 // Normalize fills defaults and rejects documents that are not safe to enforce.
 func (d *Doc) Normalize() error {
+	if d.Needs > Format {
+		return fmt.Errorf("it needs policy format %d, this version reads up to %d", d.Needs, Format)
+	}
 	seen := map[string]bool{}
 	for g, users := range d.Groups {
 		if !ValidName(g) {

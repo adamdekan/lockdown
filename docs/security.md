@@ -112,8 +112,9 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
     this effect, so nobody else can use it to stop a gateway.
   - Update in this order: control servers, gateways one by one, other devices, then publish the policy.
     An admin program that can't read the newest policy refuses to replace it, unless it gets `--force`.
-  - Version 0.1.1 and older keep enforcing the policy before. Update those gateways before you publish a
-    policy that uses anything new.
+  - A policy that uses something new can't be published while a gateway or router is too old for it. The
+    message names them. This matters most for version 0.1.1 and older: they would keep enforcing the
+    policy before. The check runs in the admin's program, so publish with an up-to-date one.
 - **Online and last seen** come from the control servers and are not signed. Screens show
   them, no decision depends on them.
 - **First contact** is pinned through the join token. Send tokens over a channel

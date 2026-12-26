@@ -251,7 +251,7 @@ func (e *Engine) publish() {
 		return
 	}
 	env, err := trust.Sign(e.net, trust.KPresence, &trust.Presence{Node: e.cfg.Self.ID, Endpoints: eps, Relay: home,
-		Disco: base64.RawURLEncoding.EncodeToString(e.bind.DiscoPub[:]), KEM: kem, OS: runtime.GOOS, Version: Version, Behind: behind, At: time.Now()}, e.cfg.SignKey)
+		Disco: base64.RawURLEncoding.EncodeToString(e.bind.DiscoPub[:]), KEM: kem, OS: runtime.GOOS, Version: Version, Reads: policy.Format, Behind: behind, At: time.Now()}, e.cfg.SignKey)
 	if err != nil {
 		return
 	}

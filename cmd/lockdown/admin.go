@@ -239,7 +239,7 @@ func cmdAdmin(ctx context.Context, args []string) error {
 	threshold := f.Int("threshold", 0, "how many admins must sign")
 	offline := f.String("backup", "", "ledger file to work on without any server (breakglass)")
 	yes := f.Bool("yes", false, "do not ask")
-	force := f.Bool("force", false, "change the authority although nodes would lose their standing, or replace a policy that this version can't read")
+	force := f.Bool("force", false, "change the authority although nodes would lose their standing, or publish a policy although a gateway or this program is too old for it")
 	if err := f.parse(args[1:]); err != nil {
 		return err
 	}
@@ -409,11 +409,43 @@ func cmdAdmin(ctx context.Context, args []string) error {
 	return nil
 }
 
+// tooOld names the gateways and routers that couldn't read d. They would refuse
+// all access, and those of version 0.1.1 or older would even keep the policy
+// before, without what is new in this one.
+func tooOld(st *trust.State, d *policy.Doc) error {
+	need, why := d.Needed()
+	var old []string
+	for _, n := range st.Nodes {
+		if n.Kind != "gateway" && n.Kind != "service" || st.LiveNode(n.ID) == nil {
+			continue
+		}
+		reads, version := 1, "version unknown"
+		if p := st.Presence[n.ID]; p != nil {
+			reads, version = max(p.Reads, 1), p.Version
+		}
+		if reads < need {
+			old = append(old, n.Name+" ("+version+")")
+		}
+	}
+	if len(old) == 0 {
+		return nil
+	}
+	slices.Sort(old)
+	return fmt.Errorf("%q in this policy is too new for %s. Update them first, or revoke those that are gone", why, strings.Join(old, ", "))
+}
+
 // applyPolicy signs d as the next epoch and returns how many more admins must
 // sign before it is in force.
 func (a *adminCtx) applyPolicy(ctx context.Context, d *policy.Doc, force bool) (int, error) {
 	if a.st.Unread != "" && !force {
 		return 0, fmt.Errorf("%s. Update this program first, or what the newer policy restricts would be lost", a.st.Unread)
+	}
+	if err := tooOld(a.st, d); err != nil && !force {
+		return 0, err
+	}
+	d.Needs = 0
+	if n, _ := d.Needed(); n > 1 {
+		d.Needs = n
 	}
 	d.Epoch = 1
 	for _, it := range a.led.All(trust.KPolicy) {

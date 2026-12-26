@@ -771,14 +771,16 @@ def console_checks():
 def version_checks():
     section("An update in which not every gateway has the new version yet")
     # The next version is this one with one more kind of restriction.
-    doc = lab.ROOT.parent / "internal/policy/doc.go"
-    mark = "\tTests        []Test        `"
-    text = doc.read_text()
-    assert text.count(mark) == 1, "the policy's fields look different now"
-    (RUN / "doc.go").write_text(text.replace(mark, '\tQuarantine []string `json:"quarantine,omitempty" yaml:"quarantine"`\n' + mark))
-    (RUN / "overlay.json").write_text(json.dumps({"Replace": {str(doc): str(RUN / "doc.go")}}))
+    root = lab.ROOT.parent
+    over = {}
+    for f, old, new in (("doc.go", "\tTests        []Test        `", '\tQuarantine []string `json:"quarantine,omitempty" yaml:"quarantine"`\n'), ("format.go", '\t"needs": 2,\n', '\t"quarantine": Format,\n')):
+        text = (root / "internal/policy" / f).read_text()
+        assert text.count(old) == 1, f"{f} looks different now"
+        (RUN / f).write_text(re.sub(r"const Format = (\d+)", lambda m: f"const Format = {int(m[1]) + 1}", text.replace(old, new + old)))
+        over[str(root / "internal/policy" / f)] = str(RUN / f)
+    (RUN / "overlay.json").write_text(json.dumps({"Replace": over}))
     newer = RUN / "newer"
-    sh(["go", "build", "-overlay", str(RUN / "overlay.json"), "-o", str(newer), "./cmd/lockdown"], cwd=lab.ROOT.parent)
+    sh(["go", "build", "-overlay", str(RUN / "overlay.json"), "-o", str(newer), "./cmd/lockdown"], cwd=root)
     for n in (1, 2):
         stop(f"ctl{n}")
         lab.control(n, newer)
@@ -788,7 +790,9 @@ def version_checks():
     old.stdout.readline()
     (RUN / "policy.newer.yaml").write_text((RUN / "policy.yaml").read_text() + '\nquarantine: ["alice@acme.test"]\n')
     ep = status("gw1")["Policy"]
-    lab.admin("policy", "apply", RUN / "policy.newer.yaml", prog=newer)
+    r = lab.admin("policy", "apply", RUN / "policy.newer.yaml", prog=newer, check=False)
+    check("a policy can't be published while a gateway or router is too old for it", r.returncode != 0 and "gw1" in out(r) and "router" in out(r), out(r))
+    lab.admin("policy", "apply", RUN / "policy.newer.yaml", "--force", prog=newer)
     t = time.time()
     said = old.communicate(timeout=20)[0]
     check("a gateway too old for the policy in force ends what is open", time.time() - t < 10, f"after {time.time()-t:.1f}s: {said.strip()}")
@@ -807,6 +811,20 @@ def version_checks():
     stop("gw2")
     wait("gw1 serves", lambda: cli("alice", "ssh", "lab-deploy@web1", "echo in").stdout == "in\n", 30, 0.5)
     check("with a policy it can read, the old one gives access again", True)
+    if sh("git rev-parse -q --verify v0.1.1^{commit}", check=False, cwd=root).returncode == 0:
+        (RUN / "v011").mkdir()
+        sh(f"git archive v0.1.1 | tar x -C {RUN}/v011 && mkdir -p {RUN}/v011/cmd/lockdown/web {RUN}/v011/internal/phone/web && touch {RUN}/v011/cmd/lockdown/web/.keep {RUN}/v011/internal/phone/web/.keep", cwd=root)
+        sh(f"go build -ldflags '-X github.com/adamdekan/lockdown/internal/mesh.Version=v0.1.1' -o {RUN}/released ./cmd/lockdown", cwd=RUN / "v011")
+        stop("gw1")
+        lab.node("gw1", prog=RUN / "released")
+        wait("gw1 of 0.1.1", lambda: cli("alice", "ssh", "lab-deploy@web1", "echo in").stdout == "in\n", 30, 0.5)
+        r = wait("its presence", lambda: "gw1 (v0.1.1)" in out(x := lab.admin("policy", "apply", RUN / "policy.newer.yaml", prog=newer, check=False)) and x, 15, 0.5)
+        check("a gateway of the released 0.1.1 is named as well", r.returncode != 0, out(r))
+        lab.admin("policy", "apply", RUN / "policy.yaml", prog=newer)
+        wait("the plain policy", lambda: status("gw1")["Policy"] > ep + 2, 15)
+        check("what 0.1.1 can read still reaches it", cli("alice", "ssh", "lab-deploy@web1", "echo in").stdout == "in\n")
+        stop("gw1")
+        lab.node("gw1")
     for n in (1, 2):
         stop(f"ctl{n}")
         lab.control(n)

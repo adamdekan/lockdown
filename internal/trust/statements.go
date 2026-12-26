@@ -203,6 +203,7 @@ type Presence struct {
 	KEM       []byte           `json:"kem"`   // ML-KEM-768 encapsulation key, rotated
 	OS        string           `json:"os,omitempty"`
 	Version   string           `json:"version,omitempty"`
+	Reads     int              `json:"reads,omitempty"`  // highest policy format, see policy.Format
 	Behind    bool             `json:"behind,omitempty"` // can't read the policy and gives no access, others are to be preferred
 	At        time.Time        `json:"at"`
 }

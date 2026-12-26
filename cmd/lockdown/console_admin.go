@@ -167,6 +167,9 @@ func (c *console) policyCheck(ctx context.Context, q *consoleCall) (any, error) 
 		out["error"] = err.Error()
 	} else {
 		out["yaml"] = yamlText(d)
+		if err := tooOld(st, d); err != nil {
+			out["error"] = err.Error()
+		}
 	}
 	if en != nil {
 		out["tests"] = len(d.Tests)

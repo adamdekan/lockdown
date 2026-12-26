@@ -1,0 +1,57 @@
+package policy
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+// Format counts the forms a policy can have. It grows by one with each version
+// that adds something to Doc, or that gives something there a new meaning.
+// Nodes say in their presence which one they can read. Version 0.1.1 and older
+// say nothing and count as 1.
+const Format = 2
+
+// since says which parts of a policy need a newer format than 1. A part is a
+// field, or a field and its value: "resources.type=mssql". A test fails when a
+// new field isn't here. Fields need omitempty, or every policy would seem to use them.
+var since = map[string]int{
+	"needs": 2,
+}
+
+// Needed returns the lowest format that can express the document, and what in
+// it is the reason.
+func (d *Doc) Needed() (format int, why string) {
+	b, _ := json.Marshal(d)
+	var v any
+	json.Unmarshal(b, &v)
+	format = 1
+	see := func(p string) {
+		if n := since[p]; n > format && p != "needs" {
+			format, why = n, p
+		}
+	}
+	var walk func(p string, v any)
+	walk = func(p string, v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for k, x := range v {
+				q := k
+				if p == "resources.profiles" {
+					q = p // the keys are names here
+				} else if p != "" {
+					q = p + "." + k
+				}
+				see(q)
+				walk(q, x)
+			}
+		case []any:
+			for _, x := range v {
+				walk(p, x)
+			}
+		default:
+			see(fmt.Sprint(p, "=", v))
+		}
+	}
+	walk("", v)
+	return format, why
+}
