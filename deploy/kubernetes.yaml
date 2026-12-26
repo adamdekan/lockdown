@@ -3,6 +3,7 @@
 #   kubectl -n lockdown create secret generic lockdown-server --from-file=server/genesis.json --from-file=server/tls.crt --from-file=server/tls.key
 #   kubectl -n lockdown create secret generic lockdown-db --from-file=url=postgres.url
 #   kubectl -n lockdown create secret generic lockdown-gateway --from-file=join.token
+# There is no CPU limit on purpose: it would slow sessions down in bursts. The memory limits protect the node.
 # The Service address must be the one given to "lockdown init --url".
 apiVersion: v1
 kind: Namespace
