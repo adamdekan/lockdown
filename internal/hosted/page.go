@@ -27,7 +27,7 @@ button[value=yes] { background: var(--go); border-color: var(--go); color: #fff 
 {{with .Q}}<p>It will work as this agent, with the agent's tasks and limits. Everything it does is logged under your name.</p>
 <dl><div><dt>Assistant</dt><dd>{{.Name}}</dd></div><div><dt>At</dt><dd>{{.Host}}</dd></div><div><dt>Agent</dt><dd>{{.Agent}}</dd></div>{{with .Resource}}<div><dt>Only for</dt><dd>{{.}}</dd></div>{{end}}</dl>
 {{if .Local}}<p class="warn">This is a program on your computer. Any program there can claim this name. Go on only if you have just started it yourself.</p>{{else}}<p>Go on only if you have just started this in that assistant.</p>{{end}}
-<form method="post" action="/consent"><input type="hidden" name="ask" value="{{.Ask}}"><button name="answer" value="no">Cancel</button><button name="answer" value="yes">Continue to sign-in</button></form>{{end}}
+<form method="post" action="/consent"><input type="hidden" name="ask" value="{{.Ask}}"><button name="answer" value="no">Cancel</button><button name="answer" value="yes">Continue</button></form>{{end}}
 </main></body></html>`))
 
 func page(w http.ResponseWriter, code int, title, text string, q *question) {
