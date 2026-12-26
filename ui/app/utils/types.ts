@@ -50,7 +50,7 @@ export interface Request {
 }
 export interface NetNode {
   id: string, name: string, kind: string, user?: string, tags: string[], ip4: string, ip6: string, path: string, endpoint?: string, alive: boolean, pq: boolean
-  self: boolean, mine: boolean, os?: string, version?: string, relay?: string, endpoints?: string[], sso?: string, token: string, not_before: string, not_after: string, dead?: string
+  self: boolean, mine: boolean, os?: string, version?: string, behind?: boolean, relay?: string, endpoints?: string[], sso?: string, token: string, not_before: string, not_after: string, dead?: string
 }
 export interface Task { id: string, agent: string, node: string, purpose: string, resources: string[], created: string, not_after: string }
 export interface SecretInfo { name: string, versions: { version: number, state: string, by: string, created: string, readers: number }[], reveal: string, rotate: string }

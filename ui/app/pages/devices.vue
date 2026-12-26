@@ -14,7 +14,7 @@ const facts = computed<[string, string][]>(() => {
   const n = cur.value
   if (!n) return []
   const t = net.value.tokens.find(t => t.id === n.token)
-  return ([['Kind', kindName[n.kind]], ['Belongs to', n.user], ['Mesh address', n.ip4], ['IPv6', n.ip6], ['Name', `${n.name}.${net.value.domain}`], ['System', n.os], ['Version', n.version], ['Path', n.self || !n.path ? '' : n.path === 'direct' ? 'Direct, ' + n.endpoint : n.path === 'relay' ? 'Through a relay' : 'None yet'], ['Round trip', live.value.rtt[n.id]],
+  return ([['Kind', kindName[n.kind]], ['Belongs to', n.user], ['Mesh address', n.ip4], ['IPv6', n.ip6], ['Name', `${n.name}.${net.value.domain}`], ['System', n.os], ['Version', n.behind ? `${n.version}, too old for the policy in force. It refuses all access until it is updated` : n.version], ['Path', n.self || !n.path ? '' : n.path === 'direct' ? 'Direct, ' + n.endpoint : n.path === 'relay' ? 'Through a relay' : 'None yet'], ['Round trip', live.value.rtt[n.id]],
     ['Key exchange', n.self || !n.path ? '' : n.pq ? 'WireGuard with ML-KEM-768' : 'WireGuard'], ['Sent, received', live.value.tx[n.id] ? `${bytes(live.value.tx[n.id])}, ${bytes(live.value.rx[n.id])}` : ''], ['Last sign-on', n.sso ? ago(n.sso, now.value) : ''],
     ['Joined', day(n.not_before)], ['Identity ends', day(n.not_after)], ['Invitation', t ? t.id : n.token]] as [string, string | undefined][]).filter((x): x is [string, string] => !!x[1])
 })

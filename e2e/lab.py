@@ -672,8 +672,8 @@ def ld(*args, ns="ctl1", check=True, **kw):
     return sh([BIN, *args], ns=ns, check=check, **kw)
 
 
-def admin(*args, check=True):
-    return ld("admin", *args, "--admin-dir", RUN / "net/admin", "--passphrase-file", RUN / "secret/pass", check=check)
+def admin(*args, check=True, prog=None):
+    return sh([prog or BIN, "admin", *args, "--admin-dir", RUN / "net/admin", "--passphrase-file", RUN / "secret/pass"], ns="ctl1", check=check)
 
 
 def invite(name, *args):
@@ -689,7 +689,7 @@ NODES = {
 }
 
 
-def node(name, *more):
+def node(name, *more, prog=None):
     ns, extra = NODES[name]
     names = {"alice": "alice-pc", "bob": "bob-pc", "agent": "triage-bot"}
     d = RUN / "node" / name
@@ -698,12 +698,12 @@ def node(name, *more):
         if name == "agent":
             sh(f"chown {AGENT_UID} {d}")
             d.chmod(0o700)
-    start(name, ns, [BIN, "up", "--dir", d, "--name", names.get(name, name), "--token-file", RUN / f"secret/{name}.token",
+    start(name, ns, [prog or BIN, "up", "--dir", d, "--name", names.get(name, name), "--token-file", RUN / f"secret/{name}.token",
                      "--passphrase-file", RUN / "secret/pass", *extra, *more], uid=AGENT_UID if name == "agent" else None, env={"HOME": "/tmp"})
 
 
-def control(n):
-    start(f"ctl{n}", f"ctl{n}", [BIN, "control", "--dir", RUN / "net/server", "--listen", ":8443", "--db-file", RUN / "secret/ctldb.url"])
+def control(n, prog=None):
+    start(f"ctl{n}", f"ctl{n}", [prog or BIN, "control", "--dir", RUN / "net/server", "--listen", ":8443", "--db-file", RUN / "secret/ctldb.url"])
 
 
 def status(name):

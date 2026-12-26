@@ -82,7 +82,11 @@ type Engine struct {
 	Doc *Doc
 	ps  *cedar.PolicySet
 	survey
+	closed bool
 }
+
+// Closed is an engine that refuses everything, whatever the document says.
+func Closed(d *Doc) *Engine { return &Engine{Doc: d, ps: cedar.NewPolicySet(), closed: true} }
 
 func Compile(d *Doc) (*Engine, error) {
 	list, err := cedar.NewPolicyListFromBytes("policy.cedar", []byte(d.Cedar))
@@ -200,6 +204,9 @@ func (e *Engine) both(p Principal, action string, t Target, f Facts) (bool, []st
 // Decide evaluates a request. When it is denied only because a fact is missing
 // that the caller could still obtain, the verdict says which one.
 func (e *Engine) Decide(p Principal, action string, t Target, f Facts) Verdict {
+	if e.closed {
+		return Verdict{Outcome: Deny, Policies: []string{"builtin-policy-unreadable"}}
+	}
 	ok, why, errs := e.both(p, action, t, f)
 	if ok {
 		return Verdict{Outcome: Allow, Policies: why}

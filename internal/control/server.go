@@ -203,7 +203,7 @@ func (c *Caller) id() string {
 }
 
 func (c *Caller) auditor(st *trust.State) bool {
-	return c.Admin || (c.Node != nil && c.Node.Kind == "human" && st.Policy != nil && st.Policy.IsAuditor(c.Node.User))
+	return c.Admin || st.Auditor(c.Node)
 }
 
 func authPayload(method, uri string, body []byte, ts, nonce string) []byte {

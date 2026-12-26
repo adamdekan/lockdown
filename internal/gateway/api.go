@@ -38,7 +38,7 @@ func (g *Gateway) serveAPI(ctx context.Context) error {
 	// server that hides the newest events is caught.
 	m.HandleFunc("GET /v1/audit/head", func(w http.ResponseWriter, r *http.Request) {
 		n, st := g.Mesh.WhoIs(httpAddr(r.RemoteAddr)), g.Ledger.State()
-		if n == nil || n.Kind != "human" || st.Policy == nil || !st.Policy.IsAuditor(n.User) {
+		if !st.Auditor(n) {
 			refuse(w, 403, "denied", "auditors only", "")
 			return
 		}
@@ -94,6 +94,9 @@ func (g *Gateway) vaultCall(action string, f func(context.Context, *trust.Node, 
 		ev := g.event("secret."+action+".request", a, &authz{v: v})
 		if err := g.Audit.Write(ev); err != nil || v.Outcome != policy.Allow {
 			msg := "denied by policy: " + action + " on " + q.Name
+			if st.Unread != "" {
+				msg = errUnread.Error()
+			}
 			if v.Outcome == policy.NeedsSSO {
 				msg = "a fresh single sign-on is required, run: lockdown login"
 			}

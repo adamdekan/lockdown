@@ -35,6 +35,7 @@ type uiNode struct {
 	Mine      bool      `json:"mine"` // the person may revoke it with their own key
 	OS        string    `json:"os,omitempty"`
 	Version   string    `json:"version,omitempty"`
+	Behind    bool      `json:"behind,omitempty"`
 	Relay     string    `json:"relay,omitempty"`
 	Endpoints []string  `json:"endpoints,omitempty"`
 	SSO       time.Time `json:"sso,omitzero"`
@@ -290,7 +291,7 @@ func (c *console) build(ctx context.Context) (*uiState, *uiLive, error) {
 		if x := st.SSO[self.ID]; x != nil && st.Policy != nil && st.Policy.OIDC != nil && now.Sub(x.At) < st.Policy.OIDC.MaxAge.D() {
 			out.Self.SSO, out.Self.SSOAt = true, x.At
 		}
-		out.IsAuditor = st.Policy != nil && st.Policy.IsAuditor(self.User)
+		out.IsAuditor = st.Auditor(self)
 		for _, r := range access(st, self) {
 			out.Access = append(out.Access, uiAccess{r, mayNow(st, self, r.Resource, out.Self.SSO)})
 		}
@@ -310,7 +311,7 @@ func (c *console) build(ctx context.Context) (*uiState, *uiLive, error) {
 			NotBefore: n.NotBefore, NotAfter: n.NotAfter, Self: self != nil && n.ID == self.ID,
 			Mine: self != nil && self.Kind == "human" && n.User != "" && strings.EqualFold(n.User, self.User)}
 		if p := st.Presence[n.ID]; p != nil {
-			x.OS, x.Version, x.Relay = p.OS, p.Version, p.Relay
+			x.OS, x.Version, x.Behind, x.Relay = p.OS, p.Version, p.Behind, p.Relay
 			for _, e := range p.Endpoints {
 				x.Endpoints = append(x.Endpoints, e.String())
 			}

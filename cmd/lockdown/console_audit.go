@@ -45,7 +45,7 @@ func (c *console) refreshLogs(ctx context.Context) (*trust.State, map[string]cha
 	if err != nil {
 		return nil, nil, err
 	}
-	if self == nil || st.Policy == nil || !st.Policy.IsAuditor(self.User) {
+	if !st.Auditor(self) {
 		return nil, nil, errNotAuditor
 	}
 	c.logMu.Lock()

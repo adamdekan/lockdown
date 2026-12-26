@@ -148,7 +148,7 @@ func (p *pusher) run(ctx context.Context) {
 func (p *pusher) due(start time.Time) map[string]string {
 	st := p.s.Ledger.State()
 	out := map[string]string{}
-	if st.Policy == nil {
+	if st.Policy == nil || st.Unread != "" {
 		return out
 	}
 	p.mu.Lock()

@@ -105,6 +105,15 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   - A local port that you open can be used by every program and user on that computer
     while it is open.
   - A terminal, a query result or a revealed secret is on your screen, like in any client.
+- **Updates.** A policy can use something that only a newer version knows. A node that can't read the
+  newest policy with a quorum refuses all access, ends open sessions and says why in its status and log.
+  It doesn't fall back to the policy before. Clients move to a gateway that can read it, if one is up.
+  - This puts confidentiality above availability on purpose. Only a policy signed by enough admins has
+    this effect, so nobody else can use it to stop a gateway.
+  - Update in this order: control servers, gateways one by one, other devices, then publish the policy.
+    An admin program that can't read the newest policy refuses to replace it, unless it gets `--force`.
+  - Version 0.1.1 and older keep enforcing the policy before. Update those gateways before you publish a
+    policy that uses anything new.
 - **Online and last seen** come from the control servers and are not signed. Screens show
   them, no decision depends on them.
 - **First contact** is pinned through the join token. Send tokens over a channel

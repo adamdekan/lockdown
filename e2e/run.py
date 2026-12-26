@@ -768,6 +768,52 @@ def console_checks():
         p.terminate()
 
 
+def version_checks():
+    section("An update in which not every gateway has the new version yet")
+    # The next version is this one with one more kind of restriction.
+    doc = lab.ROOT.parent / "internal/policy/doc.go"
+    mark = "\tTests        []Test        `"
+    text = doc.read_text()
+    assert text.count(mark) == 1, "the policy's fields look different now"
+    (RUN / "doc.go").write_text(text.replace(mark, '\tQuarantine []string `json:"quarantine,omitempty" yaml:"quarantine"`\n' + mark))
+    (RUN / "overlay.json").write_text(json.dumps({"Replace": {str(doc): str(RUN / "doc.go")}}))
+    newer = RUN / "newer"
+    sh(["go", "build", "-overlay", str(RUN / "overlay.json"), "-o", str(newer), "./cmd/lockdown"], cwd=lab.ROOT.parent)
+    for n in (1, 2):
+        stop(f"ctl{n}")
+        lab.control(n, newer)
+    stop("gw2")
+    wait("everything on gw1", lambda: status("gw1")["Link"]["ok"] and cli("alice", "ssh", "lab-deploy@web1", "echo in").stdout == "in\n", 30, 0.5)
+    old = subprocess.Popen(["ip", "netns", "exec", "alice", str(BIN), "ssh", "--dir", str(RUN / "node/alice"), "lab-deploy@web1", "echo started; sleep 60"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    old.stdout.readline()
+    (RUN / "policy.newer.yaml").write_text((RUN / "policy.yaml").read_text() + '\nquarantine: ["alice@acme.test"]\n')
+    ep = status("gw1")["Policy"]
+    lab.admin("policy", "apply", RUN / "policy.newer.yaml", prog=newer)
+    t = time.time()
+    said = old.communicate(timeout=20)[0]
+    check("a gateway too old for the policy in force ends what is open", time.time() - t < 10, f"after {time.time()-t:.1f}s: {said.strip()}")
+    r = cli("alice", "ssh", "lab-deploy@web1", "echo in")
+    check("and refuses what is new, instead of using the policy before", r.stdout != "in\n" and "until it is updated" in out(r), out(r))
+    said = "\n".join(status("gw1")["Problems"] or [])
+    check("its status says why", "can't be read by this version" in said and status("gw1")["Policy"] == ep, said)
+    r = lab.admin("policy", "apply", RUN / "policy.yaml", check=False)
+    check("an admin's program that is too old can't drop the new restriction by accident", r.returncode != 0 and "Update this program first" in out(r), out(r))
+    lab.node("gw2", prog=newer)
+    t = time.time()
+    wait("the updated gateway", lambda: cli("alice", "ssh", "lab-deploy@web1", "echo in").stdout == "in\n", 30, 0.5)
+    check("an updated gateway takes over, although the other one still runs", status("gw1")["Link"]["ok"], f"after {time.time()-t:.1f}s")
+    lab.admin("policy", "apply", RUN / "policy.yaml", prog=newer)
+    wait("gw1 reads again", lambda: status("gw1")["Policy"] > ep + 1 and not any("can't be read" in p for p in status("gw1")["Problems"] or []), 15)
+    stop("gw2")
+    wait("gw1 serves", lambda: cli("alice", "ssh", "lab-deploy@web1", "echo in").stdout == "in\n", 30, 0.5)
+    check("with a policy it can read, the old one gives access again", True)
+    for n in (1, 2):
+        stop(f"ctl{n}")
+        lab.control(n)
+    lab.node("gw2")
+    wait("all as before", lambda: all(status(x)["Link"]["ok"] for x in ("gw1", "gw2", "alice", "agent")), 30)
+
+
 def kill_checks(ag):
     section("Kill switch and revocation")
     p = subprocess.Popen(["ip", "netns", "exec", "alice", str(BIN), "ssh", "--dir", str(RUN / "node/alice"), "lab-deploy@web1", "echo started; sleep 60"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -858,6 +904,7 @@ def main():
             failure_checks()
             audit_checks()
             attack_checks()
+        version_checks()
         kill_checks(ag)
         admin_checks()
         if NODE:

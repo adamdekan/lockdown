@@ -232,3 +232,49 @@ func TestRevocableTellsTheTruth(t *testing.T) {
 		}
 	}
 }
+
+// What a newer version wrote must never leave the rules before it in force.
+func TestUnreadableRulesCloseTheNode(t *testing.T) {
+	w := newWorld(t)
+	bob := w.node("human", "bob-pc", "bob@x.test", nil, nil)
+	allowed := func() policy.Outcome {
+		st := w.l.State()
+		return st.Engine.Decide(st.Principal(bob.Node), "db:read", st.Engine.TargetFor(st.Policy.Resource("orders")), policy.Facts{Approved: true}).Outcome
+	}
+	newer := func(epoch int64, k *Key) {
+		e, _ := Sign(w.net, KPolicy, map[string]any{"epoch": epoch, "cedar": cedarText, "a_later_restriction": true}, k)
+		w.put(e)
+	}
+	newer(2, NewKey())
+	if st := w.l.State(); st.Unread != "" || allowed() != policy.Allow {
+		t.Fatal("a policy without a quorum had an effect")
+	}
+	newer(3, w.admin)
+	st := w.l.State()
+	if st.Unread == "" || allowed() != policy.Deny {
+		t.Fatal("the policy before is still enforced")
+	}
+	if v, _, err := st.Engine.Survey(st.Principal(bob.Node), "db:read", st.Engine.TargetFor(st.Policy.Resource("orders")), policy.Facts{}); err != nil || v.Outcome != policy.Deny {
+		t.Fatal("the overview shows access that isn't there: ", v, err)
+	}
+	if st.Policy == nil || st.Auditor(bob.Node) {
+		t.Fatal("addresses must stay known, the audit log must not stay open")
+	}
+	path := t.TempDir() + "/ledger"
+	if err := w.l.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	again := NewLedger(w.net)
+	if err := again.Load(path); err != nil || again.State().Unread == "" {
+		t.Fatal("a restart opened it again: ", err)
+	}
+	w.policy(4)
+	if w.l.State().Unread != "" || allowed() != policy.Allow {
+		t.Fatal("a readable policy doesn't open it again")
+	}
+	e, _ := Sign(w.net, KAuthority, map[string]any{"epoch": 1, "threshold": "a new form"}, w.admin)
+	w.put(e)
+	if w.l.State().Unread == "" || allowed() != policy.Deny {
+		t.Fatal("admins may have been removed, but the old ones still count")
+	}
+}

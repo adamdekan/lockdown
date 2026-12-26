@@ -58,6 +58,7 @@ type Gateway struct {
 	versions  map[string]string     // of MySQL servers, by address
 	seen      map[string]int64      // highest secret version used, survives restarts
 	lastLink  atomic.Int64
+	unread    string // as last logged, see trust.State
 	conns     connCount
 	used      map[string]bool // approvals for one exact call, already spent here
 	kick      chan struct{}
@@ -129,6 +130,13 @@ func (g *Gateway) Run(ctx context.Context) error {
 // reconcile opens and closes listeners to match policy.
 func (g *Gateway) reconcile(ctx context.Context) {
 	st := g.Ledger.State()
+	if st.Unread != g.unread {
+		if g.unread = st.Unread; g.unread != "" {
+			g.Log.Error("refusing all access until this program is updated", "why", g.unread)
+		} else {
+			g.Log.Info("the policy can be read again")
+		}
+	}
 	want := map[string]*policy.Resource{}
 	if st.Policy != nil && st.LiveNode(g.Self.ID) != nil {
 		for _, r := range st.Policy.Resources {
@@ -263,6 +271,7 @@ func (g *Gateway) fair(ln net.Listener) net.Listener {
 	return &fairListener{Listener: ln, who: g.Mesh.WhoIs, count: &g.conns}
 }
 
+var errUnread = errors.New("the policy in force needs a newer version of Lockdown than this gateway runs, access is refused until it is updated")
 var errGone = errors.New("resource does not exist")
 
 // authorize evaluates current verified state. It has no side effects.
@@ -277,6 +286,9 @@ func (g *Gateway) evaluate(a *Access, wait bool) (authz, error) {
 	}
 	if st.LiveNode(g.Self.ID) == nil {
 		return z, errors.New("this gateway is revoked or expired")
+	}
+	if st.Unread != "" {
+		return z, errUnread
 	}
 	if err := g.fresh(st); err != nil {
 		return z, err

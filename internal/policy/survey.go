@@ -15,6 +15,9 @@ import (
 // the caller's favour and once as if none did. It returns the favourable
 // verdict, and limited is true when a concrete call may do worse.
 func (e *Engine) Survey(p Principal, action string, t Target, f Facts) (v Verdict, limited bool, err error) {
+	if e.closed {
+		return e.Decide(p, action, t, f), false, nil
+	}
 	e.surveyOnce.Do(func() {
 		if e.loose, e.surveyErr = e.bound(true); e.surveyErr == nil {
 			e.tight, e.surveyErr = e.bound(false)

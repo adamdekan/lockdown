@@ -239,14 +239,18 @@ func parsed[T any](l *Ledger, e *Envelope) *T {
 
 // State is an immutable verified view of the network.
 type State struct {
-	Net         string
-	Authority   *Authority
-	AuthHash    string
-	EverAdmin   []string
-	chain       map[string]bool // hashes of the accepted authority statements
-	Policy      *policy.Doc
-	PolicyHash  string
-	Engine      *policy.Engine
+	Net        string
+	Authority  *Authority
+	AuthHash   string
+	EverAdmin  []string
+	chain      map[string]bool // hashes of the accepted authority statements
+	Policy     *policy.Doc
+	PolicyHash string
+	Engine     *policy.Engine
+	// Unread says why the newest rules that enough admins signed can't be read
+	// here, usually because this version is too old for them. Policy is then the
+	// one before. It still helps to reach the others, but it gives no access.
+	Unread      string
 	Delegations map[string]*Delegation
 	Nodes       map[string]*Node // cryptographically valid, check Live before trusting
 	Dead        map[string]string
@@ -303,6 +307,9 @@ func (l *Ledger) fold() *State {
 			break
 		}
 		n := parsed[Authority](l, it.Env)
+		if n == nil && l.quorum(it.Env, s.Authority) {
+			s.Unread = fmt.Sprintf("authority epoch %d can't be read", s.Authority.Epoch+1)
+		}
 		if n == nil || n.Prev != s.AuthHash || n.check() != nil || !l.quorum(it.Env, s.Authority) {
 			prob("authority epoch %d rejected", s.Authority.Epoch+1)
 			break
@@ -331,13 +338,20 @@ func (l *Ledger) fold() *State {
 				en, err = policy.Compile(d)
 			}
 			if err != nil {
-				prob("policy %s: %v", it.ID, err)
+				why := fmt.Sprintf("policy %s can't be read by this version of Lockdown: %v", strings.TrimLeft(it.ID, "0"), err)
+				if s.Unread == "" {
+					s.Unread = why
+				}
+				prob("%s", why)
 				continue
 			}
 			l.engines[h] = en
 		}
 		s.Policy, s.Engine, s.PolicyHash = en.Doc, en, h
 		break
+	}
+	if s.Unread != "" && s.Policy != nil {
+		s.Engine = policy.Closed(s.Policy)
 	}
 
 	for _, it := range l.sorted(KDelegation) {
@@ -738,9 +752,15 @@ func (s *State) live(n *Node) *Node {
 	return n
 }
 
-func (s *State) ByIP(a netip.Addr) *Node  { return s.live(s.byIP[a.Unmap()]) }
-func (s *State) ByWG(k string) *Node      { return s.live(s.byWG[k]) }
-func (s *State) ByName(n string) *Node    { return s.live(s.byName[strings.ToLower(n)]) }
+func (s *State) ByIP(a netip.Addr) *Node { return s.live(s.byIP[a.Unmap()]) }
+func (s *State) ByWG(k string) *Node     { return s.live(s.byWG[k]) }
+func (s *State) ByName(n string) *Node   { return s.live(s.byName[strings.ToLower(n)]) }
+
+// Auditor tells whether a node belongs to a person who may read the audit log.
+func (s *State) Auditor(n *Node) bool {
+	return n != nil && n.Kind == "human" && s.Policy != nil && s.Unread == "" && s.Policy.IsAuditor(n.User)
+}
+
 func (s *State) UsableIP4(n *Node) bool   { return s.byIP[n.IP4] == n }
 func (s *State) LiveNode(id string) *Node { return s.live(s.Nodes[id]) }
 

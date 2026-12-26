@@ -32,7 +32,7 @@ func (c *console) adminRoutes(api func(string, func(context.Context, *consoleCal
 			if a.st.Policy != nil && a.st.Policy.Epoch != q.Epoch {
 				return nil, fmt.Errorf("policy %d was published meanwhile, your draft is based on %d. Review the difference first", a.st.Policy.Epoch, q.Epoch)
 			}
-			need, err := a.applyPolicy(ctx, d)
+			need, err := a.applyPolicy(ctx, d, false)
 			return map[string]any{"epoch": d.Epoch, "need": need}, err
 		})
 	})

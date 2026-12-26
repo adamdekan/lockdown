@@ -215,7 +215,7 @@ func (s *Server) handler() (http.Handler, error) {
 // page finds the policy entry for this host, if this gateway may serve it.
 func (s *Server) page(host string) *policy.Phone {
 	st := s.Ledger.State()
-	if st.Policy == nil {
+	if st.Policy == nil || st.Unread != "" {
 		return nil
 	}
 	if p := st.Policy.Phone(strings.ToLower(host)); p != nil && s.Self.HasTag(p.Gateway) {
@@ -379,7 +379,7 @@ func (s *Server) who(r *http.Request) (*session, *policy.SecurityKey) {
 // known returns a phone key in force on this page, whose owner is still here.
 func (s *Server) known(id, host string) *policy.SecurityKey {
 	st := s.Ledger.State()
-	if st.Policy == nil {
+	if st.Policy == nil || st.Unread != "" {
 		return nil
 	}
 	k := st.Policy.PhoneKey(id)

@@ -123,7 +123,7 @@ func (g *Gateway) vaultLoop(ctx context.Context) {
 		case <-time.After(3 * time.Second):
 		}
 		st := g.Ledger.State()
-		if st.Policy == nil || st.LiveNode(g.Self.ID) == nil {
+		if st.Policy == nil || st.Unread != "" || st.LiveNode(g.Self.ID) == nil {
 			continue
 		}
 		for _, d := range st.Policy.Secrets {

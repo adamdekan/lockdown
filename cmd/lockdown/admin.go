@@ -239,7 +239,7 @@ func cmdAdmin(ctx context.Context, args []string) error {
 	threshold := f.Int("threshold", 0, "how many admins must sign")
 	offline := f.String("backup", "", "ledger file to work on without any server (breakglass)")
 	yes := f.Bool("yes", false, "do not ask")
-	force := f.Bool("force", false, "change the authority although nodes would lose their standing")
+	force := f.Bool("force", false, "change the authority although nodes would lose their standing, or replace a policy that this version can't read")
 	if err := f.parse(args[1:]); err != nil {
 		return err
 	}
@@ -304,7 +304,7 @@ func cmdAdmin(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		need, err := a.applyPolicy(ctx, d)
+		need, err := a.applyPolicy(ctx, d, *force)
 		if err != nil {
 			return err
 		}
@@ -411,10 +411,15 @@ func cmdAdmin(ctx context.Context, args []string) error {
 
 // applyPolicy signs d as the next epoch and returns how many more admins must
 // sign before it is in force.
-func (a *adminCtx) applyPolicy(ctx context.Context, d *policy.Doc) (int, error) {
+func (a *adminCtx) applyPolicy(ctx context.Context, d *policy.Doc, force bool) (int, error) {
+	if a.st.Unread != "" && !force {
+		return 0, fmt.Errorf("%s. Update this program first, or what the newer policy restricts would be lost", a.st.Unread)
+	}
 	d.Epoch = 1
 	for _, it := range a.led.All(trust.KPolicy) {
-		if p, err := policy.ParseJSON(it.Env.Payload); err == nil && p.Epoch >= d.Epoch && it.Env.CountSigners(a.st.Net, a.st.EverAdmin) > 0 {
+		if p, err := trust.Decode[struct {
+			Epoch int64 `json:"epoch"`
+		}](it.Env); err == nil && p.Epoch >= d.Epoch && it.Env.CountSigners(a.st.Net, a.st.EverAdmin) > 0 {
 			d.Epoch = p.Epoch + 1
 		}
 	}

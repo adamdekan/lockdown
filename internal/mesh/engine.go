@@ -240,7 +240,8 @@ func (e *Engine) publish() {
 	kem := e.kem.public()
 	e.mu.Lock()
 	home := e.home
-	sig := fmt.Sprint(eps, home, kem[:16])
+	behind := e.ledger.State().Unread != ""
+	sig := fmt.Sprint(eps, home, kem[:16], behind)
 	due := sig != e.lastPres && time.Since(e.lastPub) > 300*time.Millisecond
 	if due {
 		e.lastPres, e.lastPub = sig, time.Now()
@@ -250,7 +251,7 @@ func (e *Engine) publish() {
 		return
 	}
 	env, err := trust.Sign(e.net, trust.KPresence, &trust.Presence{Node: e.cfg.Self.ID, Endpoints: eps, Relay: home,
-		Disco: base64.RawURLEncoding.EncodeToString(e.bind.DiscoPub[:]), KEM: kem, OS: runtime.GOOS, Version: Version, At: time.Now()}, e.cfg.SignKey)
+		Disco: base64.RawURLEncoding.EncodeToString(e.bind.DiscoPub[:]), KEM: kem, OS: runtime.GOOS, Version: Version, Behind: behind, At: time.Now()}, e.cfg.SignKey)
 	if err != nil {
 		return
 	}
@@ -313,6 +314,13 @@ func (e *Engine) pick(key string, cands []*trust.Node) *trust.Node {
 		delete(e.active, key)
 		return nil
 	}
+	// One that can't read the policy refuses everything. It is only used while
+	// no other one answers, so that people learn the reason.
+	st := e.ledger.State()
+	ready := slices.DeleteFunc(slices.Clone(cands), func(n *trust.Node) bool { p := st.Presence[n.ID]; return p != nil && p.Behind })
+	if slices.ContainsFunc(ready, func(n *trust.Node) bool { return e.peers[n.ID] != nil && e.peers[n.ID].Alive() }) {
+		cands = ready
+	}
 	var cur, alive *trust.Node
 	for _, n := range cands {
 		p := e.peers[n.ID]
@@ -348,8 +356,8 @@ func (e *Engine) apply() {
 	now := time.Now()
 	self := st.Nodes[e.cfg.Self.ID]
 	e.mu.Lock()
-	if st.PolicyHash+fmt.Sprint(len(st.Dead), len(st.Nodes)) != e.policy {
-		e.policy = st.PolicyHash + fmt.Sprint(len(st.Dead), len(st.Nodes))
+	if now := st.PolicyHash + fmt.Sprint(len(st.Dead), len(st.Nodes), st.Unread); now != e.policy {
+		e.policy = now
 		e.filter.Invalidate()
 	}
 	e.mu.Unlock()

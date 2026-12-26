@@ -58,7 +58,7 @@ func (g *Gateway) listSessions(w http.ResponseWriter, r *http.Request) {
 	if n == nil {
 		return
 	}
-	auditor := n.Kind == "human" && st.Policy.IsAuditor(n.User)
+	auditor := st.Auditor(n)
 	g.mu.Lock()
 	all := make([]*Session, 0, len(g.sessions))
 	for _, s := range g.sessions {
