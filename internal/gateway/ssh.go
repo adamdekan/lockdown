@@ -176,7 +176,8 @@ func (g *Gateway) sshSession(ctx context.Context, n *trust.Node, name, login str
 				}
 				a.Action, sub, a.Summary = "ssh:sftp", v.S, "file transfer as "+login
 			} else {
-				a.Action, a.Summary = "ssh:exec", login+"$ "+v.S
+				a.Action = "ssh:exec"
+				a.describe(login + "$ " + v.S)
 				a.Facts.Command, a.Facts.Simple = v.S, simpleRE.MatchString(v.S)
 				a.Op = policy.Digest("ssh:exec", login, v.S)
 			}

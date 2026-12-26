@@ -32,12 +32,12 @@ func (r *redactor) str(s string) string {
 	return s
 }
 
-func (r *redactor) wrap(src io.ReadCloser) io.ReadCloser {
+func (r *redactor) wrap(src io.ReadCloser, trailer http.Header) io.ReadCloser {
 	m := 0
 	for _, v := range r.values {
 		m = max(m, len(v))
 	}
-	return &redactReader{r: r, src: src, keep: m - 1}
+	return &redactReader{r: r, src: src, keep: m - 1, trailer: trailer}
 }
 
 type redactReader struct {
@@ -47,6 +47,8 @@ type redactReader struct {
 	buf  []byte // not yet released, may end in part of a credential
 	out  []byte
 	err  error
+
+	trailer http.Header // filled in when src ends
 }
 
 func (d *redactReader) Close() error { return d.src.Close() }
@@ -76,6 +78,13 @@ func (d *redactReader) Read(p []byte) (int, error) {
 			if c := bytes.Count(d.buf, []byte(v)); c > 0 {
 				d.r.hits += c
 				d.buf = bytes.ReplaceAll(d.buf, []byte(v), []byte(mask))
+			}
+		}
+		if err != nil {
+			for _, vs := range d.trailer {
+				for i := range vs {
+					vs[i] = d.r.str(vs[i])
+				}
 			}
 		}
 		k := 0

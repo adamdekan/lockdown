@@ -233,9 +233,11 @@ func (g *Gateway) myUser(ctx context.Context, res *policy.Resource, profile stri
 }
 
 // drop ends what the account still runs and removes it. An account that can't
-// be removed, for example because it owns a view, is locked.
+// be removed, for example because it owns a view, stays locked and without rights.
 func (a *myAdmin) drop(ctx context.Context, user, host string) error {
 	acc := myQuote(user) + "@" + myQuote(host)
+	// Locked first: the person may have set a password of their own.
+	a.exec(ctx, "ALTER USER "+acc+" ACCOUNT LOCK")
 	rows, err := a.QueryContext(ctx, "SELECT id FROM information_schema.processlist WHERE user = ?", user)
 	if err == nil {
 		var ids []int64
@@ -251,7 +253,8 @@ func (a *myAdmin) drop(ctx context.Context, user, host string) error {
 		}
 	}
 	if err = a.exec(ctx, "DROP USER "+acc); err != nil {
-		if e := a.exec(ctx, "ALTER USER "+acc+" ACCOUNT LOCK"); e != nil {
+		// What it leaves behind runs with its rights, so it keeps none.
+		if e := a.exec(ctx, "REVOKE ALL PRIVILEGES, GRANT OPTION FROM "+acc); e != nil {
 			return errors.Join(err, e)
 		}
 	}
@@ -832,6 +835,9 @@ func (r *myRelay) run() error {
 		case 23: // execute
 			if len(b) >= 5 {
 				text = "execute: " + r.prepared[binary.LittleEndian.Uint32(b[1:])]
+				if len(b) > 10 {
+					text += "\n-- values: " + recordValues([][]byte{b[10:]})
+				}
 			}
 		case 12: // process kill
 			if len(b) == 5 && r.kill(fmt.Sprint(binary.LittleEndian.Uint32(b[1:])), true) {
@@ -1024,7 +1030,7 @@ func (r *myRelay) answer(cmd byte, text string) error {
 		if len(b) < 9 {
 			return errors.New("unexpected answer")
 		}
-		r.prepared[binary.LittleEndian.Uint32(b[1:])] = text
+		r.prepared[binary.LittleEndian.Uint32(b[1:])] = text[:min(len(text), 4<<10)]
 		for _, n := range []uint16{binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[5:])} {
 			if n > 0 {
 				if _, _, err := r.skip(); err != nil {

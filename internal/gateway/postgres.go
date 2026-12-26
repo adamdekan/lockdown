@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -107,6 +108,12 @@ func ident(s string) string { return pgx.Identifier{s}.Sanitize() }
 
 const rolePrefix = "ld_"
 
+// pgSessionRole matches names that this program made. Others are left alone.
+var pgSessionRole = regexp.MustCompile(`^ld_[a-z2-7]{16}$`)
+
+// maxMessage bounds one protocol message in either direction.
+const maxMessage = 64 << 20
+
 // pgRole creates a login role that exists for one session only.
 func (g *Gateway) pgRole(ctx context.Context, res *policy.Resource, profile string, until time.Time) (user, pass string, err error) {
 	c, _, err := g.pgAdmin(ctx, res)
@@ -132,15 +139,78 @@ func (g *Gateway) pgRole(ctx context.Context, res *policy.Resource, profile stri
 	return user, pass, nil
 }
 
-func pgDrop(ctx context.Context, c *pgconn.PgConn, admin, user string) error {
-	u := ident(user)
-	for _, q := range []string{
-		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '" + user + "'",
-		"REASSIGN OWNED BY " + u + " TO " + ident(admin),
-		"DROP OWNED BY " + u,
-		"DROP ROLE " + u,
-	} {
-		if _, err := c.Exec(ctx, q).ReadAll(); err != nil {
+// pgOwner takes over what a session leaves behind. It can't log in and has no
+// rights: a function or view runs with the rights of its owner, so an object
+// that somebody plants must never end up with the gateway's own account.
+const pgOwner = "lockdown_objects"
+
+// pgDrop locks a session role at once, ends what it still runs, hands its
+// objects over and removes it.
+func pgDrop(ctx context.Context, c *pgconn.PgConn, user string) error {
+	if !pgSessionRole.MatchString(user) {
+		return fmt.Errorf("%q is not a session role", user)
+	}
+	u, owner := ident(user), ident(pgOwner)
+	run := func(q string) ([][][]byte, error) {
+		r, err := c.Exec(ctx, q).ReadAll()
+		if err != nil || len(r) == 0 {
+			return nil, err
+		}
+		return r[0].Rows, nil
+	}
+	// Whoever knows the search path can't make this connection run their code.
+	// The person may have set a password of their own during the session.
+	for _, q := range []string{"SET search_path = pg_catalog", "ALTER ROLE " + u + " NOLOGIN PASSWORD NULL",
+		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '" + user + "'"} {
+		if _, err := run(q); err != nil {
+			return err
+		}
+	}
+	owns, err := run("SELECT 1 FROM pg_shdepend WHERE refobjid = '" + user + "'::regrole AND deptype = 'o' LIMIT 1")
+	if err != nil {
+		return err
+	}
+	if len(owns) > 0 {
+		if r, err := run("SELECT rolcanlogin OR rolsuper OR rolcreaterole OR rolbypassrls FROM pg_roles WHERE rolname = '" + pgOwner + "'"); err != nil {
+			return err
+		} else if len(r) == 0 {
+			if _, err := run("CREATE ROLE " + owner + " NOLOGIN"); err != nil {
+				return err
+			}
+		} else if string(r[0][0]) != "f" {
+			return errors.New("the role " + pgOwner + " must not have any rights")
+		}
+		if _, err := run("GRANT " + owner + " TO CURRENT_USER"); err != nil {
+			return err
+		}
+		// A view keeps working for those who may read the tables below it.
+		// Servers before version 15 don't know this, the view fails there.
+		views, err := run("SELECT oid::regclass::text FROM pg_class WHERE relkind = 'v' AND relowner = '" + user + "'::regrole")
+		if err != nil {
+			return err
+		}
+		for _, v := range views {
+			run("ALTER VIEW " + string(v[0]) + " SET (security_invoker = true)")
+		}
+		// Unless the gateway's account is a superuser, the new owner of a function
+		// must be allowed to create in its schema.
+		schemas, err := run("SELECT DISTINCT pronamespace::regnamespace::text FROM pg_proc WHERE proowner = '" + user + "'::regrole")
+		if err != nil {
+			return err
+		}
+		for _, x := range schemas {
+			run("GRANT CREATE ON SCHEMA " + string(x[0]) + " TO " + owner)
+		}
+		_, err = run("REASSIGN OWNED BY " + u + " TO " + owner)
+		for _, x := range schemas {
+			run("REVOKE CREATE ON SCHEMA " + string(x[0]) + " FROM " + owner)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	for _, q := range []string{"DROP OWNED BY " + u, "DROP ROLE " + u} {
+		if _, err := run(q); err != nil {
 			return err
 		}
 	}
@@ -150,11 +220,11 @@ func pgDrop(ctx context.Context, c *pgconn.PgConn, admin, user string) error {
 func (g *Gateway) pgDropRole(res *policy.Resource, user string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	c, admin, err := g.pgAdmin(ctx, res)
+	c, _, err := g.pgAdmin(ctx, res)
 	if err == nil {
 		defer c.Close(ctx)
 		for range 5 { // a backend may need a moment to exit
-			if err = pgDrop(ctx, c, admin, user); err == nil {
+			if err = pgDrop(ctx, c, user); err == nil {
 				return
 			}
 			time.Sleep(200 * time.Millisecond)
@@ -166,13 +236,14 @@ func (g *Gateway) pgDropRole(res *policy.Resource, user string) {
 // pgSweep removes roles a crashed gateway could not drop. They are already
 // useless: expired, and nobody knows the password.
 func (g *Gateway) pgSweep(ctx context.Context, c *pgconn.PgConn) {
-	r, err := c.Exec(ctx, "SELECT rolname, current_user FROM pg_roles WHERE rolname LIKE 'ld\\_%' AND rolvaliduntil < now()").ReadAll()
+	r, err := c.Exec(ctx, "SELECT rolname FROM pg_catalog.pg_roles WHERE rolname LIKE 'ld\\_%' AND rolvaliduntil < now()").ReadAll()
 	if err != nil || len(r) == 0 {
 		return
 	}
 	for _, row := range r[0].Rows {
-		pgDrop(ctx, c, string(row[1]), string(row[0]))
+		pgDrop(ctx, c, string(row[0]))
 	}
+	c.Exec(ctx, "RESET search_path").ReadAll() // the grants of a profile may rely on it
 }
 
 func pgFatal(b *pgproto3.Backend, code, msg string) {
@@ -182,6 +253,7 @@ func pgFatal(b *pgproto3.Backend, code, msg string) {
 
 func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, name string) {
 	be := pgproto3.NewBackend(c, c)
+	be.SetMaxBodyLen(maxMessage)
 	c.SetDeadline(time.Now().Add(20 * time.Second))
 	var start *pgproto3.StartupMessage
 	for start == nil {
@@ -256,6 +328,7 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 	}
 	defer hj.Conn.Close()
 	fe := hj.Frontend
+	fe.SetMaxBodyLen(maxMessage)
 
 	var kb [8]byte
 	rand.Read(kb[:])
@@ -289,18 +362,26 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 				if err != nil {
 					return err
 				}
-				sql := ""
+				runs := false
 				switch m := m.(type) {
 				case *pgproto3.Query:
-					sql = m.String
+					s.Rec.Add("q", m.String)
+					runs = true
 				case *pgproto3.Parse:
-					sql = m.Query
+					s.Rec.Add("q", m.Query)
+				case *pgproto3.Bind:
+					if len(m.Parameters) > 0 {
+						s.Rec.Add("q", "-- values: "+recordValues(m.Parameters))
+					}
+				case *pgproto3.Execute:
+					runs = true
+				case *pgproto3.FunctionCall:
+					return errors.New("the function call protocol is off limits, it would leave no trace")
 				case *pgproto3.Terminate:
 					return nil
 				}
-				if sql != "" {
+				if runs {
 					stmts.Add(1)
-					s.Rec.Add("q", sql)
 					if !g.rateOK(res, n) {
 						return errors.New("rate limit reached")
 					}
@@ -343,7 +424,7 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 	why := "closed"
 	if s.Ctx.Err() != nil {
 		why = s.Reason()
-	} else if err != nil && (strings.Contains(err.Error(), "limit")) {
+	} else if err != nil && strings.Contains(err.Error(), "limit") {
 		why = err.Error()
 	}
 	if why != "closed" {
@@ -358,6 +439,30 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 	s.Note("rows", fmt.Sprint(rows.Load()))
 	s.Note("statements", fmt.Sprint(stmts.Load()))
 	s.End(why)
+}
+
+// recordValues writes the values of a statement for the recording.
+func recordValues(vs [][]byte) string {
+	const each, all = 1 << 10, 16 << 10
+	var b strings.Builder
+	for i, v := range vs {
+		if b.Len() > all {
+			fmt.Fprintf(&b, ", and %d more", len(vs)-i)
+			break
+		}
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		switch {
+		case v == nil:
+			b.WriteString("NULL")
+		case len(v) > each:
+			fmt.Fprintf(&b, "%q and %d more bytes", v[:each], len(v)-each)
+		default:
+			fmt.Fprintf(&b, "%q", v)
+		}
+	}
+	return b.String()
 }
 
 func keyOf(b []byte) uint32 {

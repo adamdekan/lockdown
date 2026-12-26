@@ -77,7 +77,7 @@ func TestRedact(t *testing.T) {
 	want := strings.ReplaceAll(in, secret, mask)
 	for name, r := range map[string]io.Reader{"whole": strings.NewReader(in), "bytewise": iotest.OneByteReader(strings.NewReader(in)), "halves": iotest.HalfReader(strings.NewReader(in))} {
 		d := &redactor{values: secretValues(map[string]string{"token": secret})}
-		b, err := io.ReadAll(d.wrap(io.NopCloser(r)))
+		b, err := io.ReadAll(d.wrap(io.NopCloser(r), nil))
 		if err != nil || string(b) != want {
 			t.Errorf("%s: %q %v", name, b, err)
 		}

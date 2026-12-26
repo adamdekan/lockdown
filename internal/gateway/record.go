@@ -47,7 +47,11 @@ type chunkHead struct {
 	N       int    `json:"n"`
 }
 
-const maxUnflushed = 256 << 10
+const (
+	maxUnflushed = 256 << 10
+	// maxRecording ends a session that floods its recording.
+	maxRecording = 4 << 30
+)
 
 func (g *Gateway) newRecorder(id string, header any, fail func(error)) (*Recorder, error) {
 	st := g.Ledger.State()
@@ -114,6 +118,9 @@ func (r *Recorder) flush() error {
 	r.sum = s[:]
 	r.n++
 	r.buf.Reset()
+	if r.bytes += int64(len(ct)); r.bytes > maxRecording {
+		return errors.New("the recording has reached its size limit")
+	}
 	select {
 	case r.kick <- struct{}{}:
 	default:

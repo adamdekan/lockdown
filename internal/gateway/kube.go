@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adamdekan/lockdown/internal/mesh"
 	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/adamdekan/lockdown/internal/trust"
@@ -147,6 +149,30 @@ func (k kubeCall) String() string {
 	return s
 }
 
+// kubeText says what a call does, with everything that can change it.
+func kubeText(k kubeCall, q url.Values, body []byte) string {
+	s := []string{k.String()}
+	if strings.HasSuffix(k.kind, "/exec") {
+		var c []string
+		for _, x := range q["command"] {
+			if x == "" || strings.ContainsAny(x, " \t\n'\"\\$`;&|<>*?()") {
+				x = "'" + strings.ReplaceAll(x, "'", `'\''`) + "'"
+			}
+			c = append(c, x)
+		}
+		s = append(s, strings.Join(c, " "))
+	}
+	for _, n := range slices.Sorted(maps.Keys(q)) {
+		if n != "command" && n != "fieldManager" && n != "fieldValidation" {
+			s = append(s, n+": "+strings.Join(q[n], ", "))
+		}
+	}
+	if len(body) > 0 {
+		s = append(s, string(body))
+	}
+	return strings.Join(s, "\n")
+}
+
 // kubeRefuse answers in the form that kubectl prints.
 func kubeRefuse(w http.ResponseWriter, code int, msg string) {
 	reason := map[int]string{403: "Forbidden", 400: "BadRequest", 413: "RequestEntityTooLarge"}[code]
@@ -181,6 +207,10 @@ func (g *Gateway) kubeHandler(name string) http.Handler {
 		st := g.Ledger.State()
 		if n == nil || st.Policy == nil || st.Policy.Resource(name) == nil {
 			kubeRefuse(w, 403, "unknown caller or resource")
+			return
+		}
+		if err := fromPage(r, names(mesh.Domain(st), name), st.Policy.Resource(name).VIP4, st.Policy.Resource(name).VIP6); err != nil {
+			kubeRefuse(w, 403, err.Error())
 			return
 		}
 		if !cleanPath(r.URL) {
@@ -224,12 +254,8 @@ func (g *Gateway) kubeHandler(name string) http.Handler {
 		}
 		up := strings.ToLower(r.Header.Get("Upgrade"))
 		stream := k.action == "k8s:exec" || strings.HasSuffix(k.kind, "/portforward")
-		if stream && strings.HasSuffix(k.kind, "/exec") {
-			a.Summary += "\n" + strings.Join(r.URL.Query()["command"], " ")
-		} else if len(body) > 0 {
-			a.Summary += "\n" + string(body[:min(len(body), 4096)])
-		}
 		a.Op = policy.Digest(r.Method, r.URL.RequestURI(), string(body))
+		a.describe(kubeText(k, r.URL.Query(), body))
 		if stream && up != "websocket" {
 			// kubectl tries this older protocol after a refusal, so the answer
 			// has to carry the reason again.

@@ -11,9 +11,11 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/adamdekan/lockdown/internal/mesh"
 	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/policy"
 )
@@ -56,6 +58,10 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 			return
 		}
 		res := st.Policy.Resource(name)
+		if err := fromPage(r, names(mesh.Domain(st), name), res.VIP4, res.VIP6); err != nil {
+			refuse(w, http.StatusForbidden, "denied", err.Error(), "")
+			return
+		}
 		if !cleanPath(r.URL) || r.Method == http.MethodConnect || r.Method == http.MethodTrace || r.Header.Get("Upgrade") != "" {
 			refuse(w, http.StatusBadRequest, "bad_request", "ambiguous path, unsupported method or protocol upgrade", "")
 			return
@@ -67,7 +73,10 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 		}
 		a := &Access{Node: n, Resource: name, Facts: policy.Facts{Method: r.Method, Path: r.URL.Path}}
 		if res.Type == "mcp" {
-			if body, err = mcpAccess(a, r, body); err != nil {
+			if err = mcpEndpoint(res.Upstream, r); err == nil {
+				body, err = mcpAccess(a, r, body)
+			}
+			if err != nil {
 				refuse(w, http.StatusBadRequest, "bad_request", err.Error(), "")
 				return
 			}
@@ -76,11 +85,16 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 			if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 				a.Action = "http:read"
 			}
-			a.Op = policy.Digest(r.Method, r.URL.RequestURI(), string(body))
-			a.Summary = r.Method + " " + r.URL.RequestURI()
-			if len(body) > 0 {
-				a.Summary += "\n" + string(body[:min(len(body), 4096)])
+			inject := ""
+			if res.Inject != nil {
+				inject = res.Inject.Header
 			}
+			head := strings.Join(append([]string{r.Method + " " + r.URL.RequestURI()}, callHeaders(r.Header, inject)...), "\n")
+			a.Op = policy.Digest(head, string(body))
+			if len(body) > 0 {
+				head += "\n\n" + string(body)
+			}
+			a.describe(head)
 		}
 		z, err := g.admit(r.Context(), "http.request", a)
 		if err != nil {
@@ -144,15 +158,14 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 		Transport:     g.transport(res.Name+policy.Digest(res.TLS.CA, res.TLS.ServerName, target.Host), &http.Transport{DialContext: netx.Dial, TLSClientConfig: tc, DisableCompression: true, IdleConnTimeout: time.Minute}),
 		FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) {
+			if res.Type == "mcp" && target.Path != "" {
+				p.Out.URL.Path, p.Out.URL.RawPath = "", "" // the policy names the whole address
+			}
 			p.SetURL(target)
 			p.Out.Host = target.Host
 			p.Out.Header.Set("Accept-Encoding", "identity") // compressed output could not be inspected
 			p.Out.Header.Del("Range")
-			for k := range p.Out.Header {
-				if strings.HasPrefix(k, "Lockdown-") {
-					p.Out.Header.Del(k)
-				}
-			}
+			dropHeaders(p.Out.Header)
 			p.Out.Header.Set("Lockdown-Principal", g.Ledger.State().Principal(a.Node).String())
 			if res.Inject != nil {
 				v := res.Inject.Format
@@ -181,7 +194,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 			if len(values) > 0 {
 				q.Header.Del("Content-Length")
 				q.ContentLength = -1
-				q.Body = red.wrap(q.Body)
+				q.Body = red.wrap(q.Body, q.Trailer)
 			}
 			return nil
 		},
@@ -198,7 +211,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 				panic(e)
 			}
 		}()
-		p.ServeHTTP(w, out)
+		p.ServeHTTP(finalOnly{w}, out)
 	}()
 	if a.Action == kubeDiscovery {
 		return
@@ -209,6 +222,42 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 		ev.Detail["credential_redacted"] = fmt.Sprint(red.hits)
 	}
 	g.Audit.Write(ev)
+}
+
+// finalOnly drops interim answers (1xx). Their headers can't be checked for the
+// credential.
+type finalOnly struct{ http.ResponseWriter }
+
+func (w finalOnly) WriteHeader(code int) {
+	if code >= 200 {
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (w finalOnly) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// mcpEndpoint keeps callers on the address of the MCP server. Other paths of
+// the same host would get the credential without any rule that names them.
+func mcpEndpoint(upstream string, r *http.Request) error {
+	switch r.Method {
+	case http.MethodPost, http.MethodGet, http.MethodDelete, http.MethodOptions:
+	default:
+		return errors.New("MCP uses POST, GET and DELETE only")
+	}
+	u, err := url.Parse(upstream)
+	if err != nil {
+		return errors.New("bad upstream")
+	}
+	ok := []string{"/", "/mcp", "/mcp/"}
+	if p := strings.TrimSuffix(u.Path, "/"); p != "" {
+		ok = append(ok, p, p+"/")
+	} else {
+		ok = append(ok, "/sse", "/message", "/messages", "/messages/") // the older transport
+	}
+	if !slices.Contains(ok, r.URL.Path) {
+		return errors.New("not the address of the MCP server")
+	}
+	return nil
 }
 
 // transport keeps one connection pool per upstream definition.
@@ -269,7 +318,7 @@ func mcpAccess(a *Access, r *http.Request, body []byte) ([]byte, error) {
 		args, _ := json.Marshal(params["arguments"])
 		a.Action, a.Facts.Tool = "mcp:call", name
 		a.Op = policy.Digest("mcp", name, string(args))
-		a.Summary = "tool " + name + " " + string(args[:min(len(args), 4096)])
+		a.describe("tool " + name + " " + string(args))
 	case "resources/read", "prompts/get", "resources/subscribe", "completion/complete":
 		a.Action = "mcp:read"
 		a.Summary = "MCP " + method

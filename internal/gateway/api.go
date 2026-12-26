@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -44,14 +45,25 @@ func (g *Gateway) serveAPI(ctx context.Context) error {
 		seq, hash := g.Audit.Head()
 		json.NewEncoder(w).Encode(map[string]any{"seq": seq, "hash": hash})
 	})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		err := fromPage(r, names(mesh.Domain(g.Ledger.State()), g.Self.Name), g.Self.IP4, g.Self.IP6)
+		if err == nil && r.Header.Get("Origin") != "" {
+			err = errors.New("web pages have no business here")
+		}
+		if err != nil {
+			refuse(w, 403, "denied", err.Error(), "")
+			return
+		}
+		m.ServeHTTP(w, r)
+	})
 	for _, a := range mesh.Usable(g.Stack, g.Self.IP6, g.Self.IP4) {
 		ln, err := g.Stack.ListenTCP(netip.AddrPortFrom(a, mesh.GatewayPort))
 		if err != nil {
 			return err
 		}
-		s := &http.Server{Handler: m, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
+		s := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 64 << 10}
 		context.AfterFunc(ctx, func() { s.Close() })
-		go s.Serve(ln)
+		go s.Serve(g.fair(ln))
 	}
 	return nil
 }
@@ -71,7 +83,7 @@ func (g *Gateway) vaultCall(action string, f func(context.Context, *trust.Node, 
 		d := st.Policy.Secret(q.Name)
 		a := &Access{Node: n, Resource: q.Name, Action: action}
 		v := policy.Verdict{Outcome: policy.Deny}
-		if d != nil && g.Self.HasTag(d.Gateway) && st.LiveNode(n.ID) != nil && st.LiveNode(g.Self.ID) != nil {
+		if d != nil && g.Self.HasTag(d.Gateway) && st.LiveNode(n.ID) != nil && st.LiveNode(g.Self.ID) != nil && g.fresh(st) == nil {
 			v = st.Engine.Decide(st.Principal(n), action, policy.Target{Type: "Secret", Name: d.Name, Kind: d.Kind, Tags: d.Tags},
 				policy.Facts{SSO: g.ssoFresh(st, n, time.Now(), true)})
 			if n.Kind == "agent" && action == "reveal" {

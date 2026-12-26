@@ -58,6 +58,8 @@ type Gateway struct {
 	versions  map[string]string     // of MySQL servers, by address
 	seen      map[string]int64      // highest secret version used, survives restarts
 	lastLink  atomic.Int64
+	conns     connCount
+	used      map[string]bool // approvals for one exact call, already spent here
 	kick      chan struct{}
 	recq      chan struct{}
 }
@@ -82,7 +84,8 @@ func (g *Gateway) Kick() {
 func (g *Gateway) Init() error {
 	g.sessions, g.listeners = map[string]*Session{}, map[string]*listener{}
 	g.limits, g.sso, g.cancels = map[string]*rate.Limiter{}, map[string]ssoResult{}, map[uint64]func(){}
-	g.streams = map[string]streamFail{}
+	g.streams, g.used = map[string]streamFail{}, map[string]bool{}
+	g.conns.n = map[string]int{}
 	g.kills, g.versions = map[string]myKill{}, map[string]string{}
 	g.kick, g.recq = make(chan struct{}, 1), make(chan struct{}, 1)
 	g.seen = map[string]int64{}
@@ -174,7 +177,7 @@ func (g *Gateway) reconcile(ctx context.Context) {
 		}
 		g.listeners[name] = l
 		for _, ln := range l.lns {
-			go g.serve(lctx, name, r.Type, ln)
+			go g.serve(lctx, name, r.Type, g.fair(ln))
 		}
 		g.Log.Info("serving", "resource", name, "type", r.Type, "vip", r.VIP6)
 	}
@@ -236,6 +239,7 @@ type Access struct {
 	Action   string
 	Op       string // digest of the exact operation, for per request approval
 	Summary  string // shown to approvers, sealed
+	cut      bool   // Summary leaves something out, see describe
 	Facts    policy.Facts
 }
 
@@ -244,6 +248,19 @@ type authz struct {
 	v     policy.Verdict
 	grant *trust.Grant
 	task  *trust.Task
+}
+
+// fresh fails when what this gateway knows may be too old, so that a
+// revocation could have been missed.
+func (g *Gateway) fresh(st *trust.State) error {
+	if time.Since(time.Unix(g.lastLink.Load(), 0)) > st.Policy.OfflineMax.D() {
+		return errors.New("no contact with a control server for too long, refusing on stale state")
+	}
+	return nil
+}
+
+func (g *Gateway) fair(ln net.Listener) net.Listener {
+	return &fairListener{Listener: ln, who: g.Mesh.WhoIs, count: &g.conns}
 }
 
 var errGone = errors.New("resource does not exist")
@@ -261,8 +278,8 @@ func (g *Gateway) evaluate(a *Access, wait bool) (authz, error) {
 	if st.LiveNode(g.Self.ID) == nil {
 		return z, errors.New("this gateway is revoked or expired")
 	}
-	if d := now.Sub(time.Unix(g.lastLink.Load(), 0)); d > st.Policy.OfflineMax.D() {
-		return z, errors.New("no contact with a control server for too long, refusing on stale state")
+	if err := g.fresh(st); err != nil {
+		return z, err
 	}
 	if err := st.Live(st.Nodes[a.Node.ID], now); err != nil {
 		return z, fmt.Errorf("identity is no longer valid: %w", err)
@@ -349,7 +366,21 @@ func (g *Gateway) admit(ctx context.Context, typ string, a *Access) (authz, erro
 		return z, &DeniedError{policy.Deny, "", "rate limit reached for this resource"}
 	}
 	if z.v.Outcome == policy.Allow && z.grant != nil && z.res.Approval.PerRequest {
-		ok, err := g.Ctl.Claim(ctx, "op/"+z.grant.Request, 0)
+		// The server keeps the record for all gateways. This gateway also
+		// remembers on its own, in case that server lies.
+		g.mu.Lock()
+		used := g.used[z.grant.Request]
+		g.used[z.grant.Request] = true
+		g.mu.Unlock()
+		ok, err := false, error(nil)
+		if !used {
+			ok, err = g.Ctl.Claim(ctx, "op/"+z.grant.Request, 0)
+			if err != nil {
+				g.mu.Lock()
+				delete(g.used, z.grant.Request)
+				g.mu.Unlock()
+			}
+		}
 		if err != nil || !ok {
 			// Used up, or use cannot be recorded. Ask again.
 			z.v.Outcome, z.v.Needs = policy.NeedsApproval, []string{"approval"}
@@ -397,6 +428,9 @@ func (g *Gateway) fileRequest(ctx context.Context, a *Access, res *policy.Resour
 	op := ""
 	if res.Approval.PerRequest {
 		op = a.Op
+		if a.cut {
+			return "", fmt.Errorf("it is too long to be shown to an approver in full (limit %d KB)", maxShown>>10)
+		}
 	}
 	for id, r := range st.Requests {
 		if r.Node == a.Node.ID && r.Resource == a.Resource && r.Action == a.Action && r.Op == op &&
@@ -476,6 +510,9 @@ func (g *Gateway) open(ctx context.Context, a *Access, header any) (*Session, *a
 	ev.Session = id
 	if err := g.Audit.Write(ev); err != nil {
 		s.cancel()
+		if s.Rec != nil {
+			s.Rec.Close()
+		}
 		return nil, nil, &DeniedError{policy.Deny, "", "the audit log is unavailable, access refused"}
 	}
 	g.mu.Lock()

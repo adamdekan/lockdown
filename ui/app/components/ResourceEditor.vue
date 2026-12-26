@@ -9,7 +9,7 @@ const blank = (): Resource => ({ name: '', type: 'ssh', gateway: Object.keys(net
 const f = ref<Resource>(blank()), key = ref(''), newSecret = ref(''), error = ref('')
 const profiles = ref<{ name: string, grants: string }[]>([])
 const auth = ref<'none' | 'bearer' | 'basic' | 'header'>('bearer')
-const firstProfile = (t: string) => ({ name: 'read', grants: t === 'mysql' ? 'GRANT SELECT ON shop.* TO {{role}}' : 'GRANT pg_read_all_data TO {{role}}' })
+const firstProfile = (t: string) => ({ name: 'read', grants: t === 'mysql' ? 'GRANT SELECT ON shop.* TO {{role}}' : 'GRANT SELECT ON ALL TABLES IN SCHEMA public TO {{role}}' })
 const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x))
 watch(open, (v) => {
   if (!v) return
