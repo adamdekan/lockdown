@@ -250,6 +250,13 @@ func cmdAdmin(ctx context.Context, args []string) error {
 		}
 		return err
 	}
+	if sub == "kube-setup" && f.arg(0) != "" {
+		d, err := loadPolicy(f.arg(0))
+		if err == nil {
+			fmt.Print(gateway.KubeSetup(d))
+		}
+		return err
+	}
 	if sub == "new" { // key for an additional admin, no network needed
 		pw, err := passphrase(*pass, "Admin passphrase (12 characters or more)", true)
 		if err != nil {
@@ -273,6 +280,11 @@ func cmdAdmin(ctx context.Context, args []string) error {
 	}
 	st := a.st
 	switch sub {
+	case "kube-setup":
+		if st.Policy == nil {
+			return errors.New("no policy yet")
+		}
+		fmt.Print(gateway.KubeSetup(st.Policy))
 	case "policy":
 		if f.arg(0) == "show" {
 			if st.Policy == nil {

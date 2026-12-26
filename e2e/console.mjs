@@ -18,7 +18,7 @@ let failed = 0;
 const say = (ok, name, seen = "") => { failed += !ok; console.log(`${ok ? "pass" : "FAIL"}  ${name}${seen ? "\t" + String(seen).replace(/\s+/g, " ").slice(0, 160) : ""}`); };
 const only = process.env.ONLY;
 async function check(name, f) {
-  if (only && !name.includes(only)) return;
+  if (only && !new RegExp(only).test(name)) return;
   try { const r = await f(); say(r !== false, name, typeof r === "string" ? r : ""); } catch (e) {
     say(false, name, e.message);
     for (const p of [bob, alice]) await p.screenshot({ path: `${shots}/fail-${failed}-${p === bob ? "bob" : "alice"}.png` }).catch(() => {});
@@ -121,6 +121,35 @@ await check("query results are shown as a table and can be saved", async () => {
   const t = readFileSync(await d.path(), "utf8");
   must(t.includes('"3","item 3"'), t);
   await alice.screenshot({ path: `${shots}/sql.png` });
+});
+await check("a cluster is opened by name: pods, logs and a shell", async () => {
+  await alice.go("/access", "My access");
+  await alice.locator("article", { hasText: "Kubernetes" }).getByRole("link", { name: "Open cluster" }).click();
+  await alice.getByRole("combobox", { name: "Namespace" }).fill("shop");
+  await alice.getByRole("option", { name: "shop", exact: true }).click();
+  const row = alice.locator("tbody tr", { hasText: "web-" }).first();
+  await row.getByText("Running").waitFor();
+  await alice.screenshot({ path: `${shots}/cluster.png` });
+  await row.getByRole("button", { name: "Logs" }).click();
+  await alice.getByText(/request \d+ served/).first().waitFor();
+  await alice.keyboard.press("Escape");
+  await row.getByRole("button", { name: "Shell" }).click();
+  await alice.getByText("Connected, recorded").waitFor();
+  await alice.keyboard.type("echo pod-$((40+2))\n");
+  await alice.locator(".xterm-rows", { hasText: "pod-42" }).waitFor();
+  await alice.screenshot({ path: `${shots}/pod-shell.png` });
+  await btn(alice, "Close").click();
+});
+await check("a restart waits for approval and then runs exactly as it was asked", async () => {
+  await alice.getByRole("tab", { name: "Deployments" }).click();
+  await btn(alice, "Restart").click();
+  await alice.getByText("Restart web was not done").waitFor();
+  await alice.screenshot({ path: `${shots}/cluster-approval.png` });
+  await bob.go("/requests", "Approvals");
+  await btn(bob.locator("article", { hasText: "restarted-at" }), "Approve").click();
+  await sign(bob, "Approve", { reason: "Go ahead" });
+  await toast(bob, "Approved");
+  await until("restart", async () => { const b = btn(alice, "Try again"); if (await b.count()) await b.click(); await alice.waitForTimeout(500); return await alice.getByText("Restart web: done").count(); });
 });
 await check("the workbench works the same on MySQL, down to the server's own refusal", async () => {
   await alice.go("/connect/shop-db");
@@ -498,7 +527,7 @@ await check("a policy with one signature waits, the other admin signs it, then i
 });
 
 // Every page, for both people, at both sizes and in both colour schemes.
-const pages = ["/", "/access", "/requests", "/sessions", "/agents", "/agents/triage-bot", "/devices", "/people", "/resources", "/resources/orders-db", "/connect/orders-db", "/vault", "/network", "/policy", "/policy?tab=text", "/policy?tab=tests", "/policy?tab=history", "/review", "/audit", "/settings", "/settings/network", "/settings/admins", "/settings/invitations"];
+const pages = ["/", "/access", "/requests", "/sessions", "/agents", "/agents/triage-bot", "/devices", "/people", "/resources", "/resources/orders-db", "/connect/orders-db", "/connect/cluster", "/vault", "/network", "/policy", "/policy?tab=text", "/policy?tab=tests", "/policy?tab=history", "/review", "/audit", "/settings", "/settings/network", "/settings/admins", "/settings/invitations"];
 for (const [size, w, h] of [["desktop", 1440, 900], ["phone", 390, 844]]) for (const scheme of ["light", "dark"]) await check(`all ${pages.length} pages at ${size} size, ${scheme}: nothing sticks out, no accessibility violation`, async () => {
   const bad = [];
   for (const [p, who] of size === "phone" ? [[bob, "bob"], [alice, "alice"]] : [[bob, "bob"]]) {

@@ -53,6 +53,10 @@ type Facts struct {
 	Method    string
 	Path      string
 	Tool      string
+	Namespace string // Kubernetes
+	Kind      string // with the subresource, for example pods/log
+	Object    string
+	Verb      string
 	Now       time.Time
 }
 
@@ -158,6 +162,7 @@ func (e *Engine) eval(p Principal, asSponsor bool, action string, t Target, f Fa
 		"sso": types.Boolean(f.SSO), "task": types.Boolean(f.Task), "purpose": types.String(f.Purpose),
 		"login": types.String(f.Login), "command": types.String(f.Command), "simple": types.Boolean(f.Simple),
 		"method": types.String(f.Method), "path": types.String(f.Path), "tool": types.String(f.Tool),
+		"namespace": types.String(f.Namespace), "kind": types.String(f.Kind), "object": types.String(f.Object), "verb": types.String(f.Verb),
 		"hour": types.Long(now.Hour()), "weekday": types.Long(int64(now.Weekday())), "now": types.NewDatetime(now),
 		"on_behalf": types.Boolean(asSponsor), "agent": types.String(agent),
 	})
@@ -300,6 +305,14 @@ func (e *Engine) Try(t Test) (Verdict, error) {
 			f.Path = s
 		case "tool":
 			f.Tool = s
+		case "namespace":
+			f.Namespace = s
+		case "kind":
+			f.Kind = s
+		case "object":
+			f.Object = s
+		case "verb":
+			f.Verb = s
 		default:
 			return Verdict{}, fmt.Errorf("unknown fact %q", k)
 		}

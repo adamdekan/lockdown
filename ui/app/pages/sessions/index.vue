@@ -19,7 +19,7 @@ const what = (s: Session) => s.summary || actionName(s.action)
 <template>
   <div>
     <PageHead title="Sessions" :text="data?.full === false ? 'Your own sessions and those of your agents. Auditors see all of them.' : 'Everything that was opened through a gateway, with its recording.'">
-      <UInput v-model="q" size="sm" icon="i-lucide-search" placeholder="Person, agent, resource" class="w-full sm:w-56" aria-label="Filter sessions" /><USelect v-model="type" size="sm" class="w-36" aria-label="Type" :items="[{ label: 'All types', value: 'all' }, ...['ssh', 'postgres', 'mysql', 'http', 'mcp', 'tcp'].map(k => ({ label: kindName[k]!, value: k }))]" />
+      <UInput v-model="q" size="sm" icon="i-lucide-search" placeholder="Person, agent, resource" class="w-full sm:w-56" aria-label="Filter sessions" /><USelect v-model="type" size="sm" class="w-36" aria-label="Type" :items="[{ label: 'All types', value: 'all' }, ...['ssh', 'postgres', 'mysql', 'kubernetes', 'http', 'mcp', 'tcp'].map(k => ({ label: kindName[k]!, value: k }))]" />
     </PageHead>
     <UAlert v-if="error" color="error" variant="subtle" :title="error" class="mb-4" />
     <UAlert v-if="data?.silent.length" color="warning" variant="subtle" icon="i-lucide-triangle-alert" class="mb-4" :title="`No answer from ${data.silent.join(', ')}`" description="Sessions that are open there are missing in this list." />

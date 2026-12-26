@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/adamdekan/lockdown/internal/gateway"
+	"github.com/adamdekan/lockdown/internal/node"
 	"github.com/adamdekan/lockdown/internal/trust"
 	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
@@ -52,34 +54,37 @@ func (c *console) terminal(w http.ResponseWriter, r *http.Request) {
 	}
 	fit := func(z size) size { return size{min(max(z.Cols, 10), 500), min(max(z.Rows, 3), 300)} }
 	sz = fit(sz)
-	cl, err := sshClient(ctx, c.l, q.Get("resource"), q.Get("login"))
-	if err != nil {
-		fail(err)
-		return
-	}
-	defer cl.Close()
-	s, err := cl.NewSession()
-	if err != nil {
-		fail(err)
-		return
-	}
-	in, err := s.StdinPipe()
-	if err != nil {
-		fail(err)
-		return
-	}
 	out := &wsWriter{ctx: ctx, ws: ws}
-	s.Stdout, s.Stderr = out, out
-	if err := s.RequestPty("xterm-256color", sz.Rows, sz.Cols, ssh.TerminalModes{}); err != nil {
-		fail(err)
-		return
-	}
-	if err := s.Shell(); err != nil {
-		fail(err)
-		return
+	var in io.Writer
+	var resize func(size)
+	var wait func() (int, error)
+	if q.Get("pod") != "" {
+		p, err := podTerminal(ctx, c.l, q, sz.Cols, sz.Rows, out)
+		if err != nil {
+			fail(err)
+			return
+		}
+		defer p.ws.CloseNow()
+		in, resize, wait = p, func(z size) { p.size(z.Cols, z.Rows) }, p.wait
+	} else {
+		cl, s, stdin, err := shell(ctx, c.l, q.Get("resource"), q.Get("login"), sz.Cols, sz.Rows, out)
+		if err != nil {
+			fail(err)
+			return
+		}
+		defer cl.Close()
+		in, resize, wait = stdin, func(z size) { s.WindowChange(z.Rows, z.Cols) }, func() (int, error) {
+			err := s.Wait()
+			var ee *ssh.ExitError
+			if errors.As(err, &ee) {
+				return ee.ExitStatus(), nil
+			}
+			return 0, nil
+		}
+		context.AfterFunc(ctx, func() { cl.Close() })
 	}
 	go func() {
-		defer cl.Close() // the page is gone, so the session ends
+		defer cancel() // the page is gone, so the session ends
 		for {
 			t, b, err := ws.Read(ctx)
 			if err != nil {
@@ -88,23 +93,44 @@ func (c *console) terminal(w http.ResponseWriter, r *http.Request) {
 			if t == websocket.MessageText {
 				var z size
 				if json.Unmarshal(b, &z) == nil {
-					z = fit(z)
-					s.WindowChange(z.Rows, z.Cols)
+					resize(fit(z))
 				}
 			} else if _, err := in.Write(b); err != nil {
 				return
 			}
 		}
 	}()
-	err = s.Wait()
-	code := 0
-	var ee *ssh.ExitError
-	if errors.As(err, &ee) {
-		code = ee.ExitStatus()
+	code, err := wait()
+	if err != nil {
+		fail(err)
+		return
 	}
 	b, _ := json.Marshal(map[string]int{"exit": code})
 	ws.Write(ctx, websocket.MessageText, b)
 	ws.Close(websocket.StatusNormalClosure, "")
+}
+
+func shell(ctx context.Context, l *node.Local, res, login string, cols, rows int, out io.Writer) (*ssh.Client, *ssh.Session, io.Writer, error) {
+	cl, err := sshClient(ctx, l, res, login)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	s, err := cl.NewSession()
+	if err != nil {
+		cl.Close()
+		return nil, nil, nil, err
+	}
+	in, err := s.StdinPipe()
+	if err == nil {
+		s.Stdout, s.Stderr = out, out
+		if err = s.RequestPty("xterm-256color", rows, cols, ssh.TerminalModes{}); err == nil {
+			err = s.Shell()
+		}
+	}
+	if err != nil {
+		cl.Close()
+	}
+	return cl, s, in, err
 }
 
 type wsWriter struct {

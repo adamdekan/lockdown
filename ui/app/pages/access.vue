@@ -27,6 +27,7 @@ function lines(a: Access) {
     return of.every(c => c.outcome === of[0]?.outcome && c.limited === of[0]?.limited) ? [{ label: 'As ' + l, action: 'ssh:shell', outcome: of[0]!.outcome, limited: of[0]!.limited }] : of.map(c => ({ label: `${actionName(c.action)} as ${l}`, action: c.action, outcome: c.outcome, limited: c.limited }))
   })
 }
+const each = (a: Access) => net.value.policy?.resources?.find(r => r.name === a.resource)?.approval.per_request
 const approvers = (a: Access) => net.value.policy?.resources?.find(r => r.name === a.resource)?.approval.by?.map(b => b.replace('group:', 'group ')).join(', ')
 const fw = ref<Access>(), port = ref(0)
 async function forward() {
@@ -66,6 +67,7 @@ const stop = (id: string) => api.post('forward/stop', { id }).catch(e => toast.a
             <span class="flex-1 truncate">{{ x.label }}</span>
             <UBadge v-if="mine(a, x.action)" color="warning" variant="subtle">Requested</UBadge>
             <SignOn v-else-if="x.outcome.includes('sso') && net.self.kind === 'human'" />
+            <UBadge v-else-if="x.outcome.includes('approval') && each(a)" color="warning" variant="subtle">Approval for each call</UBadge>
             <UButton v-else-if="x.outcome.includes('approval') && net.self.kind === 'human'" size="xs" variant="subtle" @click="ask(a, x.action)">Request</UButton>
             <Outcome v-else :value="x.outcome" :limited="x.limited" />
           </li>
@@ -75,6 +77,7 @@ const stop = (id: string) => api.post('forward/stop', { id }).catch(e => toast.a
             <UButton v-for="l in a.logins" :key="l" :to="`/connect/${a.resource}?login=${l}`" block color="neutral" variant="subtle" icon="i-lucide-square-terminal"><span class="truncate">{{ l }}</span></UButton>
           </UFieldGroup>
           <UButton v-else-if="isDb(a.type)" :to="'/connect/' + a.resource" block color="neutral" variant="subtle" icon="i-lucide-database">Open SQL workbench</UButton>
+          <UButton v-else-if="a.type === 'kubernetes'" :to="'/connect/' + a.resource" block color="neutral" variant="subtle" icon="i-lucide-boxes">Open cluster</UButton>
           <UButton v-else block color="neutral" variant="subtle" icon="i-lucide-cable" @click="() => { fw = a; port = 0; error = '' }">Open a local port</UButton>
         </div>
       </article>

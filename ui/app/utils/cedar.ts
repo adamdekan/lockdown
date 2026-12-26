@@ -26,7 +26,7 @@ function scope(s: any, all: string): string {
 export interface Told { who: string, what: string, where: string, when: string[] }
 export function tell(r: Rule): Told {
   const a = r.ast.action
-  const acts = !a || a.op === 'All' ? ['anything'] : (a.entities || [a.entity]).map((e: any) => { const id = uid(e).id; return ({ ssh: 'all SSH access', http: 'all API calls', mcp: 'all MCP use', db: 'all database access', connect: 'connect' } as Record<string, string>)[id] || actionName(id) })
+  const acts = !a || a.op === 'All' ? ['anything'] : (a.entities || [a.entity]).map((e: any) => { const id = uid(e).id; return ({ ssh: 'all SSH access', http: 'all API calls', mcp: 'all MCP use', k8s: 'everything', db: 'all database access', connect: 'connect' } as Record<string, string>)[id] || actionName(id) })
   return { who: scope(r.ast.principal, 'everyone'), what: acts.join(', '), where: scope(r.ast.resource, 'everything'), when: (r.ast.conditions || []).map((c: any) => (c.kind === 'unless' ? 'unless ' : '') + say(c.body)) }
 }
 const words: Record<string, string> = { approved: 'approved', sso: 'signed in with SSO', task: 'a task is running', simple: 'one plain command' }
@@ -48,7 +48,7 @@ function say(n: any): string {
 
 export interface Build {
   id: string, effect: 'permit' | 'forbid', whoType: string, who: string, actions: string[], whereType: string, where: string
-  sso: boolean, approved: boolean, task: boolean, logins: string[], command: string, path: string, tools: string[], from: string, to: string
+  sso: boolean, approved: boolean, task: boolean, logins: string[], command: string, path: string, namespaces: string[], tools: string[], from: string, to: string
 }
 export function write(b: Build) {
   const who = b.whoType === 'all' ? 'principal' : b.whoType === 'Group' || b.whoType === 'Tag' ? `principal in ${b.whoType}::${q(b.who)}` : b.whoType === 'anyAgent' ? 'principal is Agent' : `principal == ${b.whoType}::${q(b.who)}`
@@ -58,6 +58,7 @@ export function write(b: Build) {
   const c = [b.sso && 'context.sso', b.approved && 'context.approved', b.task && 'context.task',
     b.logins.length && (b.logins.length === 1 ? `context.login == ${q(b.logins[0]!)}` : `[${b.logins.map(q).join(', ')}].contains(context.login)`),
     b.command && `context.simple && ${like('command', b.command)}`, b.path && like('path', b.path),
+    b.namespaces.length && (b.namespaces.length === 1 ? `context.namespace == ${q(b.namespaces[0]!)}` : `[${b.namespaces.map(q).join(', ')}].contains(context.namespace)`),
     b.tools.length && `[${b.tools.map(q).join(', ')}].contains(context.tool)`,
     b.from !== '' && b.to !== '' && `context.hour >= ${Number(b.from)} && context.hour < ${Number(b.to)}`].filter(Boolean)
   return `@id(${q(b.id)}) ${b.effect} (${who}, ${act}, ${where})${c.length ? `\nwhen { ${c.join(' && ')} }` : ''};`

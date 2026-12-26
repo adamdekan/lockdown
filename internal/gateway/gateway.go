@@ -53,9 +53,10 @@ type Gateway struct {
 	limits    map[string]*rate.Limiter
 	sso       map[string]ssoResult
 	cancels   map[uint64]func()
-	kills     map[string]myKill // by resource and thread number
-	versions  map[string]string // of MySQL servers, by address
-	seen      map[string]int64  // highest secret version used, survives restarts
+	kills     map[string]myKill     // by resource and thread number
+	streams   map[string]streamFail // why a kubectl stream did not open
+	versions  map[string]string     // of MySQL servers, by address
+	seen      map[string]int64      // highest secret version used, survives restarts
 	lastLink  atomic.Int64
 	kick      chan struct{}
 	recq      chan struct{}
@@ -81,6 +82,7 @@ func (g *Gateway) Kick() {
 func (g *Gateway) Init() error {
 	g.sessions, g.listeners = map[string]*Session{}, map[string]*listener{}
 	g.limits, g.sso, g.cancels = map[string]*rate.Limiter{}, map[string]ssoResult{}, map[uint64]func(){}
+	g.streams = map[string]streamFail{}
 	g.kills, g.versions = map[string]myKill{}, map[string]string{}
 	g.kick, g.recq = make(chan struct{}, 1), make(chan struct{}, 1)
 	g.seen = map[string]int64{}
@@ -179,8 +181,12 @@ func (g *Gateway) reconcile(ctx context.Context) {
 }
 
 func (g *Gateway) serve(ctx context.Context, name, typ string, ln net.Listener) {
-	if typ == "http" || typ == "mcp" {
-		s := &http.Server{Handler: g.httpHandler(name), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
+	if typ == "http" || typ == "mcp" || typ == "kubernetes" {
+		h := g.httpHandler(name)
+		if typ == "kubernetes" {
+			h = g.kubeHandler(name)
+		}
+		s := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 		context.AfterFunc(ctx, func() { s.Close() })
 		s.Serve(ln)
 		return
@@ -295,6 +301,15 @@ func (g *Gateway) event(typ string, a *Access, z *authz) audit.Event {
 	}
 	if a.Facts.Login != "" {
 		ev.Detail["login"] = a.Facts.Login
+	}
+	if a.Facts.Verb != "" {
+		ev.Detail["verb"], ev.Detail["kind"] = a.Facts.Verb, a.Facts.Kind
+		if a.Facts.Namespace != "" {
+			ev.Detail["namespace"] = a.Facts.Namespace
+		}
+		if a.Facts.Object != "" {
+			ev.Detail["object"] = a.Facts.Object
+		}
 	}
 	if a.Op != "" {
 		ev.Detail["op_sha256"] = a.Op

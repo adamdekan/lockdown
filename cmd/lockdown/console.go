@@ -249,6 +249,7 @@ func (c *console) routes(m *http.ServeMux) {
 		r, err := dbQuery(ctx, c.l, q.Resource, q.Profile, q.SQL, q.Limit)
 		return map[string]any{"result": r, "ms": time.Since(at).Milliseconds()}, err
 	})
+	api("POST /api/kube", c.kube)
 	api("POST /api/forward", c.forward)
 	api("POST /api/forward/stop", c.stopForward)
 	api("POST /api/session/end", c.endSession)
@@ -294,6 +295,9 @@ type consoleCall struct {
 	Session    string            `json:"session"`
 	Profile    string            `json:"profile"`
 	SQL        string            `json:"sql"`
+	Method     string            `json:"method"`
+	Path       string            `json:"path"`
+	Body       string            `json:"body"`
 	YAML       string            `json:"yaml"`
 	Passphrase string            `json:"passphrase"`
 	Admin      string            `json:"admin"`

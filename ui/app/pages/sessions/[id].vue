@@ -28,7 +28,7 @@ const facts = computed<[string, string][]>(() => {
   return ([['Who', x.principal], ['Answers for it', x.user !== x.principal ? x.user : ''], ['Device', x.node], ['Resource', x.resource], ['Access', actionName(x.action) + (x.login ? ' as ' + x.login : '')], ['Gateway', x.gateway], ['Started', stamp(x.started)], ['Duration', x.live ? span(x.started, undefined, now.value) : x.ended ? span(x.started, x.ended) : ''],
     ['Ended', x.live ? '' : x.reason === 'closed' ? 'finished' : x.reason], ['Approved by', x.approvers], ['Task', x.purpose], ['Rules', x.rules?.join(', ')], ['Rows', x.detail?.rows], ['Statements', x.detail?.statements], ['One-time account', x.detail?.db_role]] as [string, string | undefined][]).filter((f): f is [string, string] => !!f[1])
 })
-const text = computed(() => rec.value && rec.value.header.type !== 'ssh')
+const text = computed(() => rec.value && !['ssh', 'kubernetes'].includes(rec.value.header.type))
 const marks: Record<string, string> = { q: 'Statement', r: 'Result', e: 'Error', x: 'Command', i: 'Request', o: 'Answer' }
 </script>
 

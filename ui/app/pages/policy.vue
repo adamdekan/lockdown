@@ -39,14 +39,14 @@ const drop = (r: Rule) => edit((d) => { d.cedar = splice(d.cedar, r, '') })
 
 const results = ref<string[]>([])
 watch(() => [tab.value, doc.value] as const, async ([t]) => { if (t === 'tests') results.value = await Promise.all((doc.value.tests || []).map(x => api.post<{ outcome: string }>('simulate', { as: x.as, tags: x.tags || [], action: x.action, resource: x.resource, with: x.with || {}, doc: doc.value }).then(r => r.outcome, e => (e as Error).message))) }, { immediate: true })
-const sim = ref({ as: '', action: '', resource: '', sso: false, approved: false, task: false, login: '', command: '', path: '', tool: '' })
+const sim = ref({ as: '', action: '', resource: '', sso: false, approved: false, task: false, login: '', command: '', path: '', tool: '', namespace: '' })
 const verdict = ref<{ outcome: string, needs: string[] | null, rules: string[] | null, errors: string[] | null }>(), simError = ref('')
 const people = computed(() => [...new Set(Object.values(doc.value.groups || {}).flat())].concat([...new Set(net.value.nodes.filter(n => n.kind === 'agent' && !n.dead).map(n => `agent:${n.name}@${n.user}`))]))
 const where = computed(() => [...(doc.value.resources || []).map(r => r.name), ...(doc.value.secrets || []).map(s => s.name)])
 const acts = computed(() => { const r = doc.value.resources?.find(r => r.name === sim.value.resource); return r ? [...actionsOf(r), 'session:end'] : ['reveal', 'rotate'] })
 const target = computed(() => doc.value.resources?.find(r => r.name === sim.value.resource))
 watch(() => sim.value.resource, () => { if (!acts.value.includes(sim.value.action)) sim.value.action = acts.value[0] || ''; sim.value.login = target.value?.logins?.[0] || '' })
-const facts = () => { const s = sim.value, w: Record<string, unknown> = {}; for (const k of ['sso', 'approved', 'task'] as const) if (s[k]) w[k] = true; for (const k of ['login', 'command', 'path', 'tool'] as const) if (s[k]) w[k] = s[k]; if (s.command && !/[;&|<>$`(){}\\\n]/.test(s.command)) w.simple = true; return w }
+const facts = () => { const s = sim.value, w: Record<string, unknown> = {}; for (const k of ['sso', 'approved', 'task'] as const) if (s[k]) w[k] = true; for (const k of ['login', 'command', 'path', 'tool', 'namespace'] as const) if (s[k]) w[k] = s[k]; if (s.command && !/[;&|<>$`(){}\\\n]/.test(s.command)) w.simple = true; return w }
 watch([sim, doc], async () => {
   verdict.value = undefined
   simError.value = ''
@@ -107,6 +107,7 @@ const waits = (e: number) => net.value.pending.some(p => p.kind === 'policy' && 
           <UFormField v-if="target?.type === 'ssh'" label="Login" name="lo"><USelect v-model="sim.login" :items="target.logins" /></UFormField>
           <UFormField v-if="sim.action === 'ssh:exec'" label="Command" name="co"><UInput v-model="sim.command" class="mono" /></UFormField>
           <UFormField v-if="target?.type === 'http'" label="Path" name="pa"><UInput v-model="sim.path" class="mono" /></UFormField>
+          <UFormField v-if="target?.type === 'kubernetes'" label="Namespace" name="ns"><UInput v-model="sim.namespace" class="mono" /></UFormField>
           <UFormField v-if="sim.action === 'mcp:call'" label="Tool" name="to"><UInput v-model="sim.tool" class="mono" /></UFormField>
         </div>
       </Panel>

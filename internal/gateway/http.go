@@ -93,11 +93,13 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 			refuse(w, http.StatusForbidden, kind, de.Msg, de.Request)
 			return
 		}
-		g.forward(w, r, body, a, &z)
+		g.forward(w, r, body, a, &z, nil)
 	})
 }
 
-func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a *Access, z *authz) {
+// forward passes an admitted call on. head may set more headers, it gets the
+// opened credential.
+func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a *Access, z *authz, head func(http.Header, map[string]string)) {
 	res := z.res
 	target, err := url.Parse(res.Upstream)
 	if err != nil {
@@ -126,7 +128,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 	go func() {
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
-		for {
+		for a.Action != kubeDiscovery {
 			select {
 			case <-ctx.Done():
 				return
@@ -160,6 +162,9 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 				}
 				v = strings.ReplaceAll(strings.ReplaceAll(v, "{{secret}}", secret), "{{basic}}", basic(fields))
 				p.Out.Header.Set(res.Inject.Header, v)
+			}
+			if head != nil {
+				head(p.Out.Header, fields)
 			}
 		},
 		ModifyResponse: func(q *http.Response) error {
@@ -195,6 +200,9 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 		}()
 		p.ServeHTTP(w, out)
 	}()
+	if a.Action == kubeDiscovery {
+		return
+	}
 	ev := g.event("http.response", a, nil)
 	ev.Detail["status"] = fmt.Sprint(status)
 	if red.hits > 0 {

@@ -3,7 +3,7 @@ import type { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import type { Access } from '~/utils/types'
 
-const p = defineProps<{ a: Access }>()
+const p = defineProps<{ a: Access, pod?: { namespace: string, pod: string, container: string } }>()
 const api = useApi()
 const login = ref(String(useRoute().query.login || p.a.logins?.[0] || ''))
 const box = ref<HTMLElement>(), state = ref<'idle' | 'connecting' | 'open' | 'closed'>('idle'), note = ref('')
@@ -15,7 +15,7 @@ function connect() {
   term!.reset()
   note.value = ''
   state.value = 'connecting'
-  const w = ws = api.socket(`terminal?resource=${encodeURIComponent(p.a.resource)}&login=${encodeURIComponent(login.value)}`)
+  const w = ws = api.socket('terminal?' + new URLSearchParams({ resource: p.a.resource, ...(p.pod || { login: login.value }) }))
   w.binaryType = 'arraybuffer'
   w.onopen = () => { fit!.fit(); w.send(size()); term!.focus() }
   w.onmessage = (m) => {
@@ -45,9 +45,9 @@ onBeforeUnmount(() => { seen?.disconnect(); const w = ws; ws = undefined; w?.clo
 </script>
 
 <template>
-  <div class="rounded-lg ring ring-default bg-default overflow-hidden flex flex-col h-[calc(100dvh-15rem)] min-h-80">
+  <div class="rounded-lg ring ring-default bg-default overflow-hidden flex flex-col  min-h-80" :class="pod ? 'h-96' : 'h-[calc(100dvh-15rem)]'">
     <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-default">
-      <USelect v-model="login" size="sm" :items="a.logins" class="w-40" aria-label="Login" @update:model-value="nextTick(connect)" />
+      <USelect v-if="!pod" v-model="login" size="sm" :items="a.logins" class="w-40" aria-label="Login" @update:model-value="nextTick(connect)" />
       <span class="text-sm text-muted flex items-center gap-2 flex-1 min-w-32"><i class="size-2 rounded-full" :class="{ 'bg-success': state === 'open', 'bg-warning animate-pulse': state === 'connecting', 'bg-accented': state === 'closed' }" /><span role="status">{{ state === 'open' ? 'Connected, recorded' : state === 'connecting' ? 'Connecting…' : note }}</span></span>
       <UButton v-if="state === 'closed'" size="sm" icon="i-lucide-rotate-cw" @click="connect">Connect again</UButton>
       <UButton v-else size="sm" color="neutral" variant="subtle" @click="ws?.close()">Disconnect</UButton>

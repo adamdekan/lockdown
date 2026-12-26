@@ -87,7 +87,7 @@ type Auditor struct {
 
 type Resource struct {
 	Name     string             `json:"name" yaml:"name"`
-	Type     string             `json:"type" yaml:"type"` // ssh postgres mysql http mcp tcp
+	Type     string             `json:"type" yaml:"type"` // ssh postgres mysql kubernetes http mcp tcp
 	Gateway  string             `json:"gateway" yaml:"gateway"`
 	Upstream string             `json:"upstream" yaml:"upstream"`
 	Port     int                `json:"port,omitempty" yaml:"port"`
@@ -239,7 +239,7 @@ func (d *Doc) Secret(name string) *Secret {
 	return nil
 }
 
-var defaultPorts = map[string]int{"ssh": 22, "postgres": 5432, "mysql": 3306, "http": 80, "mcp": 80}
+var defaultPorts = map[string]int{"ssh": 22, "postgres": 5432, "mysql": 3306, "http": 80, "mcp": 80, "kubernetes": 80}
 
 // Rotates tells which kinds of credential a gateway can change by itself.
 func Rotates(kind string) bool { return kind == "postgres" || kind == "mysql" || kind == "ssh-key" }
@@ -354,6 +354,18 @@ func (d *Doc) Normalize() error {
 			}
 			if r.Inject != nil && (r.Inject.Header == "" || !strings.Contains(r.Inject.Format, "{{")) {
 				return e("inject needs a header and a format with {{secret}} or {{basic}}")
+			}
+		case "kubernetes":
+			u, err := url.Parse(r.Upstream)
+			if err != nil || u.Host == "" || u.Scheme != "https" || strings.Trim(u.Path, "/") != "" {
+				return e("upstream must be the https address of the API server")
+			}
+			if r.TLS.Mode == "off" {
+				return e("the API server's certificate is always checked")
+			}
+			r.TLS.Mode = "verify"
+			if r.Secret == "" || d.Secret(r.Secret).Kind != "token" {
+				return e("a secret of kind token is required, the token of the gateway's service account")
 			}
 		case "tcp":
 			if r.Secret != "" {

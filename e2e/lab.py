@@ -6,11 +6,13 @@
      natB .102  symmetric NAT  agent 192.168.2.2 (no privileges, user space)
      natC .103  data center    gw1 10.10.0.2, gw2 10.10.0.3, router 10.10.0.4,
                                db .10, web1 .11, api .12, web2 .13,
-                               shop .14 (MySQL), crm .15 (MariaDB)
+                               shop .14 (MySQL), crm .15 (MariaDB),
+                               a Kubernetes cluster .16
 
 All credentials are generated here and are synthetic. Needs root.
 usage: lab.py up | down
 """
+import base64
 import concurrent.futures
 import json
 import os
@@ -201,6 +203,74 @@ INSERT INTO crm.people VALUES (1, 'Person One'), (2, 'Person Two');
                        "--general-log=1", f"--general-log-file={d}/general.log", "--skip-name-resolve"])
 
 
+KIND = os.environ.get("KIND_BIN", "/opt/kind/kind")
+KUBECTL = os.environ.get("KUBECTL", "/opt/k8s/kubectl")
+KIND_CONF = """
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+kubeadmConfigPatches:
+- |
+  kind: ClusterConfiguration
+  apiServer: {certSANs: [%s, localhost]}
+- |
+  kind: KubeletConfiguration
+  failCgroupV1: false
+- |
+  kind: InitConfiguration
+  nodeRegistration: {ignorePreflightErrors: [SystemVerification]}
+containerdConfigPatches:
+- |-
+  [plugins."io.containerd.grpc.v1.cri"]
+    restrict_oom_score_adj = true
+  [plugins."io.containerd.cri.v1.runtime"]
+    restrict_oom_score_adj = true
+"""
+WORKLOAD = """
+apiVersion: v1
+kind: Namespace
+metadata: {name: %(ns)s}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: api-key, namespace: %(ns)s}
+stringData: {key: synthetic-%(ns)s-key}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: %(ns)s}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+      - name: web
+        image: busybox:1.37
+        imagePullPolicy: Never
+        command: [sh, -c, 'mkdir /w; echo "hello from %(ns)s" > /w/index.html; httpd -h /w -p 8000; i=0; while true; do i=$((i+1)); echo "request $i served"; sleep 1; done']
+"""
+
+
+def kube(*args, **kw):
+    """kubectl as the cluster's own admin, past Lockdown."""
+    return sh([KUBECTL, "--kubeconfig", RUN / "secret/kube.admin", *args], **kw)
+
+
+def cluster(ip):
+    """A real cluster in a container, attached to the data center network."""
+    (RUN / "kind.yaml").write_text(KIND_CONF % ip)
+    sh([KIND, "create", "cluster", "--name", "lockdown-lab", "--image", "kindest/node:v1.36.1", "--config", RUN / "kind.yaml", "--kubeconfig", RUN / "secret/kube.admin"], timeout=120)
+    pid = sh("docker inspect -f '{{.State.Pid}}' lockdown-lab-control-plane").stdout.strip()
+    sh(f"ip -n natC link add vkube type veth peer name lab0 && ip -n natC link set vkube master br0 up && ip -n natC link set lab0 netns {pid}")
+    sh(f"nsenter -t {pid} -n sh -c 'ip addr add {ip}/24 dev lab0 && ip link set lab0 up'")
+    sh("docker save --platform linux/amd64 busybox:1.37 | docker exec -i lockdown-lab-control-plane ctr -n k8s.io images import --platform linux/amd64 -")
+    for ns in ("shop", "billing"):
+        kube("apply", "-f", "-", input=WORKLOAD % {"ns": ns})
+    return base64.b64decode(json.loads(kube("config", "view", "--raw", "-o", "json").stdout)["clusters"][0]["cluster"]["certificate-authority-data"]).decode()
+
+
 def sshd(ns, ip, logins, ca=None, key=None):
     d = RUN / f"sshd-{ns}"
     d.mkdir()
@@ -303,6 +373,15 @@ resources:
     tls: {{mode: "off"}}
     profiles:
       read: {{grants: ["GRANT SELECT ON crm.* TO {{{{role}}}}"]}}
+  - name: cluster
+    type: kubernetes
+    gateway: tag:gw
+    upstream: https://10.10.0.16:6443
+    secret: k8s-token
+    tls:
+      ca: |
+{kube_ca}
+    approval: {{by: ["group:leads"], max_window: 30m, per_request: true}}
   - name: web1
     type: ssh
     gateway: tag:gw
@@ -343,6 +422,7 @@ secrets:
   - {{name: ssh-ca, kind: ssh-ca, gateway: "tag:gw"}}
   - {{name: shop-admin, kind: mysql, gateway: "tag:gw", resource: shop-db}}
   - {{name: crm-admin, kind: mysql, gateway: "tag:gw", resource: crm-db}}
+  - {{name: k8s-token, kind: token, gateway: "tag:gw"}}
   - {{name: web2-key, kind: ssh-key, gateway: "tag:gw", resource: web2}}
   - {{name: tickets-token, kind: token, gateway: "tag:gw"}}
 routes:
@@ -362,6 +442,13 @@ cedar: |
   @id("sre-crm-read") permit (principal in Group::"sre", action == Action::"db:read", resource == Resource::"crm-db");
   @id("shop-write-approved") permit (principal in Group::"sre", action == Action::"db:write", resource == Resource::"shop-db")
   when {{ context.approved }};
+  @id("sre-cluster-read") permit (principal in Group::"sre", action == Action::"k8s:read", resource == Resource::"cluster");
+  @id("sre-cluster-work") permit (principal in Group::"sre", action in [Action::"k8s:exec", Action::"k8s:connect"], resource == Resource::"cluster")
+  when {{ context.namespace == "shop" }};
+  @id("sre-cluster-write") permit (principal in Group::"sre", action == Action::"k8s:write", resource == Resource::"cluster")
+  when {{ context.namespace == "shop" && context.approved }};
+  @id("bot-cluster-read") permit (principal == Agent::"triage-bot", action == Action::"k8s:read", resource == Resource::"cluster")
+  when {{ context.task && context.namespace == "shop" }};
   @id("sre-tickets") permit (principal in Group::"sre", action in Action::"http", resource == Resource::"tickets");
   @id("sre-mcp") permit (principal in Group::"sre", action in Action::"mcp", resource == Resource::"tickets-mcp");
   @id("leads-vault") permit (principal in Group::"leads", action in [Action::"reveal", Action::"rotate"], resource is Secret);
@@ -449,6 +536,7 @@ def up():
     network()
     pool = concurrent.futures.ThreadPoolExecutor()
     shop, crm = pool.submit(mysql, "shop", "10.10.0.14"), pool.submit(mariadb, "crm", "10.10.0.15")
+    kube_ca = pool.submit(cluster, "10.10.0.16")
     postgres("ctldb", "ctldb", "203.0.113.15")
     pw = (RUN / "secret/ctldb").read_text()
     psql("ctldb", "203.0.113.15", pw, "CREATE DATABASE lockdown")
@@ -477,7 +565,7 @@ def up():
     pin = wait("relay pin", lambda: [w for w in (RUN / "log/relay3.log").read_text().split() if w.startswith("pin=")])[0][4:]
     auditor = ld("keygen", "--out", RUN / "secret/auditor.key", "--passphrase-file", RUN / "secret/pass").stdout.strip()
     (RUN / "policy.yaml").write_text(POLICY.format(c1=c1, c2=c2, r3=f"https://203.0.113.12:8443#{pin}", auditor=auditor, web1_key=web1, web2_key=web2,
-                                                   idp_ca=indent(ca.strip(), "    "), shop_ca=indent(shop_ca.strip(), "        ")))
+                                                   idp_ca=indent(ca.strip(), "    "), kube_ca=indent(kube_ca.result().strip(), "        "), shop_ca=indent(shop_ca.strip(), "        ")))
     print(admin("policy", "apply", RUN / "policy.yaml").stdout, end="")
     for g in ("gw1", "gw2"):
         invite(g, "--kind", "gateway", "--name", g, "--tags", "tag:gw")
@@ -495,6 +583,10 @@ def up():
     for x in ("shop", "crm"):
         wait(x, lambda: sh(f"nc -z 10.10.0.{14 if x == 'shop' else 15} 3306", ns="gw1", check=False).returncode == 0)
         admin("secret", "put", x + "-admin", "--username", "root", "--value-file", RUN / "secret" / x)
+    kube("apply", "-f", "-", input=ld("admin", "kube-setup", RUN / "policy.yaml").stdout)
+    tok = wait("service account token", lambda: base64.b64decode(kube("-n", "lockdown", "get", "secret", "gateway", "-o", "jsonpath={.data.token}").stdout).decode())
+    (RUN / "secret/k8s-token").write_text(tok)
+    admin("secret", "put", "k8s-token", "--value-file", RUN / "secret/k8s-token")
     admin("secret", "put", "ssh-ca", "--value-file", RUN / "secret/ca")
     admin("secret", "put", "web2-key", "--value-file", RUN / "secret/web2")
     admin("secret", "put", "tickets-token", "--value-file", RUN / "secret/tickets-token")
@@ -504,6 +596,7 @@ def up():
 def down():
     for n in list(pids()):
         stop(n)
+    sh("docker rm -f lockdown-lab-control-plane", check=False)
     time.sleep(0.2)
     for n in ["inet"] + list(INET) + list(SITES) + [h for s in SITES.values() for h in s[2]]:
         sh(f"ip netns del {n}", check=False)

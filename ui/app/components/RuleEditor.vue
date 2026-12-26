@@ -8,7 +8,7 @@ const { net } = useNet()
 const { doc, edit } = useDraft()
 const api = useApi()
 const mode = ref('form'), text = ref(''), error = ref(''), busy = ref(false)
-const blank = (): Build => ({ id: '', effect: 'permit', whoType: 'Group', who: '', actions: [], whereType: 'Resource', where: '', sso: false, approved: false, task: false, logins: [], command: '', path: '', tools: [], from: '', to: '' })
+const blank = (): Build => ({ id: '', effect: 'permit', whoType: 'Group', who: '', actions: [], whereType: 'Resource', where: '', sso: false, approved: false, task: false, logins: [], command: '', path: '', namespaces: [], tools: [], from: '', to: '' })
 const b = ref(blank())
 watch(open, (v) => { if (v) { b.value = blank(); text.value = p.rule?.text || ''; mode.value = p.rule ? 'text' : 'form'; error.value = '' } })
 const groups = computed(() => Object.keys(doc.value.groups || {}))
@@ -22,7 +22,7 @@ const acts = computed(() => {
   if (target.value) return [...actionsOf(target.value), 'session:end']
   if (b.value.whereType === 'Secret' || b.value.whereType === 'anySecret') return ['reveal', 'rotate']
   if (b.value.whereType === 'Host' || b.value.whereType === 'Route') return ['connect']
-  return ['ssh:shell', 'ssh:exec', 'ssh:sftp', ...new Set((doc.value.resources || []).flatMap(r => isDb(r.type) ? actionsOf(r) : [])), 'http:read', 'http:write', 'mcp:list', 'mcp:call', 'mcp:read', 'tcp:connect', 'session:end', 'connect']
+  return ['ssh:shell', 'ssh:exec', 'ssh:sftp', ...new Set((doc.value.resources || []).flatMap(r => isDb(r.type) ? actionsOf(r) : [])), 'http:read', 'http:write', 'mcp:list', 'mcp:call', 'mcp:read', 'k8s:read', 'k8s:write', 'k8s:exec', 'k8s:connect', 'k8s:secrets', 'tcp:connect', 'session:end', 'connect']
 })
 watch(() => [b.value.whereType, b.value.where], () => { b.value.actions = b.value.actions.filter(a => acts.value.includes(a)) })
 watch(() => b.value.whoType, (t) => { b.value.who = ''; if (t === 'Agent' || t === 'anyAgent') b.value.task = true })
@@ -61,6 +61,7 @@ function toText() { if (mode.value === 'text' && !text.value && ready.value) tex
             <UFormField v-if="db" label="Login is" name="lg"><UInputTags v-model="b.logins" placeholder="Any" /></UFormField>
             <UFormField v-if="b.actions.includes('ssh:exec')" label="Command matches" name="cm" description="A star stands for anything. Pipes and other shell characters are refused then."><UInput v-model="b.command" class="mono" placeholder="systemctl status *" /></UFormField>
             <UFormField v-if="b.actions.some(a => a.startsWith('http'))" label="Path matches" name="pt"><UInput v-model="b.path" class="mono" placeholder="/api/tickets*" /></UFormField>
+            <UFormField v-if="b.actions.some(a => a.startsWith('k8s'))" label="Namespace is" name="nm"><UInputTags v-model="b.namespaces" placeholder="Any" /></UFormField>
             <UFormField v-if="b.actions.includes('mcp:call')" label="Tool is" name="tl"><UInputTags v-model="b.tools" placeholder="Any" /></UFormField>
             <div class="grid grid-cols-2 gap-3"><UFormField label="From hour, UTC" name="fr"><UInput v-model="b.from" type="number" min="0" max="23" placeholder="Any" /></UFormField><UFormField label="Until hour, UTC" name="to"><UInput v-model="b.to" type="number" min="1" max="24" placeholder="Any" /></UFormField></div>
           </fieldset>

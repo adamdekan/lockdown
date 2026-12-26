@@ -3,8 +3,10 @@
 targets and real traffic. Every check prints what was observed.
 
 usage: run.py [--keep] [--no-up]"""
+import hashlib
 import html
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -250,6 +252,62 @@ def mysql_checks(ag):
         (RUN / "secret" / x).write_text(new)
     r = mysql("alice", "crm-db", "read", "select 'still works'")
     check("sessions work with the new password", "still works" in r.stdout, out(r))
+
+
+def kubectl(who, *args, **kw):
+    return cli(who, "kubectl", "cluster", "--", *args, **kw)
+
+
+def kube_checks(ag):
+    section("Kubernetes 1.36: kubectl without a cluster credential")
+    lab.kube("-n", "shop", "rollout", "status", "deploy/web", "--timeout", "60s")
+    r = kubectl("alice", "auth", "whoami")
+    check("the cluster itself sees the person and the groups", "alice@acme.test" in r.stdout and "lockdown:sre" in r.stdout, out(r))
+    r = cli("alice", "kubeconfig", "cluster")
+    check("the kubeconfig holds no credential", '"user": {}' in r.stdout and "token" not in r.stdout, r.stdout)
+    (RUN / "alice.kube").write_text(r.stdout)
+    r = sh(["kubectl", "--kubeconfig", RUN / "alice.kube", "get", "pods", "-n", "shop"], ns="alice", check=False)
+    check("plain kubectl works with it by name", "Running" in r.stdout, out(r))
+    r = kubectl("alice", "-n", "shop", "get", "secret", "api-key", "-o", "yaml")
+    x = kubectl("alice", "-n", "shop", "patch", "secret", "api-key", "-p", "{}", "-o", "yaml")
+    check("secrets stay closed, also through a change that returns them", "denied by policy: k8s:secrets" in out(r) and "k8s:secrets" in out(x), out(r))
+    r = kubectl("alice", "-n", "shop", "exec", "deploy/web", "--", "sh", "-c", "echo in-$HOSTNAME; exit 4")
+    check("a command in a pod, exit code intact", r.returncode == 4 and "in-web-" in r.stdout, out(r))
+    r = kubectl("alice", "-n", "billing", "exec", "deploy/web", "--", "id")
+    check("not in another namespace", r.returncode != 0 and "denied by policy: k8s:exec" in out(r), out(r))
+    r = kubectl("alice", "get", "pods", "-n", "shop", "--as", "system:admin")
+    check("nobody can act as somebody else", r.returncode != 0, out(r)[-80:])
+    r = sh(["curl", "-s", "--noproxy", "*", "http://cluster.acme.internal/api/v1/namespaces/shop/pods", "-H", "Impersonate-Group: system:masters", "-H", "Authorization: Bearer x"], ns="alice", check=False)
+    check("also not with a forged header", "act as somebody else" in r.stdout, r.stdout)
+    f = start("kfwd", "alice", ["kubectl", "--kubeconfig", RUN / "alice.kube", "-n", "shop", "port-forward", "deploy/web", "8000:8000"])
+    r = wait("port-forward", lambda: (x := sh("curl -s --noproxy '*' http://127.0.0.1:8000/", ns="alice", check=False)).stdout and x, 10)
+    stop("kfwd")
+    check("port-forward reaches the pod", "hello from shop" in r.stdout, r.stdout)
+    src = RUN / "kube.bin"
+    src.write_bytes(os.urandom(3 << 20))
+    pod = kubectl("alice", "-n", "shop", "get", "pods", "-o", "name").stdout.split()[0].split("/")[1]
+    kubectl("alice", "cp", src, f"shop/{pod}:/tmp/f")
+    r = kubectl("alice", "-n", "shop", "exec", pod, "--", "sha256sum", "/tmp/f")
+    check("kubectl cp moves 3 MB unchanged", hashlib.sha256(src.read_bytes()).hexdigest() in r.stdout, out(r))
+    r = kubectl("alice", "-n", "shop", "scale", "deploy/web", "--replicas=2")
+    q = rid(out(r))
+    check("a change waits for approval", bool(q), out(r))
+    o = out(cli("bob", "requests"))
+    check("the approver sees the exact change", '"replicas":2' in o.replace(" ", "") and "deployments/scale" in o, o.split(q)[1] if q in o else o)
+    approve("bob", q)
+    r = wait("scale", lambda: (x := kubectl("alice", "-n", "shop", "scale", "deploy/web", "--replicas=2")) and x.returncode == 0 and x, 6)
+    check("after approval exactly this change works", "scaled" in out(r), out(r))
+    r = kubectl("alice", "-n", "shop", "scale", "deploy/web", "--replicas=9")
+    check("another number needs another approval", rid(out(r)) not in ("", q), out(r))
+    cli("alice", "task", "triage-bot", "--purpose", "look at the pods", "--resources", "cluster", "--for", "10m", "--passphrase-file", RUN / "secret/pass")
+    r = wait("task", lambda: (x := ag.tool("http_request", resource="cluster", method="GET", path="/api/v1/namespaces/shop/pods")) and x.get("status") == 200 and x, 6)
+    x = ag.tool("http_request", resource="cluster", method="DELETE", path=f"/api/v1/namespaces/shop/pods/{pod}")
+    y = ag.tool("http_request", resource="cluster", method="GET", path="/api/v1/namespaces/billing/pods")
+    check("the agent reads its namespace, deletes nothing and sees no other one", pod in r["body"] and x["status"] == y["status"] == 403, x["body"])
+    tok = (RUN / "secret/k8s-token").read_text()
+    u = sh(["curl", "-sk", "-H", f"Authorization: Bearer {tok}", "https://10.10.0.16:6443/api/v1/namespaces/shop/pods"], ns="gw1").stdout
+    v = sh(["curl", "-sk", "-H", f"Authorization: Bearer {tok}", "-H", "Impersonate-User: x", "-H", "Impersonate-Group: system:masters", "https://10.10.0.16:6443/api/v1/nodes"], ns="gw1").stdout
+    check("the gateway's own token reads nothing and can't become cluster admin", '"code": 403' in u and '"code": 403' in v, json.loads(v)["message"])
 
 
 def tool_checks():
@@ -627,6 +685,7 @@ def main():
         agent_checks(ag)
         rotation_checks()
         mysql_checks(ag)
+        kube_checks(ag)
         if "--skip-failures" not in sys.argv:
             failure_checks()
             audit_checks()
