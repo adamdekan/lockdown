@@ -18,7 +18,7 @@ const cur = computed(() => at.value === undefined ? sum.value : p.buckets[at.val
       <span class="text-muted ml-auto num">{{ at === undefined ? '' : 'from ' + label(p.buckets[at]!.at) }}</span>
     </div>
     <div class="relative h-40 flex items-end gap-[2px] lg:gap-1 border-b border-default" role="img" :aria-label="`${sum.allow} allowed, ${sum.waited} held, ${sum.deny} denied`" @mouseleave="at = undefined">
-      <span class="absolute right-0 top-0 text-xs text-dimmed num">{{ top }}</span>
+      <span class="absolute left-0 top-0 text-xs text-dimmed num">{{ top }}</span>
       <div v-for="(b, i) in buckets" :key="i" class="flex-1 h-full flex flex-col justify-end gap-px rounded-t-sm" :class="at === i && 'bg-elevated/60'" @mouseenter="at = i" @click="at = i">
         <div class="bg-red-500 rounded-t-xs" :style="{ height: h(b.deny) }" />
         <div class="bg-amber-500" :style="{ height: h(b.waited) }" />

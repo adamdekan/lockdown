@@ -79,7 +79,7 @@ export function download(name: string, body: BlobPart, type = 'application/octet
 
 const events: Record<string, string> = {
   'session.request': 'Asked for', 'session.start': 'Session opened', 'session.end': 'Session closed', 'session.terminate': 'Session cut', 'http.request': 'API call', 'http.response': 'API answer',
-  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', flow: 'Connection'
+  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', 'secret.rewrap': 'Re-encrypted for the current gateways:', flow: 'Connection'
 }
 export function eventText(e: { type: string, action?: string, resource?: string }) {
   const on = e.resource ? ' ' + (e.type === 'flow' ? 'to ' : e.type.startsWith('secret') ? '' : 'on ') + e.resource : ''
