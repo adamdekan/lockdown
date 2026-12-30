@@ -482,6 +482,8 @@ await check("a credential moves to OpenBao and back, all from the page", async (
   await bob.screenshot({ path: `${shots}/vault-place.png` });
   await btn(d, "Add to draft").click();
   await publish(bob);
+  await toast(bob, "is in force");
+  await bob.getByRole("dialog").waitFor({ state: "detached" });
   await bob.go("/vault", "Vault");
   await c.getByText("secret/apps/tickets").waitFor();
   must(await btn(c, "Store value").count() === 0 && await btn(c, "Rotate now").count() === 0, "it offers to store a value here");
@@ -499,6 +501,8 @@ await check("a credential moves to OpenBao and back, all from the page", async (
   await btn(c, "Keep it here instead: tickets-token").click();
   await btn(bob, "Remove safe").click();
   await publish(bob);
+  await toast(bob, "is in force");
+  await bob.getByRole("dialog").waitFor({ state: "detached" });
   await until("the value from here", works);
 });
 

@@ -9,7 +9,9 @@ const store = 'lockdown-draft'
 // and an admin's signature. A policy holds no secret values.
 export function useDraft() {
   const { net } = useNet()
-  const same = (a?: Doc | null, b?: Doc | null) => JSON.stringify(a) === JSON.stringify(b)
+  // The order of the keys doesn't count: a form adds them in another one than the server.
+  const plain = (d?: Doc | null) => JSON.stringify(d, (_, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : 1)) : v)
+  const same = (a?: Doc | null, b?: Doc | null) => plain(a) === plain(b)
   if (!draft.value) {
     try {
       const s = JSON.parse(sessionStorage.getItem(store) || 'null')
@@ -26,7 +28,7 @@ export function useDraft() {
     return Object.keys(names).filter(k => JSON.stringify(a[k]) !== JSON.stringify(b[k])).map(k => names[k]!)
   })
   function set(d: Doc) {
-    if (!draft.value) base.value = net.value?.policy?.epoch || 0
+    if (!dirty.value) base.value = net.value?.policy?.epoch || 0
     draft.value = d
     sessionStorage.setItem(store, JSON.stringify({ doc: d, base: base.value }))
   }

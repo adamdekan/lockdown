@@ -720,6 +720,10 @@ def cutoff_checks():
     r = sql("alice", "orders-db", "read", "select 'still works'")
     check("sessions work without any control server", "still works" in r.stdout, out(r))
 
+    # A role that can't be dropped now would stay until it expires, and later checks count them.
+    roles = lambda: lab.psql("db", "10.10.0.10", new, "select count(*) from pg_roles where rolname ~ '^ld_[a-z2-7]{16}$'", "orders").stdout.strip()
+    wait("the session's role is gone", lambda: roles() == "0", 10)
+
     # The database can't be reached for a while, so nobody can find out which one is right.
     sh("iptables -I INPUT -p tcp --dport 5432 -j REJECT --reject-with tcp-reset", ns="db")
     lab.control(1)
@@ -753,6 +757,7 @@ def cutoff_checks():
     del lab.NODES["gw3"]
     lab.admin("revoke", "node", "gw3", "--reason", "end of the test", check=False)
     (RUN / "secret/db").write_text(new)
+    check("no session's role stays behind in the database", wait("it", lambda: roles() == "0", 10))
     r = cli("bob", "secret", "rotate", name)
     check("the next rotation works as always", "rotated" in out(r), out(r))
     (RUN / "secret/db").write_text(reveal()["password"])
@@ -1699,7 +1704,7 @@ def approval_checks(ag):
     r = sql("alice", "orders-db", "write", one)
     q = rid(out(r))
     check("a statement that changes data waits, over plain psql", bool(q), out(r))
-    o = out(cli("bob", "requests"))
+    o = wait("the request at bob", lambda: q in (o := out(cli("bob", "requests"))) and o, 5)
     check("the approver reads the statement itself", one in o, o.split(q)[1][:200] if q in o else o)
     approve("bob", q)
     r = sql("alice", "orders-db", "write", one.replace("id = 2", "id > 2"))

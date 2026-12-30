@@ -43,8 +43,8 @@ async function show(n: string) {
     </ul>
     <UModal v-model:open="open" :title="old ? 'Edit ' + old : 'Add a secrets manager'" description="Gateways sign in with their own keys. No password for the manager is stored.">
       <template #body><form id="store" class="space-y-4" autocomplete="off" @submit.prevent="save">
-        <UFormField label="Name" name="n" required><UInput v-model="f.name" required pattern="[a-z0-9][a-z0-9-]*" :disabled="!!old" placeholder="bao" /></UFormField>
-        <UFormField label="Address" name="a" required description="As the gateways reach it, not through this network"><UInput v-model="f.address" required pattern="https://[^/]+/*" placeholder="https://bao.example.internal:8200" /></UFormField>
+        <UFormField label="Name" name="n" required><UInput v-model="f.name" required pattern="[a-z0-9][a-z0-9\-]*" :disabled="!!old" placeholder="bao" /></UFormField>
+        <UFormField label="Address" name="a" required description="As the gateways reach it, not through this network"><UInput v-model="f.address" required pattern="https://[^\/]+\/*" placeholder="https://bao.example.internal:8200" /></UFormField>
         <UFormField label="Read by" name="g" required description="Tag of the gateways"><USelect v-model="f.gateway" :items="gateways" /></UFormField>
         <UFormField label="Certificate authority" name="c" description="PEM. Leave it empty for a public certificate"><UTextarea v-model="f.ca" :rows="4" class="mono" /></UFormField>
         <UFormField label="Namespace" name="ns" description="Only if your manager uses them"><UInput v-model="f.namespace" /></UFormField>
