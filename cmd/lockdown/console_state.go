@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -551,6 +552,19 @@ func findings(st, admin *trust.State, now time.Time) []uiFinding {
 	}
 	if soon > 0 {
 		add("medium", fmt.Sprintf("%d device(s) expire within 14 days", soon), "They lose access when their identity ends. Invite them again before that.", "/devices", "ISO 27001 A.5.16")
+	}
+	for _, s := range d.Stores {
+		if s.Type != "azure" {
+			continue
+		}
+		for _, n := range st.Gateways(s.Gateway) {
+			if p := st.Presence[n.ID]; p != nil && len(p.Certs) > 1 {
+				c, err := x509.ParseCertificate(p.Certs[1])
+				if err == nil {
+					add("medium", n.Name+" has a new certificate for "+s.Name, "The old one ends on "+c.NotAfter.Format("2 January 2006")+". Run the setup commands again before that. If you have, ignore this.", "/vault", "ISO 27001 A.8.24")
+				}
+			}
+		}
 	}
 	for _, s := range d.Secrets {
 		if s.From != nil {

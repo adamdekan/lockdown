@@ -13,17 +13,18 @@ const can = (d: SecretDecl) => rotates(d.kind) && !d.from
 const place = ref<SecretDecl>(), w = reactive({ store: '', mount: '', path: '', kv: '2', user: '', names: {} as Record<string, string> })
 const fieldsOf = (k: string) => k === 'token' ? ['token'] : k.startsWith('ssh') ? ['private_key'] : ['username', 'password']
 const storesFor = (d: SecretDecl) => (doc.value.stores || []).filter(s => s.gateway === d.gateway).map(s => s.name)
+const azure = computed(() => doc.value.stores?.find(s => s.name === w.store)?.type === 'azure')
 function move(d: SecretDecl) {
   const x = d.from
-  Object.assign(w, { store: x?.store || storesFor(d)[0] || '', mount: x?.mount || 'secret', path: x?.path || '', kv: String(x?.kv || 2), user: x?.user || '', names: Object.fromEntries(fieldsOf(d.kind).map(k => [k, x?.names?.[k] || k])) })
+  Object.assign(w, { store: x?.store || storesFor(d)[0] || '', mount: x?.mount || 'secret', path: x?.path || '', kv: String(x?.kv || 2), user: x?.user || '', names: Object.fromEntries(fieldsOf(d.kind).map(k => [k, x?.names?.[k] || (doc.value.stores?.find(s => s.name === (x?.store || storesFor(d)[0]))?.type === 'azure' ? '' : k)])) })
   place.value = d
 }
 function keep() {
   const n = place.value!.name
   edit((d) => {
     const s = d.secrets!.find(x => x.name === n)!
-    const names = Object.fromEntries(Object.entries(w.names).filter(([k, v]) => v.trim() && v !== k && !(k === 'username' && w.user)))
-    s.from = { store: w.store, mount: w.mount.trim(), path: w.path.trim().replace(/^\/+|\/+$/g, ''), kv: Number(w.kv), ...(w.user ? { user: w.user } : {}), ...(Object.keys(names).length ? { names } : {}) }
+    const names = Object.fromEntries(Object.entries(w.names).filter(([k, v]) => v.trim() && (azure.value || v !== k) && !(k === 'username' && w.user)))
+    s.from = { store: w.store, mount: azure.value ? '' : w.mount.trim(), path: w.path.trim().replace(/^\/+|\/+$/g, ''), kv: azure.value ? 0 : Number(w.kv), ...(w.user ? { user: w.user } : {}), ...(Object.keys(names).length ? { names } : {}) }
     delete s.rotate_every
   })
   place.value = undefined
@@ -72,7 +73,7 @@ const setEvery = (n: string, v: string) => edit((d) => { const s = d.secrets!.fi
         </div>
         <dl class="text-sm mt-4 space-y-2">
           <div class="flex justify-between gap-3"><dt class="text-muted">Gateways that can open it</dt><dd>{{ (net.services[d.gateway] || []).join(', ') || 'none' }}</dd></div>
-          <div v-if="d.from" class="flex justify-between gap-3"><dt class="text-muted">Place in {{ d.from.store }}</dt><dd class="mono text-xs break-all text-right">{{ d.from.mount }}/{{ d.from.path }}</dd></div>
+          <div v-if="d.from" class="flex justify-between gap-3"><dt class="text-muted">Place in {{ d.from.store }}</dt><dd class="mono text-xs break-all text-right">{{ d.from.mount ? d.from.mount + '/' : '' }}{{ d.from.path }}</dd></div>
           <div v-else-if="i?.versions.length" class="flex justify-between gap-3"><dt class="text-muted">Last change</dt><dd>{{ ago(i.versions[0]!.created, now) }} by {{ i.versions[0]!.by }}</dd></div>
           <div v-if="can(d)" class="flex justify-between gap-3 items-center"><dt class="text-muted">Automatic rotation</dt><dd><USelect size="sm" class="w-36" :model-value="every(d)" :items="[...new Set([...steps, every(d)])].map(v => ({ label: names[v] || 'Every ' + v, value: v }))" :aria-label="'Rotation of ' + d.name" @update:model-value="v => setEvery(d.name, String(v))" /></dd></div>
         </dl>
@@ -91,9 +92,9 @@ const setEvery = (n: string, v: string) => edit((d) => { const s = d.secrets!.fi
     <UModal :open="!!place" :title="'Take ' + place?.name + ' from a manager'" description="The value stays there. Lockdown keeps only the place." @update:open="v => { if (!v) place = undefined }">
       <template #body><form v-if="place" id="place" class="space-y-4" autocomplete="off" @submit.prevent="keep">
         <UFormField label="Manager" name="st" required><USelect v-model="w.store" :items="storesFor(place)" /></UFormField>
-        <div class="grid sm:grid-cols-2 gap-4"><UFormField label="Mount" name="mo" required><UInput v-model="w.mount" required /></UFormField><UFormField label="Engine" name="kv"><USelect v-model="w.kv" :items="[{ label: 'Key/value, version 2', value: '2' }, { label: 'Key/value, version 1', value: '1' }]" /></UFormField></div>
-        <UFormField label="Path" name="pa" required :description="`As in: bao kv get -mount=${w.mount || 'secret'} PATH`"><UInput v-model="w.path" required placeholder="apps/tickets" /></UFormField>
-        <UFormField v-for="k in Object.keys(w.names)" :key="k" :label="'Name of the ' + k.replace('_', ' ') + ' there'" :name="k"><UInput v-model="w.names[k]" :disabled="k === 'username' && !!w.user" /></UFormField>
+        <div v-if="!azure" class="grid sm:grid-cols-2 gap-4"><UFormField label="Mount" name="mo" required><UInput v-model="w.mount" required /></UFormField><UFormField label="Engine" name="kv"><USelect v-model="w.kv" :items="[{ label: 'Key/value, version 2', value: '2' }, { label: 'Key/value, version 1', value: '1' }]" /></UFormField></div>
+        <UFormField :label="azure ? 'Name of the secret' : 'Path'" name="pa" required :description="azure ? undefined : `As in: bao kv get -mount=${w.mount || 'secret'} PATH`"><UInput v-model="w.path" required :placeholder="azure ? 'tickets' : 'apps/tickets'" /></UFormField>
+        <UFormField v-for="k in Object.keys(w.names)" :key="k" :label="'Name of the ' + k.replace('_', ' ') + ' there'" :name="k" :description="azure ? 'Only if the secret is a JSON object with several values' : undefined"><UInput v-model="w.names[k]" :disabled="k === 'username' && !!w.user" /></UFormField>
         <UFormField v-if="'username' in w.names" label="User name" name="us" description="Only if the manager doesn't hold it"><UInput v-model="w.user" /></UFormField>
       </form></template>
       <template #footer><UButton color="neutral" variant="ghost" @click="place = undefined">Cancel</UButton><UButton type="submit" form="place">Add to draft</UButton></template>

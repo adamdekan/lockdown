@@ -798,6 +798,18 @@ def bao(product, *a, sh_file=None):
     return sh(["env", *env, exe, *a], ns="ops", check=False)
 
 
+def azure():
+    """The stand-in for Entra and Azure Key Vault, see azure_standin.py."""
+    d = RUN / "azure"
+    if not (d / "ca.pem").exists():
+        d.mkdir()
+        sh(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -keyout {d}/ca.key -out {d}/ca.pem -subj /CN=azure-ca -addext keyUsage=critical,keyCertSign")
+        sh(f"openssl req -x509 -CA {d}/ca.pem -CAkey {d}/ca.key -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -keyout {d}/key.pem -out {d}/cert.pem -subj /CN=azure -addext subjectAltName=IP:10.10.0.18 -addext basicConstraints=critical,CA:FALSE")
+    start("azure", "ops", [sys.executable, "-u", ROOT / "azure_standin.py", "serve", d, "10.10.0.18"])
+    wait("the stand-in", lambda: sh("curl -sk -o /dev/null https://10.10.0.18:8444/", ns="ops", check=False).returncode == 0)
+    return d
+
+
 def bucket():
     """S3 storage with versions and object lock: the Versity gateway, an independent implementation."""
     if not S3.exists():

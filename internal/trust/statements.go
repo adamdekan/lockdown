@@ -271,6 +271,7 @@ type Presence struct {
 	Version   string           `json:"version,omitempty"`
 	Reads     int              `json:"reads,omitempty"`  // highest policy format, see policy.Format
 	Behind    bool             `json:"behind,omitempty"` // can't read the policy and gives no access, others are to be preferred
+	Certs     [][]byte         `json:"certs,omitempty"`  // of a gateway that signs in to an Azure Key Vault, the newest first
 	At        time.Time        `json:"at"`
 }
 

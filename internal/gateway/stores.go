@@ -48,6 +48,9 @@ type storeCache struct {
 	mu      sync.Mutex
 	secrets map[string]*stored
 	logins  map[string]*login
+
+	certMu sync.Mutex
+	certs  []azureCert
 }
 
 func entry[T any](mu *sync.Mutex, m *map[string]*T, name string) *T {
@@ -88,6 +91,9 @@ type storeRefused struct {
 
 func (e *storeRefused) Error() string { return fmt.Sprintf("the store answered %d: %s", e.code, e.msg) }
 
+// final says that the store decided this, and isn't just in trouble.
+func (e *storeRefused) final() bool { return e.code < 500 && e.code != http.StatusTooManyRequests }
+
 // fromStore reads a secret that stays in the company's own secrets manager.
 func (g *Gateway) fromStore(d *policy.Secret, s *policy.Store) (map[string]string, error) {
 	b, _ := json.Marshal([]any{d, s})
@@ -124,7 +130,7 @@ func (g *Gateway) fromStore(d *policy.Secret, s *policy.Store) (map[string]strin
 	}
 	c.err, c.failed = fmt.Errorf("%s: %w", s.Name, err), time.Now()
 	var no *storeRefused
-	if errors.As(err, &no) && no.code < 500 && no.code != http.StatusTooManyRequests {
+	if errors.As(err, &no) && no.final() {
 		c.fields = nil // the store took the right away, or the secret is gone
 	}
 	if time.Since(c.told) > time.Minute {
@@ -151,26 +157,39 @@ func (g *Gateway) readStore(ctx context.Context, d *policy.Secret, s *policy.Sto
 	}
 	t := &http.Transport{TLSClientConfig: tc, ForceAttemptHTTP2: true, DisableKeepAlives: true, TLSHandshakeTimeout: 5 * time.Second}
 	c := &storeClient{store: s, http: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	l := entry(&g.stores.mu, &g.stores.logins, s.Name)
+	for again := false; ; again = true {
+		tok, err := g.signIn(ctx, c, l, again)
+		if err != nil {
+			return nil, "", fmt.Errorf("sign in: %w", err)
+		}
+		read, unknown := c.vaultRead, http.StatusForbidden
+		if s.Type == "azure" {
+			read, unknown = c.azureRead, http.StatusUnauthorized
+		}
+		in, version, err := read(ctx, tok, d)
+		var no *storeRefused
+		if !again && errors.As(err, &no) && no.code == unknown {
+			continue // the answer can also mean that the token is no longer known
+		}
+		if err != nil {
+			return nil, version, err
+		}
+		f, err := storeFields(d, in)
+		return f, version, err
+	}
+}
+
+// vaultRead returns what a key/value engine holds at a path, and its version.
+func (c *storeClient) vaultRead(ctx context.Context, tok string, d *policy.Secret) (map[string]any, string, error) {
 	path := d.From.Mount + "/" + d.From.Path
 	if d.From.KV == 2 {
 		path = d.From.Mount + "/data/" + d.From.Path
 	}
-	l := entry(&g.stores.mu, &g.stores.logins, s.Name)
 	var got struct {
 		Data json.RawMessage `json:"data"`
 	}
-	for again := false; ; again = true {
-		var tok string
-		if tok, err = g.signIn(ctx, c, l, again); err != nil {
-			return nil, "", fmt.Errorf("sign in: %w", err)
-		}
-		err = c.call(ctx, "GET", path, tok, nil, &got)
-		var no *storeRefused
-		if again || !errors.As(err, &no) || no.code != http.StatusForbidden {
-			break // a refusal can also mean that the token is no longer known
-		}
-	}
-	if err != nil {
+	if err := c.vault(ctx, "GET", path, tok, nil, &got); err != nil {
 		return nil, "", err
 	}
 	version := ""
@@ -190,8 +209,7 @@ func (g *Gateway) readStore(ctx context.Context, d *policy.Secret, s *policy.Sto
 	if json.Unmarshal(got.Data, &in) != nil || in == nil {
 		return nil, version, &storeRefused{http.StatusNotFound, "the secret is empty or deleted"}
 	}
-	f, err := storeFields(d, in)
-	return f, version, err
+	return in, version, nil
 }
 
 func storeFields(d *policy.Secret, in map[string]any) (map[string]string, error) {
@@ -231,10 +249,24 @@ func (g *Gateway) signIn(ctx context.Context, c *storeClient, l *login, anew boo
 	}
 	l.token = ""
 	now := time.Now()
+	in := g.vaultSignIn
+	if c.store.Type == "azure" {
+		in = g.azureSignIn
+	}
+	tok, ttl, err := in(ctx, c)
+	if err != nil {
+		return "", err
+	}
+	l.key, l.token, l.until = string(b), tok, now.Add(min(ttl/2, 10*time.Minute))
+	return tok, nil
+}
+
+func (g *Gateway) vaultSignIn(ctx context.Context, c *storeClient) (string, time.Duration, error) {
+	now := time.Now()
 	jwt, err := g.Key.JWT(map[string]any{"iss": StoreIssuer(g.Ledger.State().Net), "sub": g.Self.ID, "name": g.Self.Name, "aud": c.store.Address,
 		"iat": now.Unix(), "nbf": now.Add(-5 * time.Second).Unix(), "exp": now.Add(time.Minute).Unix(), "jti": trust.NewID()})
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	var out struct {
 		Auth struct {
@@ -242,15 +274,13 @@ func (g *Gateway) signIn(ctx context.Context, c *storeClient, l *login, anew boo
 			TTL   int64  `json:"lease_duration"`
 		} `json:"auth"`
 	}
-	if err := c.call(ctx, "POST", "auth/"+c.store.Auth+"/login", "", map[string]string{"role": c.store.Role, "jwt": jwt}, &out); err != nil {
-		return "", err
+	if err := c.vault(ctx, "POST", "auth/"+c.store.Auth+"/login", "", map[string]string{"role": c.store.Role, "jwt": jwt}, &out); err != nil {
+		return "", 0, err
 	}
 	if out.Auth.Token == "" {
-		return "", errors.New("the store gave no token")
+		return "", 0, errors.New("the store gave no token")
 	}
-	l.key, l.token = string(b), out.Auth.Token
-	l.until = now.Add(min(time.Duration(out.Auth.TTL)*time.Second/2, 10*time.Minute))
-	return l.token, nil
+	return out.Auth.Token, time.Duration(out.Auth.TTL) * time.Second, nil
 }
 
 // StoreIssuer names a network in the tokens that its gateways sign.
@@ -261,24 +291,28 @@ type storeClient struct {
 	http  *http.Client
 }
 
-func (c *storeClient) call(ctx context.Context, method, path, token string, body, out any) error {
-	u := &url.URL{Path: "/v1/" + path}
-	var rd io.Reader
-	if body != nil {
-		b, _ := json.Marshal(body)
-		rd = bytes.NewReader(b)
+// vault calls the API of OpenBao and HashiCorp Vault.
+func (c *storeClient) vault(ctx context.Context, method, path, token string, body, out any) error {
+	h := http.Header{"X-Vault-Request": {"true"}}
+	if token != "" {
+		h.Set("X-Vault-Token", token)
 	}
-	r, err := http.NewRequestWithContext(ctx, method, c.store.Address+u.EscapedPath(), rd)
+	if c.store.Namespace != "" {
+		h.Set("X-Vault-Namespace", c.store.Namespace)
+	}
+	var b []byte
+	if body != nil {
+		b, _ = json.Marshal(body)
+	}
+	return c.call(ctx, method, c.store.Address+(&url.URL{Path: "/v1/" + path}).EscapedPath(), h, b, out)
+}
+
+func (c *storeClient) call(ctx context.Context, method, to string, h http.Header, body []byte, out any) error {
+	r, err := http.NewRequestWithContext(ctx, method, to, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	r.Header.Set("X-Vault-Request", "true")
-	if token != "" {
-		r.Header.Set("X-Vault-Token", token)
-	}
-	if c.store.Namespace != "" {
-		r.Header.Set("X-Vault-Namespace", c.store.Namespace)
-	}
+	r.Header = h
 	w, err := c.http.Do(r)
 	if err != nil {
 		return err
@@ -296,13 +330,16 @@ func (c *storeClient) call(ctx context.Context, method, path, token string, body
 			Errors []string `json:"errors"`
 		}
 		json.Unmarshal(b, &e)
-		msg := trust.Printable(strings.Join(strings.Fields(strings.Join(e.Errors, " ")), " "))
+		msg := trust.Printable(strings.Join(strings.Fields(cmp.Or(strings.Join(e.Errors, " "), azureError(b))), " "))
 		if len(msg) > 300 {
 			msg = msg[:300]
 		}
 		return &storeRefused{w.StatusCode, cmp.Or(msg, http.StatusText(w.StatusCode))}
 	}
-	return json.Unmarshal(b, out)
+	if json.Unmarshal(b, out) != nil {
+		return errors.New("the answer isn't what this kind of store gives") // the error of the parser could quote it
+	}
+	return nil
 }
 
 // StoreSetup prints the commands that let the gateways of a store read exactly
@@ -312,6 +349,9 @@ func StoreSetup(st *trust.State, name string) (string, error) {
 	s := st.Policy.Store(name)
 	if s == nil {
 		return "", fmt.Errorf("store %q is not declared in the policy", name)
+	}
+	if s.Type == "azure" {
+		return azureSetup(st, s)
 	}
 	var keys []string
 	var who []string

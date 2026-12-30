@@ -692,6 +692,89 @@ def store_checks(product="bao"):
     check("back to the value that Lockdown keeps", "disk" in wait("it", lambda: (r := ag_curl("http://tickets/tickets")) and "disk" in r and r, 10), "")
 
 
+def azure_checks():
+    section("Azure Key Vault, a stand-in written from Microsoft's documentation: the same rules, another way to sign in")
+    import azure_standin as azure
+    d = lab.azure()
+    token = (RUN / "secret/tickets-token").read_text().strip()
+    mark = token + "-only-in-azure"
+    ca = "".join("      " + x + "\n" for x in (d / "ca.pem").read_text().splitlines())
+    how = {"certificate": f"tenant: {azure.TENANT}\n    authority: https://10.10.0.18:8443", "managed": "auth: managed"}
+    old = (RUN / "policy.yaml").read_text()
+    a, b = '  - {name: tickets-token, kind: token, gateway: "tag:gw"}', '  - {name: orders-admin, kind: postgres, gateway: "tag:gw", resource: orders-db}'
+    assert a in old and b in old
+    text = old.replace(a, '  - {name: tickets-token, kind: token, gateway: "tag:gw", from: {store: kv, path: tickets}}')
+    text = text.replace(b, '  - {name: orders-admin, kind: postgres, gateway: "tag:gw", from: {store: kv, path: orders-db, names: {username: user, password: pw}}}')
+    for k, v in how.items():
+        x = f"stores:\n  - name: kv\n    type: azure\n    address: https://10.10.0.18:8444\n    gateway: tag:gw\n    client: {azure.CLIENT}\n    {v}\n    tls:\n     ca: |\n{ca}"
+        (RUN / f"policy.{k}.yaml").write_text(text.replace("\nsecrets:\n", "\n" + x + "secrets:\n", 1))
+
+    def publish(f):
+        e = status("gw1")["Policy"]
+        lab.admin("policy", "apply", f)
+        wait("the policy at both gateways", lambda: all(status(g)["Policy"] > e for g in ("gw1", "gw2")))
+    began = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    reads = lambda ok="ok": [e for e in map(json.loads, cli("bob", "audit", "tail").stdout.splitlines()) if e["type"] == "secret.read" and e["outcome"] == ok and e["time"] > began]
+    tickets = lambda: ag_curl("http://tickets/tickets")
+    azure.put(d, "tickets", mark)
+    azure.put(d, "orders-db", json.dumps({"user": "postgres", "pw": (RUN / "secret/db").read_text()}))
+    azure.put(d, "other", "not for gateways")
+    cli("alice", "task", "triage-bot", "--purpose", "read tickets", "--resources", "tickets", "--for", "30m", "--passphrase-file", RUN / "secret/pass")
+    wait("the task", lambda: "disk" in tickets(), 10)
+    publish(RUN / "policy.certificate.yaml")
+    r = tickets()
+    check("before Azure knows the gateways, nobody gets in", "disk" not in r and "not available" in r, r)
+    e = wait("the log", lambda: reads("error"), 10)[-1]
+    check("the log says why", "sign in" in e["detail"]["error"] and "AADSTS700027" in e["detail"]["error"], e["detail"])
+    setup = wait("both certificates", lambda: (r := lab.admin("store-setup", "kv", check=False)).returncode == 0 and r.stdout, 20)
+    (d / "bin").mkdir()
+    (d / "bin/az").write_text(f'#!/bin/sh\nexec {sys.executable} {lab.ROOT / "azure_standin.py"} az "$@"\n')
+    (d / "bin/az").chmod(0o755)
+    (d / "setup.sh").write_text(setup)
+    r = sh(["env", f"AZ_DIR={d}", f"PATH={d}/bin:{os.environ['PATH']}", "bash", "-e", d / "setup.sh"], cwd=d, check=False)
+    s = azure.load(d)
+    check("the printed commands register both gateways and give them exactly their two secrets", r.returncode == 0 and len(s["certs"]) == 2 and sorted(s["roles"]) == ["orders-db", "tickets"] and "PRIVATE" not in setup, out(r))
+    time.sleep(2.1)
+    r = tickets()
+    check("an agent's call carries the value from the key vault", "bad token" in r, "the API refuses this value on purpose: " + r)
+    azure.put(d, "tickets", token)
+    t = time.time()
+    wait("the new value", lambda: "disk" in tickets(), 70, 1)
+    check("a new version of the secret is used within a minute", True, f"after {time.time() - t:.0f}s")
+    r = sql("alice", "orders-db", "read", "select 'from the key vault'")
+    check("a database account from one secret with several values works", "from the key vault" in r.stdout, out(r))
+    x = [cli("alice", "secret", "reveal", "tickets-token"), ld("secret", "reveal", "tickets-token", "--dir", RUN / "node/agent", ns="agent", check=False)]
+    check("neither the agent nor a person without the right can see it", all(r.returncode != 0 and token not in out(r) for r in x), out(x[1]))
+    x = [cli("bob", "secret", "rotate", "orders-admin"), lab.admin("breakglass", "tickets-token", check=False)]
+    check("rotating and break glass say where the value is", "stays in kv" in out(x[0]) and "az keyvault secret show --id https://10.10.0.18:8444/secrets/tickets" in out(x[1]), [out(r) for r in x])
+    disk = [str(f) for g in ("gw1", "gw2") for f in (RUN / "node" / g).rglob("*") if f.is_file() and mark.encode() in f.read_bytes()]
+    check("the value is on no gateway's disk and not in the log", not disk and mark not in cli("bob", "audit", "tail").stdout and mark not in "".join((RUN / f"log/{g}.log").read_text() for g in ("gw1", "gw2")), disk)
+    keys = [(RUN / "node" / g / "azure.pem").stat().st_mode & 0o777 for g in ("gw1", "gw2")]
+    seen = json.dumps([status(h) for h in ("alice", "gw1")])
+    check("each gateway's key for Azure stays with it", keys == [0o600] * 2 and "PRIVATE" not in seen and dbq("select count(*) from items where convert_from(data, 'UTF8') like '%PRIVATE KEY%'") == "0", keys)
+    azure.put(d, "tickets", token, enabled=False)
+    t = time.time()
+    wait("the refusal", lambda: "not available" in tickets(), 75, 1)
+    check("a disabled secret ends the use within a minute", "SecretDisabled" in reads("error")[-1]["detail"]["error"], f"after {time.time() - t:.0f}s: {reads('error')[-1]['detail']['error'][:120]}")
+    azure.put(d, "tickets", token)
+    wait("it works again", lambda: "disk" in tickets(), 20, 1)
+
+    # A machine in Azure has an identity of its own, so nothing is kept at the gateway.
+    for g in ("gw1", "gw2"):
+        sh("ip addr add 169.254.169.254/32 dev lo", ns=NODES[g][0])
+        start(f"machine-{g}", NODES[g][0], [sys.executable, "-u", lab.ROOT / "azure_standin.py", "machine", d, azure.CLIENT])
+    s = azure.load(d)
+    azure.save(d, s | {"certs": []})
+    publish(RUN / "policy.managed.yaml")
+    check("with the identity of the machine it works without a certificate", "disk" in wait("it", lambda: (r := tickets()) and "disk" in r and r, 20), lab.admin("store-setup", "kv").stdout.splitlines()[2])
+    publish(RUN / "policy.yaml")
+    for x in ("azure", "machine-gw1", "machine-gw2"):
+        stop(x)
+    for g in ("gw1", "gw2"):
+        sh("ip addr del 169.254.169.254/32 dev lo", ns=NODES[g][0])
+    check("back to the value that Lockdown keeps", "disk" in wait("it", lambda: (r := tickets()) and "disk" in r and r, 10), "")
+
+
 def cutoff_checks():
     section("Everything goes down in the middle of a password change")
     name = "orders-admin"
@@ -2150,6 +2233,7 @@ def main():
         store_checks()
         if os.environ.get("LOCKDOWN_VAULT"):  # it has a licence of its own, so only when asked for
             store_checks("vault")
+        azure_checks()
         cutoff_checks()
         mysql_checks(ag)
         kube_checks(ag)

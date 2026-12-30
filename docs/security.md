@@ -38,6 +38,9 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 - **Secrets in your own manager** (`stores`). The gateways can read what the manager lets them read, and hold it in memory for up to five minutes.
   - **A stolen gateway:** `lockdown admin revoke` ends its access to the network, not to the manager. Its key works there until
     you run the commands of `lockdown admin store-setup` again. Do that at once, and change the secrets it could read.
+  - **Azure:** a token that a stolen gateway holds stays good for up to 90 minutes after its certificate is gone. To end it sooner,
+    take the roles away from the application until the other gateways have new ones. Azure can take minutes to apply a change of roles.
+  - **Azure, managed identity:** every program on the gateway's machine can use it. Run nothing else there.
   - A right that you take away in the manager counts after a minute at most. Sessions that are open go on.
   - The gateways reach the manager on their own network path. If it is down for longer than five minutes, these resources are closed.
   - Break glass can't open such a secret. Have a way into the manager that doesn't need Lockdown.

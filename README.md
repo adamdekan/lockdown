@@ -314,7 +314,7 @@ Or open the resource in the console and press Accept. It goes into your draft, a
 
 ### Secrets that stay in your own manager
 
-A company with OpenBao or HashiCorp Vault doesn't need a second place for its credentials. The policy then holds only where a
+A company with OpenBao, HashiCorp Vault or Azure Key Vault doesn't need a second place for its credentials. The policy then holds only where a
 secret is. A gateway reads it when somebody uses the resource, and agents never see it, as with secrets kept here.
 
 ```yaml
@@ -345,6 +345,30 @@ An admin of OpenBao runs what it prints. The console does the same under Vault, 
 - **Run the commands again** when a gateway joins or is revoked, and when the policy names other secrets.
 - Update all gateways first: one before 0.1.4 can't read such a policy and closes.
 - Only key/value secrets can be read, no dynamic ones.
+
+**Azure Key Vault** works the same way, with these differences:
+
+```yaml
+stores:
+  - name: kv
+    type: azure
+    address: https://NAME.vault.azure.net
+    gateway: tag:gw
+    tenant: 11111111-2222-3333-4444-555555555555     # of Microsoft Entra
+    client: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee     # an app registration that nothing else uses
+secrets:
+  - {name: tickets-token, kind: token, gateway: "tag:gw", from: {store: kv, path: tickets}}
+  - {name: orders-admin, kind: postgres, gateway: "tag:gw", from: {store: kv, path: orders-db, user: app}}
+```
+
+- **Sign-in.** Entra doesn't accept the keys that gateways have, so each gateway makes an RSA key and a certificate for this alone.
+  The key never leaves it. The setup commands register the certificates. A new one follows once a year, 60 days early, and the
+  console reminds you. For gateways in Azure, `auth: managed` uses the identity of the machine instead, and nothing is kept.
+- **A secret is one text.** With `user`, it is the password. With `names`, it is a JSON object: `names: {username: user, password: pw}`.
+- **The key vault must use roles** (Azure RBAC). The commands give the application a read role on each named secret, nothing wider.
+- Not supported: Azure Arc, workload identity in AKS, and Managed HSM. Update all gateways to 0.1.5 first.
+- **Not tested with real Azure.** The tests use a stand-in written from Microsoft's documentation. Microsoft's own Python libraries work
+  with it too (`e2e/azure_sdk_test.py`). Try it with a harmless secret first.
 
 ### Approvals with a hardware key
 

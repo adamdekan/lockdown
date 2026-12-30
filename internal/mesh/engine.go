@@ -4,6 +4,7 @@ package mesh
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -59,6 +60,8 @@ type Engine struct {
 	conns  sync.Map // open connections made with Dial
 
 	mu       sync.Mutex
+	certs    [][]byte
+	certSum  [32]byte
 	peers    map[string]*Peer // by node id
 	allowed  map[string][]netip.Prefix
 	active   map[string]string // tag -> chosen gateway or router
@@ -245,13 +248,26 @@ func (e *Engine) Republish() {
 	e.Kick()
 }
 
+// SetCerts says which certificates of this gateway others should see.
+func (e *Engine) SetCerts(certs [][]byte) {
+	sum := sha256.Sum256(slices.Concat(certs...))
+	e.mu.Lock()
+	same := e.certSum == sum || len(certs) == 0 && len(e.certs) == 0
+	e.certs, e.certSum = certs, sum
+	e.mu.Unlock()
+	if !same {
+		e.Kick()
+	}
+}
+
 func (e *Engine) publish() {
 	eps := e.endpoints()
 	kem := e.kem.public()
 	e.mu.Lock()
 	home := e.home
 	behind := e.ledger.State().Unread != ""
-	sig := fmt.Sprint(eps, home, kem[:16], behind)
+	certs := e.certs
+	sig := fmt.Sprint(eps, home, kem[:16], behind, e.certSum)
 	due := sig != e.lastPres && time.Since(e.lastPub) > 300*time.Millisecond
 	if due {
 		e.lastPres, e.lastPub = sig, time.Now()
@@ -261,7 +277,7 @@ func (e *Engine) publish() {
 		return
 	}
 	env, err := trust.Sign(e.net, trust.KPresence, &trust.Presence{Node: e.cfg.Self.ID, Endpoints: eps, Relay: home,
-		Disco: base64.RawURLEncoding.EncodeToString(e.bind.DiscoPub[:]), KEM: kem, OS: runtime.GOOS, Version: Version, Reads: policy.Format, Behind: behind, At: time.Now()}, e.cfg.SignKey)
+		Disco: base64.RawURLEncoding.EncodeToString(e.bind.DiscoPub[:]), KEM: kem, OS: runtime.GOOS, Version: Version, Reads: policy.Format, Behind: behind, Certs: certs, At: time.Now()}, e.cfg.SignKey)
 	if err != nil {
 		return
 	}

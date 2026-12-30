@@ -28,7 +28,7 @@ auditors:
 #   lockdown admin secret put demo-token --value-file FILE
 secrets:
   - {name: demo-token, kind: token, gateway: "tag:gw"}
-  # Or leave it in OpenBao or HashiCorp Vault, see "Secrets that stay in your own manager" in the README:
+  # Or leave it in OpenBao, HashiCorp Vault or Azure Key Vault, see "Secrets that stay in your own manager" in the README:
   # - {name: demo-token, kind: token, gateway: "tag:gw", from: {store: bao, mount: secret, path: apps/demo}}
 # stores:
 #   - {name: bao, type: vault, address: "https://bao.example.internal:8200", gateway: "tag:gw"}

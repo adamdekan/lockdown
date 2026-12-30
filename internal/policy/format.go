@@ -10,8 +10,9 @@ import (
 // Nodes say in their presence which one they can read. Version 0.1.1 and older
 // say nothing and count as 1. Format 5 added nothing here, it says that a
 // gateway knows the limits of tasks (trust.NeedsTaskLimits). Format 6 has the
-// accepted tools of MCP servers, format 7 secrets that stay in another manager.
-const Format = 7
+// accepted tools of MCP servers, format 7 secrets that stay in another manager,
+// format 8 those in an Azure Key Vault.
+const Format = 8
 
 // since says which parts of a policy need a newer format than 1. A part is a
 // field, or a field and its value: "resources.type=mssql". A test fails when a
@@ -28,6 +29,10 @@ var since = map[string]int{
 	"resources.tools":   6,
 	"stores":            7,
 	"secrets.from":      7,
+	"stores.type=azure": 8,
+	"stores.tenant":     8,
+	"stores.client":     8,
+	"stores.authority":  8,
 }
 
 // Needed returns the lowest format that can express the document, and what in

@@ -380,7 +380,9 @@ func cmdAdmin(ctx context.Context, args []string) error {
 		fmt.Printf("%s %s revoked\n", f.arg(0), f.arg(1))
 		if n := cmp.Or(st.ByName(f.arg(1)), st.Nodes[f.arg(1)]); f.arg(0) == "node" && n != nil && n.Kind == "gateway" && st.Policy != nil {
 			for _, s := range st.Policy.Stores {
-				if n.HasTag(s.Gateway) {
+				if n.HasTag(s.Gateway) && s.Auth == "managed" {
+					fmt.Printf("%s still accepts the managed identity of its machine. Take it away in Azure\n", s.Name)
+				} else if n.HasTag(s.Gateway) {
 					fmt.Printf("%s still accepts its key. Remove it there now: lockdown admin store-setup %s\n", s.Name, s.Name)
 				}
 			}
@@ -803,7 +805,7 @@ func (a *adminCtx) putSecret(ctx context.Context, d *policy.Secret, m map[string
 func showSecret(st *trust.State, id age.Identity, name string) error {
 	if st.Policy != nil {
 		if d := st.Policy.Secret(name); d != nil && d.From != nil {
-			return fmt.Errorf("%s isn't in Lockdown. Read it at %s: bao kv get -mount=%s %q", name, st.Policy.Store(d.From.Store).Address, d.From.Mount, d.From.Path)
+			return fmt.Errorf("%s isn't in Lockdown. Read it with: %s", name, st.Policy.Store(d.From.Store).Command(d.From))
 		}
 	}
 	vs, err := st.OpenSecret(name, id)

@@ -194,6 +194,7 @@ func (g *Gateway) vaultLoop(ctx context.Context) {
 		if st.Policy == nil || st.Unread != "" || st.LiveNode(g.Self.ID) == nil {
 			continue
 		}
+		g.showAzureCerts(st)
 		for _, d := range st.Policy.Secrets {
 			if !g.Self.HasTag(d.Gateway) || d.From != nil {
 				continue
