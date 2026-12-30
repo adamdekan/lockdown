@@ -35,6 +35,14 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   - An access token is valid for 10 minutes for one address. A refresh token changes with every use, and a copied one ends the sign-in.
   - A program on your computer can claim any name before the login. Go on only if you have just started it.
   - The login is checked by this machine, not by the gateways. The gateways check the agent, its task and its approvals.
+- **Secrets in your own manager** (`stores`). The gateways can read what the manager lets them read, and hold it in memory for up to five minutes.
+  - **A stolen gateway:** `lockdown admin revoke` ends its access to the network, not to the manager. Its key works there until
+    you run the commands of `lockdown admin store-setup` again. Do that at once, and change the secrets it could read.
+  - A right that you take away in the manager counts after a minute at most. Sessions that are open go on.
+  - The gateways reach the manager on their own network path. If it is down for longer than five minutes, these resources are closed.
+  - Break glass can't open such a secret. Have a way into the manager that doesn't need Lockdown.
+- **A rotation that is cut off** by an outage leaves two values, and nobody knows at first which one the target accepted.
+  Both are kept, shown and marked, also by break glass. The gateway tries them as soon as it reaches the target, and keeps the right one.
 - **Withheld revocations.** `offline_max` in the policy (24 hours by default, set it
   lower for critical systems) ends access when a gateway reaches **no** control server.
   It doesn't help against a **hostile** one that answers but leaves out a revocation. If you

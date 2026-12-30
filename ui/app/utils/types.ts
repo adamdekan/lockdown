@@ -20,7 +20,9 @@ export interface Resource {
   vip4?: string
   vip6?: string
 }
-export interface SecretDecl { name: string, kind: string, gateway: string, rotate_every?: string, resource?: string, tags?: string[] }
+export interface SecretDecl { name: string, kind: string, gateway: string, rotate_every?: string, resource?: string, tags?: string[], from?: From }
+export interface From { store: string, mount: string, path: string, kv: number, user?: string, names?: Record<string, string> }
+export interface Store { name: string, type: string, address: string, gateway: string, tls?: { mode?: string, ca?: string, server_name?: string }, auth: string, role: string, namespace?: string }
 export interface Route { name: string, cidr: string, via: string, tags?: string[] }
 export interface PolicyTest { as: string, tags?: string[], action: string, resource: string, with?: Record<string, unknown>, expect: string }
 export interface SecurityKey { user: string, name: string, id: string, key: string, phone?: string }
@@ -39,6 +41,7 @@ export interface Doc {
   auditors?: { user: string, recipient: string }[]
   resources?: Resource[]
   secrets?: SecretDecl[]
+  stores?: Store[]
   routes?: Route[]
   phones?: Phone[]
   security_keys?: SecurityKey[]

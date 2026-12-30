@@ -10,8 +10,8 @@ import (
 // Nodes say in their presence which one they can read. Version 0.1.1 and older
 // say nothing and count as 1. Format 5 added nothing here, it says that a
 // gateway knows the limits of tasks (trust.NeedsTaskLimits). Format 6 has the
-// accepted tools of MCP servers.
-const Format = 6
+// accepted tools of MCP servers, format 7 secrets that stay in another manager.
+const Format = 7
 
 // since says which parts of a policy need a newer format than 1. A part is a
 // field, or a field and its value: "resources.type=mssql". A test fails when a
@@ -26,6 +26,8 @@ var since = map[string]int{
 	"oidc.groups_age":   3,
 	"oidc.groups_claim": 3,
 	"resources.tools":   6,
+	"stores":            7,
+	"secrets.from":      7,
 }
 
 // Needed returns the lowest format that can express the document, and what in

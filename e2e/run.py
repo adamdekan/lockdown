@@ -3,6 +3,7 @@
 targets and real traffic. Every check prints what was observed.
 
 usage: run.py [--keep] [--no-up]"""
+import datetime
 import hashlib
 import html
 import json
@@ -604,6 +605,93 @@ def rotation_checks():
     check("SSH key rotated on the server, old key removed, access works", "rotated" in out(r) and before.split()[1] not in after and "lab-legacy" in x.stdout, f"{out(r)} {out(x)}")
 
 
+def store_checks(product="bao"):
+    section({"bao": "OpenBao", "vault": "HashiCorp Vault"}[product] + ": credentials stay there, gateways read them, agents never see them")
+    d = lab.store(product)
+    bao = lambda *a, **kw: lab.bao(product, *a, **kw)
+    token = (RUN / "secret/tickets-token").read_text().strip()
+    addr = "https://10.10.0.18:8200"
+    text = (RUN / "policy.yaml").read_text()
+    ca = "".join("      " + x + "\n" for x in (d / "ca.pem").read_text().splitlines())
+    stores = f"""stores:
+  - name: safe
+    type: vault
+    address: {addr}
+    gateway: tag:gw
+    tls:
+     ca: |
+{ca}"""
+    a, b = '  - {name: tickets-token, kind: token, gateway: "tag:gw"}', '  - {name: orders-admin, kind: postgres, gateway: "tag:gw", resource: orders-db}'
+    assert a in text and b in text
+    text = text.replace(a, '  - {name: tickets-token, kind: token, gateway: "tag:gw", from: {store: safe, mount: secret, path: apps/tickets, names: {token: value}}}')
+    text = text.replace(b, '  - {name: orders-admin, kind: postgres, gateway: "tag:gw", from: {store: safe, mount: old, path: db/orders, kv: 1, user: postgres, names: {password: pw}}}')
+    (RUN / "policy.store.yaml").write_text(text.replace("\nsecrets:\n", "\n" + stores + "secrets:\n", 1))
+
+    def publish(f):
+        e = status("gw1")["Policy"]
+        lab.admin("policy", "apply", f)
+        wait("the policy at both gateways", lambda: all(status(g)["Policy"] > e for g in ("gw1", "gw2")))
+    began = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    reads = lambda ok="ok": [e for e in map(json.loads, cli("bob", "audit", "tail").stdout.splitlines()) if e["type"] == "secret.read" and e["outcome"] == ok and e["time"] > began]
+    mark = token + "-only-in-the-store"
+    bao("secrets", "enable", "-path=secret", "-version=2", "kv")
+    bao("secrets", "enable", "-path=old", "-version=1", "kv")
+    bao("kv", "put", "-mount=secret", "apps/tickets", "value=" + mark)
+    bao("kv", "put", "-mount=secret", "apps/other", "value=not for gateways")
+    bao("kv", "put", "-mount=old", "db/orders", "pw=" + (RUN / "secret/db").read_text())
+    cli("alice", "task", "triage-bot", "--purpose", "read tickets", "--resources", "tickets", "--for", "30m", "--passphrase-file", RUN / "secret/pass")
+    wait("the task", lambda: "disk" in ag_curl("http://tickets/tickets"), 10)
+    publish(RUN / "policy.store.yaml")
+    r = ag_curl("http://tickets/tickets")
+    check("before the store knows the gateways, nobody gets in", "disk" not in r and "not available" in r, r)
+    e = wait("the log", lambda: reads("error"), 10)[-1]
+    check("the log says why", e["resource"] == "tickets-token" and "sign in" in e["detail"]["error"], e["detail"])
+    setup = lab.admin("store-setup", "safe").stdout
+    (d / "setup.sh").write_text(setup)
+    r = bao(sh_file=d / "setup.sh")
+    check("the printed commands let exactly the two gateways in", setup.count("BEGIN PUBLIC KEY") == 2 and "gw1 and gw2" in setup.replace("gw2 and gw1", "gw1 and gw2") and r.returncode == 0, out(r))
+    time.sleep(2.1)
+    r = ag_curl("http://tickets/tickets")
+    check("an agent's call carries the value from the store", "bad token" in r, "the API refuses this value on purpose: " + r)
+    bao("kv", "put", "-mount=secret", "apps/tickets", "value=" + token)
+    t = time.time()
+    wait("the new value", lambda: "disk" in ag_curl("http://tickets/tickets"), 70, 1)
+    check("a value changed in the store is used within a minute", True, f"after {time.time() - t:.0f}s")
+    x = [cli("alice", "secret", "reveal", "tickets-token"), ld("secret", "reveal", "tickets-token", "--dir", RUN / "node/agent", ns="agent", check=False)]
+    check("neither the agent nor a person without the right can see it", all(r.returncode != 0 and token not in out(r) for r in x), out(x[1]))
+    r = cli("bob", "secret", "reveal", "tickets-token")
+    check("a person with the right can", json.loads(r.stdout) == {"token": token})
+    r = sql("alice", "orders-db", "read", "select 'from the store'")
+    check("a database account from an engine of version 1 works, with other names", "from the store" in r.stdout, out(r))
+    r = cli("bob", "secret", "rotate", "orders-admin")
+    x = lab.admin("secret", "put", "tickets-token", "--value-file", RUN / "secret/tickets-token", check=False)
+    y = lab.admin("breakglass", "tickets-token", check=False)
+    check("rotating, storing and break glass say where the value is", all("safe" in out(z) for z in (r, x)) and "bao kv get -mount=secret" in out(y), [out(r), out(x), out(y)])
+    disk = [str(f) for g in ("gw1", "gw2") for f in (RUN / "node" / g).rglob("*") if f.is_file() and mark.encode() in f.read_bytes()]
+    check("the value of the store is on no gateway's disk and not in the log", not disk and mark not in cli("bob", "audit", "tail").stdout and mark not in "".join((RUN / f"log/{g}.log").read_text() for g in ("gw1", "gw2")), disk)
+    ev = reads()
+    check("the log names each time a gateway read it", ev and {e["resource"] for e in ev} == {"tickets-token", "orders-admin"} and {e["detail"].get("version") for e in ev} >= {"1", "2", None}, ev[-1]["detail"])
+
+    if product == "bao":
+        assert "disk" in ag_curl("http://tickets/tickets")
+        stop("store")
+        t = time.time()
+        r = wait("a read that fails", lambda: reads("error")[-1]["detail"]["error"] if time.time() - t > 65 and "disk" in ag_curl("http://tickets/tickets") and len(reads("error")) else None, 100, 2)
+        check("the store is down: calls still work after a minute", "refused" in r, r)
+        time.sleep(max(0, 306 - (time.time() - t)))
+        r = ag_curl("http://tickets/tickets")
+        check("after five minutes the value is gone", "not available" in r, r)
+        lab.store(product, again=True)
+        wait("it works again", lambda: "disk" in ag_curl("http://tickets/tickets"), 20, 1)
+    bao("policy", "delete", "lockdown-safe")
+    t = time.time()
+    wait("the refusal", lambda: "not available" in ag_curl("http://tickets/tickets"), 75, 1)
+    check("a right taken away in the store ends the use within a minute", True, f"after {time.time() - t:.0f}s")
+    publish(RUN / "policy.yaml")
+    stop("store")
+    check("back to the value that Lockdown keeps", "disk" in wait("it", lambda: (r := ag_curl("http://tickets/tickets")) and "disk" in r and r, 10), "")
+
+
 def cutoff_checks():
     section("Everything goes down in the middle of a password change")
     name = "orders-admin"
@@ -662,6 +750,7 @@ def cutoff_checks():
     lab.node("gw2")
     wait("the gateways", lambda: status("gw1")["Policy"] and status("gw2")["Policy"], 30)
     stop("gw3")
+    del lab.NODES["gw3"]
     lab.admin("revoke", "node", "gw3", "--reason", "end of the test", check=False)
     (RUN / "secret/db").write_text(new)
     r = cli("bob", "secret", "rotate", name)
@@ -827,6 +916,10 @@ def console_checks():
            page("/", "-H", "Host: evil.test"), page("/api/admin/publish", *post)]
     check("the phone page gives strangers nothing: no session, a made-up one, another site, another name, console calls", got == ["401", "401", "403", "401", "421", "405"], got)
     build_verifier(RUN / "evidence")
+    d = lab.store("bao")
+    lab.bao("bao", "secrets", "enable", "-path=secret", "-version=2", "kv")
+    lab.bao("bao", "kv", "put", "-mount=secret", "apps/tickets", f"value={(RUN / 'secret/tickets-token').read_text().strip()}")
+    (d / "admin.sh").write_text(f'export BAO_ADDR=https://10.10.0.18:8200 BAO_CACERT={d}/ca.pem BAO_TOKEN={(d / "root").read_text()} PATH=/opt/lab-stores:$PATH\n')
     env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/node22/bin", HOME="/root", LAB=str(RUN), BIN=str(BIN), OLD=str(released_011()), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
     if only := os.environ.get("ONLY"):  # names of steps, for work on one of them
         env["ONLY"] = only
@@ -2049,6 +2142,10 @@ def main():
         ag = Agent()
         agent_checks(ag)
         rotation_checks()
+        store_checks()
+        if os.environ.get("LOCKDOWN_VAULT"):  # it has a licence of its own, so only when asked for
+            store_checks("vault")
+        cutoff_checks()
         mysql_checks(ag)
         kube_checks(ag)
         hardening_checks(ag)

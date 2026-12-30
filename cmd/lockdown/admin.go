@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -304,6 +305,15 @@ func cmdAdmin(ctx context.Context, args []string) error {
 			return errors.New("no policy yet")
 		}
 		fmt.Print(gateway.KubeSetup(st.Policy))
+	case "store-setup":
+		if st.Policy == nil {
+			return errors.New("no policy yet")
+		}
+		s, err := gateway.StoreSetup(st, f.arg(0))
+		if err != nil {
+			return err
+		}
+		fmt.Print(s)
 	case "policy":
 		if f.arg(0) == "show" {
 			if st.Policy == nil {
@@ -368,6 +378,13 @@ func cmdAdmin(ctx context.Context, args []string) error {
 			return err
 		}
 		fmt.Printf("%s %s revoked\n", f.arg(0), f.arg(1))
+		if n := cmp.Or(st.ByName(f.arg(1)), st.Nodes[f.arg(1)]); f.arg(0) == "node" && n != nil && n.Kind == "gateway" && st.Policy != nil {
+			for _, s := range st.Policy.Stores {
+				if n.HasTag(s.Gateway) {
+					fmt.Printf("%s still accepts its key. Remove it there now: lockdown admin store-setup %s\n", s.Name, s.Name)
+				}
+			}
+		}
 	case "secret":
 		return a.secret(ctx, f, *fields, *username, *valFile)
 	case "nodes":
@@ -758,6 +775,9 @@ func (a *adminCtx) secret(ctx context.Context, f *flags, fields, username, valFi
 // putSecret stores a new version and returns its number and how many gateways
 // can read it.
 func (a *adminCtx) putSecret(ctx context.Context, d *policy.Secret, m map[string]string) (int64, int, error) {
+	if d.From != nil {
+		return 0, 0, fmt.Errorf("%s stays in %s, store it there", d.Name, d.From.Store)
+	}
 	gws := len(a.st.Gateways(d.Gateway))
 	if gws == 0 {
 		return 0, 0, fmt.Errorf("no gateway with %s has joined yet, nobody could use the secret", d.Gateway)
@@ -781,6 +801,11 @@ func (a *adminCtx) putSecret(ctx context.Context, d *policy.Secret, m map[string
 
 // showSecret prints a line for each value that the target may accept.
 func showSecret(st *trust.State, id age.Identity, name string) error {
+	if st.Policy != nil {
+		if d := st.Policy.Secret(name); d != nil && d.From != nil {
+			return fmt.Errorf("%s isn't in Lockdown. Read it at %s: bao kv get -mount=%s %q", name, st.Policy.Store(d.From.Store).Address, d.From.Mount, d.From.Path)
+		}
+	}
 	vs, err := st.OpenSecret(name, id)
 	if err != nil {
 		return err

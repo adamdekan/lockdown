@@ -61,6 +61,8 @@ code is there but no test covers it.
 | The same for GitHub Actions | Unit tested. **Not tried on GitHub** |
 | Vault that the server can't read, rotation without the server learning it | Proven for PostgreSQL, MySQL and SSH keys |
 | Scheduled rotation | Built |
+| Outage in the middle of a rotation: both values are kept and marked until the right one is known | Proven with both control servers killed, PostgreSQL |
+| Credentials stay in OpenBao or HashiCorp Vault, gateways read them with their own keys | Proven with OpenBao 2.7.4 and HashiCorp Vault 2.2.3, key/value engines 1 and 2. Vault namespaces are unit tested only |
 | Approvals with time window, for one exact call | Proven |
 | Approval of one exact SQL statement, PostgreSQL, MySQL and MariaDB | Proven |
 | One approval for a plan of exact calls over several resources, in order | Proven with 20 steps |

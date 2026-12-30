@@ -312,6 +312,40 @@ Or open the resource in the console and press Accept. It goes into your draft, a
 - **It covers definitions, not behavior.** A server can do something else behind an unchanged description. Its prompts, resources,
   results and general instructions are not covered. Rules, approvals and limits still apply to each call.
 
+### Secrets that stay in your own manager
+
+A company with OpenBao or HashiCorp Vault doesn't need a second place for its credentials. The policy then holds only where a
+secret is. A gateway reads it when somebody uses the resource, and agents never see it, as with secrets kept here.
+
+```yaml
+stores:
+  - name: bao
+    type: vault                                      # OpenBao and HashiCorp Vault
+    address: https://bao.example.internal:8200
+    gateway: tag:gw                                  # these gateways may read
+    tls: {ca: "PEM of your own CA"}                  # leave it out for a public certificate
+secrets:
+  - name: orders-admin
+    kind: postgres
+    gateway: tag:gw
+    from: {store: bao, mount: secret, path: db/orders, names: {password: pw}}   # kv: 1 for an engine of version 1
+```
+
+```sh
+lockdown admin store-setup bao       # prints the commands that let these gateways read exactly these secrets
+```
+
+An admin of OpenBao runs what it prints. The console does the same under Vault, Secrets managers.
+
+- **No password for the manager anywhere.** Each gateway signs in with its own key. The commands contain public keys only.
+- **A value is in memory only.** It is read again after one minute. If the manager doesn't answer, the last value is used for at
+  most five minutes, then the resource stays closed. If the manager refuses, it closes at once.
+- **Lockdown doesn't change these passwords.** Rotate them in the manager. Up to a minute later the new one is used.
+- **Each read is logged** as `secret.read`, with the version, never with the value.
+- **Run the commands again** when a gateway joins or is revoked, and when the policy names other secrets.
+- Update all gateways first: one before 0.1.4 can't read such a policy and closes.
+- Only key/value secrets can be read, no dynamic ones.
+
 ### Approvals with a hardware key
 
 Add a FIDO2 key under Settings in the console. An admin compares a short code with you and
@@ -385,7 +419,7 @@ More in [ui/README.md](ui/README.md).
 
 ```sh
 go test ./...                      # unit tests
-sudo python3 e2e/run.py            # the full proof, about eleven minutes
+sudo python3 e2e/run.py            # the full proof, about 35 minutes
 e2e/quickstart_test.sh             # the quick start in Docker
 e2e/packages_test.sh               # the Linux packages in real systems
 ```
@@ -398,9 +432,10 @@ what must work, what must be refused, what an attacker with the control database
 can do, and what happens when servers are killed. It needs root on Linux,
 PostgreSQL, OpenSSH, nftables, iperf3 and tcpdump, plus Dex in `/opt/dex-bin`
 (or `DEX_BIN`), the root file system of the MySQL 8.4 image in `/opt/mysql84`, Docker with kind and
-kubectl, and the packages mariadb-server, freerdp3-x11, freerdp3-shadow-x11, xrdp,
+kubectl, OpenBao (taken from its Docker image), and the packages mariadb-server, freerdp3-x11, freerdp3-shadow-x11, xrdp,
 tigervnc-standalone-server, tigervnc-viewer, xvfb, icewm, xterm, xdotool and xclip. The browser part needs Node with Playwright
-and `npm ci` in `ui`. The section about Tailscale needs `tailscale`, `tailscaled`, `derper` and `headscale` in `/opt/tailscale`. `e2e/demo.py` fills a running lab with activity to look at.
+and `npm ci` in `ui`. The section about Tailscale needs `tailscale`, `tailscaled`, `derper` and `headscale` in `/opt/tailscale`. With `LOCKDOWN_VAULT=1`
+the checks with OpenBao also run with HashiCorp Vault, which has a license of its own. `e2e/demo.py` fills a running lab with activity to look at.
 
 ## Layout
 

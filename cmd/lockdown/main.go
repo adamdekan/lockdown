@@ -38,7 +38,7 @@ func init() {
 		"restore":    {"restore --from FILE --identity KEY [--check]", "bring a control server back from a backup, or check one", cmdRestore},
 		"relay":      {"relay --token TOKEN --url URL", "run a standalone relay", cmdRelay},
 		"up":         {"up [--token TOKEN]", "join and run this node", cmdUp},
-		"admin":      {"admin policy|invite|revoke|secret|nodes|authority|cosign|resign|kube-setup|breakglass", "administer the network with an admin key", cmdAdmin},
+		"admin":      {"admin policy|invite|revoke|secret|nodes|authority|cosign|resign|kube-setup|store-setup|breakglass", "administer the network with an admin key", cmdAdmin},
 		"keygen":     {"keygen --out FILE", "create an auditor key", cmdKeygen},
 		"status":     {"status", "show this node, its peers and paths", cmdStatus},
 		"ls":         {"ls", "list resources and what you may do", cmdLs},

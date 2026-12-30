@@ -48,7 +48,7 @@ func TestNewFieldsAreRegistered(t *testing.T) {
 }
 
 func TestNeeded(t *testing.T) {
-	since["resources.type=later"], since["dns.upstreams"] = 7, 5
+	since["resources.type=later"], since["dns.upstreams"] = Format+1, 5
 	defer delete(since, "resources.type=later")
 	defer delete(since, "dns.upstreams")
 	d := &Doc{Resources: []*Resource{{Name: "a", Type: "ssh"}}}
@@ -60,7 +60,7 @@ func TestNeeded(t *testing.T) {
 		t.Error("new field: ", n)
 	}
 	d.Resources = append(d.Resources, &Resource{Name: "b", Type: "later"})
-	if n, why := d.Needed(); n != 7 || why != "resources.type=later" {
+	if n, why := d.Needed(); n != Format+1 || why != "resources.type=later" {
 		t.Error("new value: ", n, why)
 	}
 	d = &Doc{Needs: Format + 1}

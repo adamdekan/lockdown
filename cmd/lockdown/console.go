@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"filippo.io/age"
+	"github.com/adamdekan/lockdown/internal/gateway"
 	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/node"
 	"github.com/adamdekan/lockdown/internal/policy"
@@ -303,6 +304,17 @@ func (c *console) routes(m *http.ServeMux) {
 			out.Tools = append(out.Tools, x)
 		}
 		return out, nil
+	})
+	api("GET /api/store-setup", func(ctx context.Context, q *consoleCall) (any, error) {
+		st, _, err := c.ledger(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if st.Policy == nil {
+			return nil, errors.New("no policy yet")
+		}
+		s, err := gateway.StoreSetup(st, strings.Join(q.query["name"], ""))
+		return map[string]string{"text": s}, err
 	})
 	api("GET /api/history", c.history)
 	api("POST /api/simulate", c.simulate)

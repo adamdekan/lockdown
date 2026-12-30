@@ -8,7 +8,27 @@ const unlock = useUnlock()
 const toast = useToast()
 const kinds: Record<string, string> = { postgres: 'PostgreSQL account', mysql: 'MySQL account', 'ssh-ca': 'SSH certificate authority', 'ssh-key': 'SSH key', password: 'Password', token: 'API token' }
 const rows = computed(() => (doc.value.secrets || []).map(d => ({ d, i: net.value.secrets.find(s => s.name === d.name), used: (doc.value.resources || []).filter(r => r.secret === d.name).map(r => r.name) })))
-const can = (d: SecretDecl) => rotates(d.kind)
+const can = (d: SecretDecl) => rotates(d.kind) && !d.from
+// Where a credential stays in another manager. The names of its fields differ from company to company.
+const place = ref<SecretDecl>(), w = reactive({ store: '', mount: '', path: '', kv: '2', user: '', names: {} as Record<string, string> })
+const fieldsOf = (k: string) => k === 'token' ? ['token'] : k.startsWith('ssh') ? ['private_key'] : ['username', 'password']
+const storesFor = (d: SecretDecl) => (doc.value.stores || []).filter(s => s.gateway === d.gateway).map(s => s.name)
+function move(d: SecretDecl) {
+  const x = d.from
+  Object.assign(w, { store: x?.store || storesFor(d)[0] || '', mount: x?.mount || 'secret', path: x?.path || '', kv: String(x?.kv || 2), user: x?.user || '', names: Object.fromEntries(fieldsOf(d.kind).map(k => [k, x?.names?.[k] || k])) })
+  place.value = d
+}
+function keep() {
+  const n = place.value!.name
+  edit((d) => {
+    const s = d.secrets!.find(x => x.name === n)!
+    const names = Object.fromEntries(Object.entries(w.names).filter(([k, v]) => v.trim() && v !== k && !(k === 'username' && w.user)))
+    s.from = { store: w.store, mount: w.mount.trim(), path: w.path.trim().replace(/^\/+|\/+$/g, ''), kv: Number(w.kv), ...(w.user ? { user: w.user } : {}), ...(Object.keys(names).length ? { names } : {}) }
+    delete s.rotate_every
+  })
+  place.value = undefined
+}
+const here = (n: string) => edit((d) => { delete d.secrets!.find(x => x.name === n)!.from })
 const store = ref<SecretDecl>(), f = reactive({ username: '', value: '' }), error = ref(''), busy = ref('')
 const shown = ref<{ name: string, fields: Record<string, string>, until: number }>(), bare = ref(false)
 watch(now, (t) => { if (shown.value && t > shown.value.until) shown.value = undefined })
@@ -46,23 +66,38 @@ const setEvery = (n: string, v: string) => edit((d) => { const s = d.secrets!.fi
         <div class="flex items-start gap-3"><span class="size-9 rounded-lg bg-elevated grid place-items-center shrink-0"><UIcon :name="d.kind.startsWith('ssh') ? 'i-lucide-key-round' : isDb(d.kind) ? 'i-lucide-database' : 'i-lucide-lock-keyhole'" class="size-5" /></span>
           <div class="flex-1 min-w-0"><h2 class="font-semibold truncate">{{ d.name }}</h2><p class="text-xs text-muted">{{ kinds[d.kind] }}, used by {{ used.join(', ') || 'nothing yet' }}</p></div>
           <UBadge v-if="!i" variant="subtle">Draft</UBadge>
+          <UBadge v-else-if="d.from" color="info" variant="subtle">In {{ d.from.store }}</UBadge>
           <UBadge v-else-if="i.cut_off" color="warning" variant="subtle">Rotation cut off</UBadge>
           <UBadge v-else-if="net.admin.until" :color="i.versions.length ? 'success' : 'error'" variant="subtle">{{ i.versions.length ? 'Version ' + i.versions[0]!.version : 'No value' }}</UBadge>
         </div>
         <dl class="text-sm mt-4 space-y-2">
           <div class="flex justify-between gap-3"><dt class="text-muted">Gateways that can open it</dt><dd>{{ (net.services[d.gateway] || []).join(', ') || 'none' }}</dd></div>
-          <div v-if="i?.versions.length" class="flex justify-between gap-3"><dt class="text-muted">Last change</dt><dd>{{ ago(i.versions[0]!.created, now) }} by {{ i.versions[0]!.by }}</dd></div>
+          <div v-if="d.from" class="flex justify-between gap-3"><dt class="text-muted">Place in {{ d.from.store }}</dt><dd class="mono text-xs break-all text-right">{{ d.from.mount }}/{{ d.from.path }}</dd></div>
+          <div v-else-if="i?.versions.length" class="flex justify-between gap-3"><dt class="text-muted">Last change</dt><dd>{{ ago(i.versions[0]!.created, now) }} by {{ i.versions[0]!.by }}</dd></div>
           <div v-if="can(d)" class="flex justify-between gap-3 items-center"><dt class="text-muted">Automatic rotation</dt><dd><USelect size="sm" class="w-36" :model-value="every(d)" :items="[...new Set([...steps, every(d)])].map(v => ({ label: names[v] || 'Every ' + v, value: v }))" :aria-label="'Rotation of ' + d.name" @update:model-value="v => setEvery(d.name, String(v))" /></dd></div>
         </dl>
         <div v-if="i" class="flex flex-wrap gap-2 mt-4">
-          <UButton v-if="net.admin.present" size="sm" variant="subtle" icon="i-lucide-upload" @click="store = d; f.username = ''; f.value = ''; error = ''">Store value</UButton>
+          <UButton v-if="net.admin.present && !d.from" size="sm" variant="subtle" icon="i-lucide-upload" @click="store = d; f.username = ''; f.value = ''; error = ''">Store value</UButton>
           <UButton v-if="can(d) && i.rotate !== 'deny'" size="sm" color="neutral" variant="subtle" icon="i-lucide-refresh-cw" :loading="busy === d.name" @click="rotate(i)">Rotate now</UButton>
           <UButton v-if="i.reveal !== 'deny'" size="sm" color="neutral" variant="ghost" icon="i-lucide-eye" :disabled="!!busy" @click="reveal(i)">Reveal</UButton>
+          <UButton v-if="net.admin.present && storesFor(d).length" size="sm" color="neutral" variant="ghost" icon="i-lucide-map-pin" :aria-label="(d.from ? 'Change place: ' : 'Take from a manager: ') + d.name" @click="move(d)">{{ d.from ? 'Change place' : 'Take from a manager' }}</UButton>
+          <UButton v-if="net.admin.present && d.from" size="sm" color="neutral" variant="ghost" :aria-label="'Keep it here instead: ' + d.name" @click="here(d.name)">Keep it here instead</UButton>
         </div>
       </article>
     </div>
     <Panel v-if="!rows.length"><Nothing icon="i-lucide-vault" title="No credentials yet" text="Add a resource first. Its credential appears here, ready to take a value." /></Panel>
 
+    <StoresPanel v-if="net.admin.present || doc.stores?.length" class="mt-4" />
+    <UModal :open="!!place" :title="'Take ' + place?.name + ' from a manager'" description="The value stays there. Lockdown keeps only the place." @update:open="v => { if (!v) place = undefined }">
+      <template #body><form v-if="place" id="place" class="space-y-4" autocomplete="off" @submit.prevent="keep">
+        <UFormField label="Manager" name="st" required><USelect v-model="w.store" :items="storesFor(place)" /></UFormField>
+        <div class="grid sm:grid-cols-2 gap-4"><UFormField label="Mount" name="mo" required><UInput v-model="w.mount" required /></UFormField><UFormField label="Engine" name="kv"><USelect v-model="w.kv" :items="[{ label: 'Key/value, version 2', value: '2' }, { label: 'Key/value, version 1', value: '1' }]" /></UFormField></div>
+        <UFormField label="Path" name="pa" required :description="`As in: bao kv get -mount=${w.mount || 'secret'} PATH`"><UInput v-model="w.path" required placeholder="apps/tickets" /></UFormField>
+        <UFormField v-for="k in Object.keys(w.names)" :key="k" :label="'Name of the ' + k.replace('_', ' ') + ' there'" :name="k"><UInput v-model="w.names[k]" :disabled="k === 'username' && !!w.user" /></UFormField>
+        <UFormField v-if="'username' in w.names" label="User name" name="us" description="Only if the manager doesn't hold it"><UInput v-model="w.user" /></UFormField>
+      </form></template>
+      <template #footer><UButton color="neutral" variant="ghost" @click="place = undefined">Cancel</UButton><UButton type="submit" form="place">Add to draft</UButton></template>
+    </UModal>
     <UModal :open="!!store" :title="'Store a value for ' + store?.name" description="It is encrypted on this device before it leaves it." @update:open="v => { if (!v) store = undefined }">
       <template #body><form v-if="store" id="put" class="space-y-4" autocomplete="off" @submit.prevent="put">
         <UFormField v-if="(isDb(store.kind) || store.kind === 'password')" label="User name" name="un" :required="isDb(store.kind)"><UInput v-model="f.username" :required="isDb(store.kind)" autocomplete="off" /></UFormField>

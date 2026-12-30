@@ -57,7 +57,14 @@ func SealSecret(st *trust.State, decl *policy.Secret, version int64, state strin
 // fields opens the active version of a secret. Versions only move forward: if
 // the control server presents an older one than was used before, it is refused.
 func (g *Gateway) fields(name string) (map[string]string, error) {
-	s := g.Ledger.State().ActiveSecret(name)
+	st := g.Ledger.State()
+	if st.Policy == nil {
+		return nil, errors.New("no policy yet")
+	}
+	if d := st.Policy.Secret(name); d != nil && d.From != nil {
+		return g.fromStore(d, st.Policy.Store(d.From.Store))
+	}
+	s := st.ActiveSecret(name)
 	if s == nil {
 		return nil, fmt.Errorf("no credential stored for %q", name)
 	}
@@ -85,10 +92,15 @@ func (g *Gateway) fields(name string) (map[string]string, error) {
 // values also returns what a rotation left behind whose end is unknown: the
 // password may already have changed while its record is still pending.
 func (g *Gateway) values(name string) ([]trust.SecretValue, error) {
-	if _, err := g.fields(name); err != nil { // refuses older versions
+	f, err := g.fields(name) // refuses older versions
+	if err != nil {
 		return nil, err
 	}
-	vs, err := g.Ledger.State().OpenSecret(name, g.Identity)
+	st := g.Ledger.State()
+	if d := st.Policy.Secret(name); d != nil && d.From != nil {
+		return []trust.SecretValue{{Confirmed: true, Fields: f}}, nil
+	}
+	vs, err := st.OpenSecret(name, g.Identity)
 	return slices.DeleteFunc(vs, func(v trust.SecretValue) bool { return v.Fields == nil }), err
 }
 
@@ -177,12 +189,13 @@ func (g *Gateway) vaultLoop(ctx context.Context) {
 			return
 		case <-time.After(3 * time.Second):
 		}
+		g.stores.sweep()
 		st := g.Ledger.State()
 		if st.Policy == nil || st.Unread != "" || st.LiveNode(g.Self.ID) == nil {
 			continue
 		}
 		for _, d := range st.Policy.Secrets {
-			if !g.Self.HasTag(d.Gateway) {
+			if !g.Self.HasTag(d.Gateway) || d.From != nil {
 				continue
 			}
 			s := st.ActiveSecret(d.Name)
@@ -367,6 +380,9 @@ func (g *Gateway) change(ctx context.Context, name, event, why string, f func(ct
 	d := st.Policy.Secret(name)
 	if d == nil || !g.Self.HasTag(d.Gateway) {
 		return errors.New("unknown secret")
+	}
+	if d.From != nil {
+		return fmt.Errorf("the value stays in %s, rotate it there", d.From.Store)
 	}
 	var version int64
 	defer func() {

@@ -66,6 +66,7 @@ type Gateway struct {
 	budgets   map[string]*budget // by task and kind of limit
 	used      map[string]bool    // approvals for one exact call, already spent here
 	tools     toolCache
+	stores    storeCache
 	kick      chan struct{}
 	recq      chan struct{}
 	resend    atomic.Bool

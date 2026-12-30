@@ -466,6 +466,42 @@ await check("alice has no way to see a value, not in the page and not past it", 
   return r;
 });
 
+await check("a credential moves to OpenBao and back, all from the page", async () => {
+  await bob.go("/vault", "Vault");
+  await btn(bob, "Add manager").click();
+  let d = dialog(bob);
+  await d.getByLabel("Name", { exact: true }).fill("safe");
+  await d.getByLabel("Address").fill("https://10.10.0.18:8200");
+  await d.getByLabel("Certificate authority").fill(readFileSync(RUN + "/bao/ca.pem", "utf8"));
+  await btn(d, "Add to draft").click();
+  const c = bob.getByRole("article", { name: "tickets-token" });
+  await btn(c, "Take from a manager: tickets-token").click();
+  d = dialog(bob);
+  await d.getByLabel("Path").fill("apps/tickets");
+  await d.getByLabel("Name of the token there").fill("value");
+  await bob.screenshot({ path: `${shots}/vault-place.png` });
+  await btn(d, "Add to draft").click();
+  await publish(bob);
+  await bob.go("/vault", "Vault");
+  await c.getByText("secret/apps/tickets").waitFor();
+  must(await btn(c, "Store value").count() === 0 && await btn(c, "Rotate now").count() === 0, "it offers to store a value here");
+  await btn(bob, "Setup commands for safe").click();
+  const text = await dialog(bob).locator("pre, code").first().textContent();
+  must(text.match(/BEGIN PUBLIC KEY/g).length === 2, text);
+  await bob.screenshot({ path: `${shots}/vault-setup.png` });
+  await bob.keyboard.press("Escape");
+  await bob.screenshot({ path: `${shots}/vault-manager.png`, fullPage: true });
+  const works = () => ns("alice", "curl", "-s", "--noproxy", "*", "http://tickets.acme.internal/tickets").includes("disk almost full");
+  must(!works(), "it worked before the manager knew the gateways");
+  writeFileSync(RUN + "/bao/page.sh", readFileSync(RUN + "/bao/admin.sh", "utf8") + text);
+  ns("ops", "sh", "-e", RUN + "/bao/page.sh");
+  await until("the value from OpenBao", works);
+  await btn(c, "Keep it here instead: tickets-token").click();
+  await btn(bob, "Remove safe").click();
+  await publish(bob);
+  await until("the value from here", works);
+});
+
 // A security key made of software, plugged into bob's browser. Chromium speaks
 // CTAP2 to it like to a real one.
 const usb = await bob.context().newCDPSession(bob);

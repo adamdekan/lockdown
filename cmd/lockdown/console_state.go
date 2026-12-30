@@ -54,7 +54,7 @@ type uiSecret struct {
 	Name     string      `json:"name"`
 	Versions []uiVersion `json:"versions"`
 	CutOff   bool        `json:"cut_off"` // a rotation has no known end
-	Reveal   string      `json:"reveal"` // what this person may do, by policy
+	Reveal   string      `json:"reveal"`  // what this person may do, by policy
 	Rotate   string      `json:"rotate"`
 }
 
@@ -553,6 +553,9 @@ func findings(st, admin *trust.State, now time.Time) []uiFinding {
 		add("medium", fmt.Sprintf("%d device(s) expire within 14 days", soon), "They lose access when their identity ends. Invite them again before that.", "/devices", "ISO 27001 A.5.16")
 	}
 	for _, s := range d.Secrets {
+		if s.From != nil {
+			continue
+		}
 		if policy.Rotates(s.Kind) && s.RotateEvery == 0 {
 			still = append(still, s.Name)
 		}

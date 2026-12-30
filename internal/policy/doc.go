@@ -61,6 +61,7 @@ type Doc struct {
 	Auditors  []Auditor           `json:"auditors,omitempty" yaml:"auditors"`
 	Resources []*Resource         `json:"resources,omitempty" yaml:"resources"`
 	Secrets   []*Secret           `json:"secrets,omitempty" yaml:"secrets"`
+	Stores    []*Store            `json:"stores,omitempty" yaml:"stores"`
 	Routes    []*Route            `json:"routes,omitempty" yaml:"routes"`
 	Phones    []Phone             `json:"phones,omitempty" yaml:"phones"`
 	// SecurityKeys are the FIDO2 keys of people. Whoever has one here must use it for approvals and tasks.
@@ -253,6 +254,7 @@ type Secret struct {
 	RotateEvery Duration `json:"rotate_every,omitempty" yaml:"rotate_every"`
 	Resource    string   `json:"resource,omitempty" yaml:"resource"` // where rotation is applied
 	Tags        []string `json:"tags,omitempty" yaml:"tags"`
+	From        *From    `json:"from,omitempty" yaml:"from"` // it stays in another secrets manager
 }
 
 type Route struct {
@@ -414,7 +416,7 @@ func (d *Doc) Normalize() error {
 				return fmt.Errorf("secret %q: rotate_every is too short", s.Name)
 			}
 		}
-		if Rotates(s.Kind) && s.Resource == "" {
+		if Rotates(s.Kind) && s.Resource == "" && s.From == nil {
 			return fmt.Errorf("secret %q: resource is required so it can be rotated", s.Name)
 		}
 		if s.Resource != "" {
@@ -423,6 +425,9 @@ func (d *Doc) Normalize() error {
 				return fmt.Errorf("secret %q: resource %q does not use it", s.Name, s.Resource)
 			}
 		}
+	}
+	if err := d.checkStores(); err != nil {
+		return err
 	}
 	for _, p := range d.Phones {
 		if u, err := url.Parse("https://" + p.Host); err != nil || u.Host != p.Host || !strings.Contains(u.Hostname(), ".") || net.ParseIP(u.Hostname()) != nil || strings.ToLower(p.Host) != p.Host || u.Port() == "443" {

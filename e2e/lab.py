@@ -750,6 +750,54 @@ def ts(host, *a, check=True):
     return sh([TAILSCALE / "tailscale", "--socket", RUN / "tailscale" / f"{host}.sock", *a], ns=host, check=check)
 
 
+STORES = {"bao": ("ghcr.io/openbao/openbao:2.7.4", "bao"), "vault": ("hashicorp/vault:2.2.3", "vault")}
+
+
+def store(product, again=False):
+    """A real server with its own CA, storage on disk and one key to unseal it."""
+    image, name = STORES[product]
+    exe, d = pathlib.Path("/opt/lab-stores") / name, RUN / product
+    if not exe.exists():
+        exe.parent.mkdir(exist_ok=True)
+        sh("docker rm -f lockdown-store", check=False)
+        sh(f"docker create --name lockdown-store {image}")
+        path = sh(f"docker run --rm --entrypoint sh {image} -c 'command -v {name}'").stdout.strip()
+        sh(f"docker cp -L lockdown-store:{path} {exe}")
+        sh("docker rm lockdown-store")
+    if not again:
+        (d / "data").mkdir(parents=True)
+        sh(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -keyout {d}/ca.key -out {d}/ca.pem -subj /CN=store-ca")
+        sh(f"openssl req -x509 -CA {d}/ca.pem -CAkey {d}/ca.key -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -keyout {d}/key.pem -out {d}/cert.pem -subj /CN=store -addext subjectAltName=IP:10.10.0.18 -addext basicConstraints=critical,CA:FALSE")
+        (d / "conf.hcl").write_text(f"""
+storage "raft" {{ path = "{d}/data"  node_id = "one" }}
+listener "tcp" {{ address = "10.10.0.18:8200"  tls_cert_file = "{d}/cert.pem"  tls_key_file = "{d}/key.pem" }}
+api_addr = "https://10.10.0.18:8200"
+cluster_addr = "https://10.10.0.18:8201"
+disable_mlock = true
+""")
+    start("store", "ops", [exe, "server", "-config", d / "conf.hcl"])
+    wait("the store", lambda: "Initialized" in bao(product, "status").stdout)
+    if not again:
+        x = json.loads(bao(product, "operator", "init", "-key-shares=1", "-key-threshold=1", "-format=json").stdout)
+        (d / "root").write_text(x["root_token"])
+        (d / "unseal").write_text(x["unseal_keys_b64"][0])
+    bao(product, "operator", "unseal", (d / "unseal").read_text())
+    wait("the store", lambda: bao(product, "secrets", "list").returncode == 0)
+    return d
+
+
+def bao(product, *a, sh_file=None):
+    """The store's own command line, as its admin."""
+    d, exe = RUN / product, pathlib.Path("/opt/lab-stores") / product
+    env = [f"{p}_{k}={v}" for p in ("BAO", "VAULT") for k, v in (("ADDR", "https://10.10.0.18:8200"), ("CACERT", d / "ca.pem"), ("TOKEN", (d / "root").read_text() if (d / "root").exists() else ""))]
+    if sh_file:  # its commands are written for bao
+        (d / "bin").mkdir(exist_ok=True)
+        if not (d / "bin/bao").exists():
+            (d / "bin/bao").symlink_to(exe)
+        return sh(["env", *env, f"PATH={d}/bin:{os.environ['PATH']}", "sh", "-e", sh_file], ns="ops", check=False)
+    return sh(["env", *env, exe, *a], ns="ops", check=False)
+
+
 def bucket():
     """S3 storage with versions and object lock: the Versity gateway, an independent implementation."""
     if not S3.exists():

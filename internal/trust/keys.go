@@ -9,10 +9,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -86,6 +88,28 @@ func pae(net, kind string, payload []byte) []byte {
 // SignRaw signs bytes under a context.
 func (k *Key) SignRaw(net, kind string, payload []byte) []byte {
 	return ed25519.Sign(k.priv, pae(net, kind, payload))
+}
+
+// JWT signs a token for a service outside the network that knows this key.
+// Such a token can't pass for a statement or the other way round: what is
+// signed there begins with DSSEv1, here with the header in base64.
+func (k *Key) JWT(claims map[string]any) (string, error) {
+	c, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	s := b64.EncodeToString([]byte(`{"alg":"EdDSA","typ":"JWT"}`)) + "." + b64.EncodeToString(c)
+	return s + "." + b64.EncodeToString(ed25519.Sign(k.priv, []byte(s))), nil
+}
+
+// PublicPEM is a public key in the form that other programs read.
+func PublicPEM(key string) (string, error) {
+	pub, err := parsePub(key)
+	if err != nil {
+		return "", err
+	}
+	b, err := x509.MarshalPKIXPublicKey(pub)
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: b})), err
 }
 
 func VerifyRaw(key, net, kind string, payload, sig []byte) bool {
