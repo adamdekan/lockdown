@@ -87,7 +87,7 @@ export function download(name: string, body: BlobPart, type = 'application/octet
 
 const events: Record<string, string> = {
   'session.request': 'Asked for', 'session.start': 'Session opened', 'session.end': 'Session closed', 'session.terminate': 'Session cut', 'recording.expire': 'Recording deleted, its time was over,', 'directory.user': 'Identity provider: person', 'directory.group': 'Identity provider: group, person', 'http.request': 'API call', 'http.response': 'API answer',
-  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', 'secret.rewrap': 'Re-encrypted for the current gateways:', flow: 'Connection', 'agent.start': 'Started confined', 'agent.end': 'Confined run ended', 'agent.egress': 'Way out', 'agent.signin': 'Assistant signed in', 'plan.step': 'Planned', 'mcp.tool.changed': 'Tool changed by its server, blocked'
+  'secret.reveal.request': 'Asked to see secret', 'secret.rotate.request': 'Asked to rotate', 'secret.rotate': 'Credential rotated', 'secret.settle': 'Settled an unfinished rotation of', 'secret.rewrap': 'Re-encrypted for the current gateways:', flow: 'Connection', 'agent.start': 'Started confined', 'agent.end': 'Confined run ended', 'agent.egress': 'Way out', 'agent.signin': 'Assistant signed in', 'plan.step': 'Planned', 'mcp.tool.changed': 'Tool changed by its server, blocked'
 }
 export function eventText(e: { type: string, outcome?: string, action?: string, resource?: string, detail?: Record<string, string> }) {
   if (e.type === 'agent.egress') return `Way out to ${e.detail?.to}`

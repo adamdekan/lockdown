@@ -339,49 +339,59 @@ func (g *Gateway) sshTest(ctx context.Context, res *policy.Resource, f map[strin
 // sshSetKey installs the new key next to the old one, proves that it works and
 // only then removes the old one.
 func (g *Gateway) sshSetKey(ctx context.Context, res *policy.Resource, old, next map[string]string) error {
-	pub := func(f map[string]string) (string, error) {
-		s, err := ssh.ParsePrivateKey([]byte(f["private_key"]))
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.PublicKey()))), nil
-	}
-	op, err := pub(old)
+	np, err := sshPublic(next)
 	if err != nil {
 		return err
-	}
-	np, err := pub(next)
-	if err != nil {
-		return err
-	}
-	run := func(login string, f map[string]string, cmd string) error {
-		a, err := sshAuth("ssh-key", f, login, "")
-		if err != nil {
-			return err
-		}
-		c, err := sshDial(ctx, res, login, a)
-		if err != nil {
-			return err
-		}
-		defer c.Close()
-		s, err := c.NewSession()
-		if err != nil {
-			return err
-		}
-		return s.Run(cmd)
 	}
 	for _, l := range res.Logins {
-		if err := run(l, old, fmt.Sprintf("umask 077; echo '%s lockdown' >> ~/.ssh/authorized_keys", np)); err != nil {
+		if err := sshRunKey(ctx, res, l, old, fmt.Sprintf("umask 077; echo '%s lockdown' >> ~/.ssh/authorized_keys", np)); err != nil {
 			return fmt.Errorf("login %s: %w", l, err)
 		}
 	}
 	if err := g.sshTest(ctx, res, next); err != nil {
 		return err
 	}
+	return g.sshDropKey(ctx, res, next, old)
+}
+
+// sshDropKey removes a key from every login, signed in with another one.
+func (g *Gateway) sshDropKey(ctx context.Context, res *policy.Resource, keep, old map[string]string) error {
+	op, err := sshPublic(old)
+	if err != nil {
+		return err
+	}
+	if kp, err := sshPublic(keep); err != nil || kp == op {
+		return err
+	}
 	for _, l := range res.Logins {
-		if err := run(l, next, fmt.Sprintf("umask 077; cd ~/.ssh && { grep -vF '%s' authorized_keys > .ld.tmp; cat .ld.tmp > authorized_keys; rm -f .ld.tmp; }", op)); err != nil {
+		if err := sshRunKey(ctx, res, l, keep, fmt.Sprintf("umask 077; cd ~/.ssh && { grep -vF '%s' authorized_keys > .ld.tmp; cat .ld.tmp > authorized_keys; rm -f .ld.tmp; }", op)); err != nil {
 			return fmt.Errorf("login %s: %w", l, err)
 		}
 	}
 	return nil
+}
+
+func sshPublic(f map[string]string) (string, error) {
+	s, err := ssh.ParsePrivateKey([]byte(f["private_key"]))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.PublicKey()))), nil
+}
+
+func sshRunKey(ctx context.Context, res *policy.Resource, login string, f map[string]string, cmd string) error {
+	a, err := sshAuth("ssh-key", f, login, "")
+	if err != nil {
+		return err
+	}
+	c, err := sshDial(ctx, res, login, a)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	s, err := c.NewSession()
+	if err != nil {
+		return err
+	}
+	return s.Run(cmd)
 }

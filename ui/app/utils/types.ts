@@ -57,7 +57,7 @@ export interface NetNode {
   self: boolean, mine: boolean, os?: string, version?: string, behind?: boolean, relay?: string, endpoints?: string[], sso?: string, token: string, not_before: string, not_after: string, dead?: string
 }
 export interface Task { id: string, agent: string, node: string, purpose: string, resources: string[], created: string, not_after: string, limits?: { calls?: number, rows?: number, changes?: number }, withdrawn?: boolean }
-export interface SecretInfo { name: string, versions: { version: number, state: string, by: string, created: string, readers: number }[], reveal: string, rotate: string }
+export interface SecretInfo { name: string, versions: { version: number, state: string, by: string, created: string, readers: number }[], cut_off: boolean, reveal: string, rotate: string }
 export interface Pending { kind: string, id: string, title: string, signers: string[], need: number, mine: boolean, created: string, before?: string, after?: string }
 export interface Token { id: string, kind: string, user?: string, name?: string, tags: string[], max_uses: number, uses: number, not_after: string, dead?: string }
 export interface Finding { level: 'high' | 'medium' | 'low', title: string, detail: string, to: string, control: string }

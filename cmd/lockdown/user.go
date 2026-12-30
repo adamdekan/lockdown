@@ -885,9 +885,12 @@ func cmdSecret(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	var m map[string]string
+	json.Unmarshal(b, &m)
+	if op == "reveal" && m["warning"] != "" {
+		fmt.Fprintln(os.Stderr, "Warning:", m["warning"])
+	}
 	if *field != "" {
-		var m map[string]string
-		json.Unmarshal(b, &m)
 		fmt.Println(m[*field])
 		return nil
 	}

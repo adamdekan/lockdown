@@ -771,7 +771,7 @@ func (a *adminCtx) putSecret(ctx context.Context, d *policy.Secret, m map[string
 			v = s.Version + 1
 		}
 	}
-	e, err := gateway.SealSecret(a.st, d, v, "active", m, a.key.Public(), a.key)
+	e, err := gateway.SealSecret(a.st, d, v, "active", m, nil, a.key.Public(), a.key)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -779,16 +779,26 @@ func (a *adminCtx) putSecret(ctx context.Context, d *policy.Secret, m map[string
 	return v, gws, err
 }
 
+// showSecret prints a line for each value that the target may accept.
 func showSecret(st *trust.State, id age.Identity, name string) error {
-	s := st.ActiveSecret(name)
-	if s == nil {
-		return fmt.Errorf("no secret %q", name)
-	}
-	b, err := trust.Open(s.Ciphertext, id)
+	vs, err := st.OpenSecret(name, id)
 	if err != nil {
 		return err
 	}
-	fmt.Println(string(b))
+	for _, v := range vs {
+		out := map[string]any{"name": name, "version": v.Version, "fields": v.Fields}
+		if !v.Confirmed {
+			out["unconfirmed"] = true
+		}
+		if v.Fields == nil {
+			out["error"] = "this key can't open it"
+		}
+		b, _ := json.Marshal(out)
+		fmt.Println(string(b))
+	}
+	if len(vs) > 1 {
+		fmt.Fprintln(os.Stderr, "Warning:", gateway.Unconfirmed)
+	}
 	return nil
 }
 

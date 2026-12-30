@@ -19,7 +19,11 @@ import (
 func (g *Gateway) serveAPI(ctx context.Context) error {
 	m := http.NewServeMux()
 	m.HandleFunc("POST /v1/secret/reveal", g.vaultCall("reveal", func(ctx context.Context, n *trust.Node, name string) (any, error) {
-		return g.fields(name)
+		vs, err := g.values(name)
+		if err != nil {
+			return nil, err
+		}
+		return Reveal(vs), nil
 	}))
 	m.HandleFunc("POST /v1/secret/rotate", g.vaultCall("rotate", func(ctx context.Context, n *trust.Node, name string) (any, error) {
 		return map[string]string{"status": "rotated"}, g.Rotate(ctx, name, "requested by "+g.Ledger.State().Principal(n).String())

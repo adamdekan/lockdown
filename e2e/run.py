@@ -604,6 +604,71 @@ def rotation_checks():
     check("SSH key rotated on the server, old key removed, access works", "rotated" in out(r) and before.split()[1] not in after and "lab-legacy" in x.stdout, f"{out(r)} {out(x)}")
 
 
+def cutoff_checks():
+    section("Everything goes down in the middle of a password change")
+    name = "orders-admin"
+    db = lambda pw: sh(["env", f"PGPASSWORD={pw}", "psql", "-X", "-h", "10.10.0.10", "-U", "postgres", "-Atc", "select 'in'"], ns="db", check=False).stdout.strip() == "in"
+    reveal = lambda: json.loads(cli("bob", "secret", "reveal", name).stdout or "{}")
+    old = reveal()["password"]
+    # Somebody holds the row, so the change hangs at the database until both control servers are gone.
+    hold = subprocess.Popen(["ip", "netns", "exec", "db", "env", f"PGPASSWORD={old}", "psql", "-X", "-q", "-h", "10.10.0.10", "-U", "postgres"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    hold.stdin.write("begin; select 'held' from pg_authid where rolname = 'postgres' for update;\n")
+    hold.stdin.flush()
+    while "held" not in hold.stdout.readline():
+        pass
+    p = subprocess.Popen(["ip", "netns", "exec", "bob", str(BIN), "secret", "rotate", "--dir", str(RUN / "node/bob"), name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    wait("the change hangs", lambda: "ALTER ROLE" in lab.psql("db", "10.10.0.10", old, "select query from pg_stat_activity where wait_event_type = 'Lock'").stdout, 30)
+    stop("ctl1")
+    stop("ctl2")
+    hold.stdin.write("rollback;\n\\q\n")
+    hold.stdin.close()
+    said = p.communicate(timeout=90)[0]
+    at = time.time()
+    r = cli("bob", "secret", "reveal", name)
+    x = json.loads(r.stdout)
+    new = x.get("password_unconfirmed", "")
+    check("the database has the new password, and the change is reported as failed", p.returncode != 0 and not db(old) and db(new), said)
+    check("reveal shows both values and says which one isn't confirmed", x["password"] == old and "cut off" in x["warning"] and "Warning" in r.stderr, sorted(x))
+    r = sql("alice", "orders-db", "read", "select 'still works'")
+    check("sessions work without any control server", "still works" in r.stdout, out(r))
+
+    # The database can't be reached for a while, so nobody can find out which one is right.
+    sh("iptables -I INPUT -p tcp --dport 5432 -j REJECT --reject-with tcp-reset", ns="db")
+    lab.control(1)
+    lab.control(2)
+    wait("the control servers", lambda: cli("bob", "status").returncode == 0 and lab.admin("nodes", check=False).returncode == 0, 30)
+    b = RUN / "cutoff.json"
+    lab.admin("backup", b)
+    r = lab.admin("breakglass", name, "--backup", b)
+    v = [json.loads(x) for x in r.stdout.splitlines()]
+    check("break glass from a backup names the unconfirmed one too", [x["fields"]["password"] for x in v] == [old, new] and "unconfirmed" not in v[0] and v[1]["unconfirmed"] and "cut off" in r.stderr, r.stderr)
+    lab.NODES["gw3"] = ("ops", ["--userspace"])
+    lab.invite("gw3", "--kind", "gateway", "--name", "gw3", "--tags", "tag:gw")
+    lab.node("gw3")
+    wait("the new gateway gets the secret", lambda: "secret.rewrap" in cli("bob", "audit", "tail").stdout.split('"node.', 1)[-1] and [e for e in map(json.loads, cli("bob", "audit", "tail").stdout.splitlines()) if e["type"] == "secret.rewrap" and e["resource"] == name and time.time() - at < 400 and e["detail"]["recipients"] == str(3 + 1)], 240, 2)
+    took = time.time() - at
+    stop("gw1")
+    stop("gw2")
+    x = wait("gw3 answers", lambda: reveal() or None, 60, 1)
+    check("a gateway that joins now gets both values", x["password"] == old and x["password_unconfirmed"] == new, f"after {took:.0f}s")
+    sh("iptables -D INPUT -p tcp --dport 5432 -j REJECT --reject-with tcp-reset", ns="db")
+    r = wait("a session through it", lambda: (r := sql("alice", "orders-db", "read", "select 'still works'")) and "still works" in r.stdout and r, 40)
+    check("and opens sessions with the right one", "still works" in r.stdout, out(r))
+    x = wait("the end is found", lambda: (x := reveal()) and "warning" not in x and x, 200, 2)
+    check("once the database answers, the gateway finds out by itself which one works", x == {"username": "postgres", "password": new}, sorted(x))
+    ev = [e for e in map(json.loads, cli("bob", "audit", "tail").stdout.splitlines()) if e["type"] == "secret.settle"]
+    check("the log says how it ended", ev[-1]["outcome"] == "ok" and all(new not in json.dumps(e) for e in ev), ev[-1])
+    lab.node("gw1")
+    lab.node("gw2")
+    wait("the gateways", lambda: status("gw1")["Policy"] and status("gw2")["Policy"], 30)
+    stop("gw3")
+    lab.admin("revoke", "node", "gw3", "--reason", "end of the test", check=False)
+    (RUN / "secret/db").write_text(new)
+    r = cli("bob", "secret", "rotate", name)
+    check("the next rotation works as always", "rotated" in out(r), out(r))
+    (RUN / "secret/db").write_text(reveal()["password"])
+
+
 def failure_checks():
     section("Availability: servers are killed with SIGKILL")
     ag = wait("agent", lambda: status("agent")["Mesh"]["Home"])

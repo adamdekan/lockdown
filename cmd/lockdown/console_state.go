@@ -53,6 +53,7 @@ type uiNode struct {
 type uiSecret struct {
 	Name     string      `json:"name"`
 	Versions []uiVersion `json:"versions"`
+	CutOff   bool        `json:"cut_off"` // a rotation has no known end
 	Reveal   string      `json:"reveal"` // what this person may do, by policy
 	Rotate   string      `json:"rotate"`
 }
@@ -375,6 +376,7 @@ func (c *console) build(ctx context.Context) (*uiState, *uiLive, error) {
 				x.Rotate = verdict(st.Engine.Decide(st.Principal(self), "rotate", t, f))
 			}
 			if ast != nil {
+				x.CutOff = ast.CutOff(d.Name, now)
 				for _, v := range ast.Secrets[d.Name] {
 					by := "admin " + short(v.By)
 					for _, a := range ast.Authority.Admins {
@@ -556,6 +558,9 @@ func findings(st, admin *trust.State, now time.Time) []uiFinding {
 		}
 		if admin != nil && len(admin.Secrets[s.Name]) == 0 {
 			add("high", "No value stored for "+s.Name, "Resources that use this credential refuse every session.", "/vault", "ISO 27001 A.5.17")
+		}
+		if admin != nil && admin.CutOff(s.Name, now) {
+			add("medium", "A rotation of "+s.Name+" was cut off", "The gateways try to find out which value the target accepts. Until then, reveal and break glass show both.", "/vault", "ISO 27001 A.5.17")
 		}
 	}
 	if len(plain) > 0 {

@@ -46,6 +46,7 @@ const setEvery = (n: string, v: string) => edit((d) => { const s = d.secrets!.fi
         <div class="flex items-start gap-3"><span class="size-9 rounded-lg bg-elevated grid place-items-center shrink-0"><UIcon :name="d.kind.startsWith('ssh') ? 'i-lucide-key-round' : isDb(d.kind) ? 'i-lucide-database' : 'i-lucide-lock-keyhole'" class="size-5" /></span>
           <div class="flex-1 min-w-0"><h2 class="font-semibold truncate">{{ d.name }}</h2><p class="text-xs text-muted">{{ kinds[d.kind] }}, used by {{ used.join(', ') || 'nothing yet' }}</p></div>
           <UBadge v-if="!i" variant="subtle">Draft</UBadge>
+          <UBadge v-else-if="i.cut_off" color="warning" variant="subtle">Rotation cut off</UBadge>
           <UBadge v-else-if="net.admin.until" :color="i.versions.length ? 'success' : 'error'" variant="subtle">{{ i.versions.length ? 'Version ' + i.versions[0]!.version : 'No value' }}</UBadge>
         </div>
         <dl class="text-sm mt-4 space-y-2">
@@ -72,7 +73,7 @@ const setEvery = (n: string, v: string) => edit((d) => { const s = d.secrets!.fi
       <template #footer><UButton color="neutral" variant="ghost" @click="store = undefined">Cancel</UButton><UButton type="submit" form="put" :loading="busy === 'put'">Encrypt and store</UButton></template>
     </UModal>
     <UModal :open="!!shown" :title="shown?.name" description="This view is in the audit log. It closes by itself after 30 seconds." @update:open="v => { if (!v) shown = undefined }">
-      <template #body><div v-if="shown" class="space-y-3"><CopyBox v-for="(v, k) in shown.fields" :key="k" :label="String(k).replace('_', ' ')" :text="bare || k === 'username' ? v : '•'.repeat(16)" wrap /><USwitch v-model="bare" label="Show in clear" /><p class="text-sm text-muted num">Closes in {{ Math.max(0, Math.ceil((shown.until - now) / 1000)) }} s. Consider rotating it afterwards.</p></div></template>
+      <template #body><div v-if="shown" class="space-y-3"><UAlert v-if="shown.fields.warning" color="warning" variant="subtle" icon="i-lucide-triangle-alert" title="Not sure which value works" :description="shown.fields.warning" /><CopyBox v-for="[k, v] in Object.entries(shown.fields).filter(([k]) => k !== 'warning').sort()" :key="k" :label="k.replaceAll('_', ' ')" :text="bare || k === 'username' ? v : '•'.repeat(16)" wrap /><USwitch v-model="bare" label="Show in clear" /><p class="text-sm text-muted num">Closes in {{ Math.max(0, Math.ceil((shown.until - now) / 1000)) }} s. Consider rotating it afterwards.</p></div></template>
     </UModal>
   </div>
 </template>

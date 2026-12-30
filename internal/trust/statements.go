@@ -169,7 +169,13 @@ type SecretData struct {
 	Name    string            `json:"name"`
 	Version int64             `json:"version"`
 	Fields  map[string]string `json:"fields"`
+	// Values of rotations that nobody could confirm, newest first. They move
+	// here when the secret is encrypted again before that is resolved.
+	Unconfirmed []map[string]string `json:"unconfirmed,omitempty"`
 }
+
+// MetaUnconfirmed marks a secret whose content has such values.
+const MetaUnconfirmed = "unconfirmed"
 
 type Request struct {
 	ID       string        `json:"id"`

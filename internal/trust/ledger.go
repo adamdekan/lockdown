@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"filippo.io/age"
 	"github.com/adamdekan/lockdown/internal/policy"
 )
 
@@ -980,6 +981,77 @@ func (s *State) ActiveSecret(name string) *Secret {
 		}
 	}
 	return nil
+}
+
+// PendingSecrets are the versions of rotations that began after the active one
+// and that nobody confirmed, newest first. The target may use any of them.
+func (s *State) PendingSecrets(name string) []*Secret {
+	for i, v := range s.Secrets[name] {
+		if v.State == "active" {
+			return s.Secrets[name][:i]
+		}
+	}
+	return nil
+}
+
+// Unsettled says that a rotation of the secret began and has no known end.
+func (s *State) Unsettled(name string) bool {
+	a := s.ActiveSecret(name)
+	return a != nil && (len(s.PendingSecrets(name)) > 0 || a.Meta[MetaUnconfirmed] != "")
+}
+
+// CutOff says that nobody works on such a rotation any more.
+func (s *State) CutOff(name string, now time.Time) bool {
+	return s.Unsettled(name) && now.Sub(s.Secrets[name][0].Created) >= RotationMax
+}
+
+// RotationMax is longer than any rotation takes.
+const RotationMax = 2 * time.Minute
+
+// SecretValue is one value that a target may accept.
+type SecretValue struct {
+	Version   int64
+	Confirmed bool
+	Created   time.Time
+	Fields    map[string]string // nil if the key can't open it
+}
+
+// OpenSecret returns the confirmed value first, then those of rotations whose
+// end is unknown, newest first.
+func (s *State) OpenSecret(name string, id age.Identity) ([]SecretValue, error) {
+	a := s.ActiveSecret(name)
+	if a == nil {
+		return nil, fmt.Errorf("no credential stored for %q", name)
+	}
+	d, err := a.Open(id)
+	if err != nil {
+		return nil, err
+	}
+	out := []SecretValue{{a.Version, true, a.Created, d.Fields}}
+	for _, p := range s.PendingSecrets(name) {
+		v := SecretValue{Version: p.Version, Created: p.Created}
+		if d, err := p.Open(id); err == nil {
+			v.Fields = d.Fields
+		}
+		out = append(out, v)
+	}
+	for _, f := range d.Unconfirmed {
+		out = append(out, SecretValue{Version: a.Version, Created: a.Created, Fields: f})
+	}
+	return out, nil
+}
+
+// Open decrypts a version and checks that the content belongs to it.
+func (s *Secret) Open(id age.Identity) (*SecretData, error) {
+	pt, err := Open(s.Ciphertext, id)
+	if err != nil {
+		return nil, err
+	}
+	d := &SecretData{}
+	if err := json.Unmarshal(pt, d); err != nil || d.Name != s.Name || d.Version != s.Version {
+		return nil, errors.New("secret content does not match its record")
+	}
+	return d, nil
 }
 
 // ActiveTask finds a live mandate that covers the resource.
