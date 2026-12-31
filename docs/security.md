@@ -63,6 +63,7 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
     the admins last changed as the oldest possible one.
   - A hostile control server can send valid but useless statements and fill the memory of nodes. That stops them, and opens nothing.
   - A hostile server together with a stolen gateway that was revoked can bring in new versions of the secrets this gateway looked after. Change those secrets yourself after a theft.
+- **Error messages between members.** A member can send a false network error (ICMP) about another member's connection. That can slow or disturb this connection for a moment. It opens nothing and shows nothing.
 - **Withheld revocations.** `offline_max` in the policy (24 hours by default, set it
   lower for critical systems) ends access when a gateway reaches **no** control server.
   It doesn't help against a **hostile** one that answers but leaves out a revocation. If you

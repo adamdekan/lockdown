@@ -746,7 +746,7 @@ def azure_checks():
     x = [cli("alice", "secret", "reveal", "tickets-token"), ld("secret", "reveal", "tickets-token", "--dir", RUN / "node/agent", ns="agent", check=False)]
     check("neither the agent nor a person without the right can see it", all(r.returncode != 0 and token not in out(r) for r in x), out(x[1]))
     x = [cli("bob", "secret", "rotate", "orders-admin"), lab.admin("breakglass", "tickets-token", check=False)]
-    check("rotating and break glass say where the value is", "stays in kv" in out(x[0]) and "az keyvault secret show --id https://10.10.0.18:8444/secrets/tickets" in out(x[1]), [out(r) for r in x])
+    check("rotating and break glass say where the value is", "stays in kv" in out(x[0]) and "az keyvault secret show --id 'https://10.10.0.18:8444/secrets/tickets" in out(x[1]), [out(r) for r in x])
     disk = [str(f) for g in ("gw1", "gw2") for f in (RUN / "node" / g).rglob("*") if f.is_file() and mark.encode() in f.read_bytes()]
     check("the value is on no gateway's disk and not in the log", not disk and mark not in cli("bob", "audit", "tail").stdout and mark not in "".join((RUN / f"log/{g}.log").read_text() for g in ("gw1", "gw2")), disk)
     keys = [(RUN / "node" / g / "azure.pem").stat().st_mode & 0o777 for g in ("gw1", "gw2")]
@@ -2079,7 +2079,7 @@ workloads:{rule("agent", "ci")}{rule("brief", "brief")}
     s = wait("100 jobs", lambda: (x := state("hundred")).get("succeeded", 0) + x.get("failed", 0) >= 100 and x, 300, 1)
     took = time.time() - at
     check("100 agents join, use an API and leave", s.get("succeeded") == 100, f"{took:.0f}s, 20 at a time, {s}" if s.get("succeeded") == 100 else logs("hundred")[-600:])
-    ok = wait("the log", lambda: (x := {e["principal"] for e in events() if e["type"] == "http.request" and e["outcome"] == "allow" and e["principal"].startswith("agent:ci-")}) and len(x) >= 100 and x, 20)
+    ok = wait("the log", lambda: (x := {e["principal"] for e in events() if e["type"] == "http.request" and e["outcome"] == "allow" and e.get("principal", "").startswith("agent:ci-")}) and len(x) >= 100 and x, 20)
     check("the log names each of them, with the person who answers for it", len(ok) == 100 and all(e["user"] == "alice@acme.test" for e in events() if e.get("principal", "").startswith("agent:ci-")), sorted(ok)[:2])
     left = wait("they are gone", lambda: [] if (x := live()) else "gone", 20)
     check("none of them is left in the network", left == "gone")
@@ -2103,7 +2103,7 @@ workloads:{rule("agent", "ci")}{rule("brief", "brief")}
     lab.kube("-n", "ci", "create", "serviceaccount", "brief")
     job("brief", "for i in $(seq 45); do wget -T 3 -qO- http://tickets/tickets >/dev/null && echo works; sleep 1; done; exit 0", sa="brief")
     wait("the long job ends", lambda: state("brief").get("succeeded") or state("brief").get("failed"), 120, 1)
-    who = {e["principal"] for e in events() if e["principal"].startswith("agent:brief-") and e["type"] == "http.request"}
+    who = {e["principal"] for e in events() if e.get("principal", "").startswith("agent:brief-") and e["type"] == "http.request"}
     n = logs("brief").count("works")
     check("a job that outlives its identity gets a new one and goes on", len(who) >= 3 and n >= 35, f"{len(who)} identities of 20s, {n} of 45 calls worked")
     lab.kube("delete", "namespace", "ci", "--wait=false")
