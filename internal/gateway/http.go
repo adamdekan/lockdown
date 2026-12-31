@@ -7,13 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/adamdekan/lockdown/internal/mesh"
 	"github.com/adamdekan/lockdown/internal/netx"
@@ -63,6 +66,23 @@ func refuse(w http.ResponseWriter, code int, kind, msg, req string) {
 	json.NewEncoder(w).Encode(m)
 }
 
+// plainRequest refuses a query that programs read differently, and takes out
+// headers that go no further than this connection. A caller can declare any
+// header to be one, so this comes before anybody is shown the call.
+func plainRequest(r *http.Request) error {
+	if _, err := url.ParseQuery(r.URL.RawQuery); err != nil {
+		return errors.New("unreadable query")
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for k := range strings.SplitSeq(v, ",") {
+			if k = strings.TrimSpace(k); !strings.EqualFold(k, "upgrade") {
+				r.Header.Del(k)
+			}
+		}
+	}
+	return nil
+}
+
 // cleanPath refuses paths that a policy and an upstream could read differently.
 func cleanPath(u *url.URL) bool {
 	raw := strings.ToLower(u.EscapedPath())
@@ -70,6 +90,9 @@ func cleanPath(u *url.URL) bool {
 		if strings.Contains(raw, x) {
 			return false
 		}
+	}
+	if strings.ContainsFunc(u.Path, unicode.IsControl) {
+		return false
 	}
 	c := path.Clean(u.Path)
 	return u.Path == c || u.Path == c+"/"
@@ -92,6 +115,10 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 			refuse(w, http.StatusBadRequest, "bad_request", "ambiguous path, unsupported method or protocol upgrade", "")
 			return
 		}
+		if err := plainRequest(r); err != nil {
+			refuse(w, http.StatusBadRequest, "bad_request", err.Error(), "")
+			return
+		}
 		body, done, code, err := g.readBody(w, r, n.ID)
 		defer done()
 		if err != nil {
@@ -108,7 +135,7 @@ func (g *Gateway) httpHandler(name string) http.Handler {
 		a := &Access{Node: n, Resource: name, Facts: policy.Facts{Method: r.Method, Path: r.URL.Path}}
 		if res.Type == "mcp" {
 			if err = mcpEndpoint(res.Upstream, r); err == nil {
-				body, err = mcpAccess(a, r, body)
+				body, err = mcpAccess(a, res, r, body)
 			}
 			if err != nil {
 				refuse(w, http.StatusBadRequest, "bad_request", err.Error(), "")
@@ -207,7 +234,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if y, err := g.evaluate(a, false); err != nil || (y.v.Outcome != policy.Allow && !(y.v.Outcome == policy.NeedsApproval && res.Approval.PerRequest)) {
+				if y, err := g.evaluate(a, false); err != nil || (y.v.Outcome != policy.Allow && !(y.v.Outcome == policy.NeedsApproval && z.grant != nil && res.Approval.PerRequest)) {
 					cancel()
 				}
 			}
@@ -217,6 +244,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 	p := &httputil.ReverseProxy{
 		Transport:     g.transport(res.Name+policy.Digest(res.TLS.CA, res.TLS.ServerName, target.Host), &http.Transport{DialContext: netx.Dial, TLSClientConfig: tc, DisableCompression: true, IdleConnTimeout: time.Minute}),
 		FlushInterval: -1,
+		BufferPool:    buffers{},
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
 			if res.Type == "mcp" && target.Path != "" {
@@ -248,7 +276,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 			if len(values) > 0 {
 				q.Header.Del("Content-Length")
 				q.ContentLength = -1
-				q.Body = red.wrap(q.Body, q.Trailer)
+				q.Body = red.wrap(q.Body, q)
 			}
 			return nil
 		},
@@ -259,6 +287,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 	}
 	out := r.Clone(ctx)
 	out.Body, out.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+	out.Trailer, out.TransferEncoding = nil, nil // nobody was shown them
 	func() {
 		defer func() {
 			if e := recover(); e != nil && e != http.ErrAbortHandler {
@@ -284,6 +313,14 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, a
 	}
 	g.Audit.Write(ev)
 }
+
+// buffers are for copying answers.
+type buffers struct{}
+
+var spare = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
+func (buffers) Get() []byte  { return spare.Get().(*[32 << 10]byte)[:] }
+func (buffers) Put(b []byte) { spare.Put((*[32 << 10]byte)(b)) }
 
 // injected is the value of the header that carries the credential.
 func injected(res *policy.Resource, fields map[string]string) string {
@@ -370,10 +407,43 @@ func (g *Gateway) transport(key string, t *http.Transport) *http.Transport {
 	return t
 }
 
+// mcpMore lists what a call holds beside the tool and its arguments and could
+// change what it does. Most calls hold nothing.
+func mcpMore(params map[string]any, res *policy.Resource, r *http.Request) (more []string) {
+	if meta, ok := params["_meta"].(map[string]any); ok && res.Approval.PerRequest {
+		// Clients put a new number here on every try, so no approval would ever
+		// fit. The server gets only what the protocol itself defines.
+		for k := range meta {
+			if k != "progressToken" && !strings.HasPrefix(k, "io.modelcontextprotocol/") && !slices.Contains([]string{"traceparent", "tracestate", "baggage"}, k) {
+				delete(meta, k)
+			}
+		}
+	}
+	rest := maps.Clone(params)
+	for _, k := range []string{"name", "arguments", "_meta"} {
+		delete(rest, k)
+	}
+	if len(rest) > 0 {
+		b, _ := json.Marshal(rest)
+		more = append(more, "\nwith "+string(b))
+	}
+	if r.URL.RawQuery != "" {
+		more = append(more, "\nquery "+r.URL.RawQuery)
+	}
+	inject := ""
+	if res.Inject != nil {
+		inject = res.Inject.Header
+	}
+	for _, h := range callHeaders(r.Header, inject) {
+		more = append(more, "\n"+h)
+	}
+	return more
+}
+
 // mcpAccess reads a Model Context Protocol message. The body is re-encoded from
 // the parsed form, so duplicate keys cannot show the policy one tool and the
 // server another.
-func mcpAccess(a *Access, r *http.Request, body []byte) ([]byte, error) {
+func mcpAccess(a *Access, res *policy.Resource, r *http.Request, body []byte) ([]byte, error) {
 	a.Action = "mcp:list"
 	a.Summary = "MCP " + r.Method
 	if r.Method != http.MethodPost {
@@ -421,8 +491,9 @@ func mcpAccess(a *Access, r *http.Request, body []byte) ([]byte, error) {
 		}
 		args, _ := json.Marshal(params["arguments"])
 		a.Action, a.Facts.Tool = "mcp:call", name
-		a.exact("mcp", name, string(args))
-		a.describe("tool " + name + " " + string(args))
+		parts := append([]string{"mcp", name, string(args)}, mcpMore(params, res, r)...)
+		a.exact(parts...)
+		a.describe("tool " + strings.Join(parts[1:], " "))
 	case "resources/read", "prompts/get", "resources/subscribe", "completion/complete":
 		a.Action = "mcp:read"
 		a.Summary = "MCP " + method

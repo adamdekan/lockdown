@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -82,11 +84,37 @@ func (g *Gateway) fields(name string) (map[string]string, error) {
 	if s.Version < seen {
 		return nil, fmt.Errorf("credential %q was rolled back, refusing", name)
 	}
+	sum := sha256.Sum256(s.Ciphertext)
+	g.mu.Lock()
+	o := g.opened[name]
+	g.mu.Unlock()
+	if o.sum == sum && time.Since(o.at) < openFor {
+		return o.fields, nil
+	}
 	d, err := s.Open(g.Identity)
 	if err != nil {
 		return nil, err
 	}
+	g.mu.Lock()
+	g.opened[name] = opened{sum, d.Fields, time.Now()}
+	g.mu.Unlock()
 	return d.Fields, nil
+}
+
+// opened is a credential that was just used. Opening one takes longer than all
+// other work for a call. The key that opens them is in the same memory.
+type opened struct {
+	sum    [32]byte // of what it was opened from, a new value has another
+	fields map[string]string
+	at     time.Time
+}
+
+const openFor = time.Minute
+
+func (g *Gateway) forget() {
+	g.mu.Lock()
+	maps.DeleteFunc(g.opened, func(_ string, o opened) bool { return time.Since(o.at) > openFor })
+	g.mu.Unlock()
 }
 
 // values also returns what a rotation left behind whose end is unknown: the
@@ -190,6 +218,7 @@ func (g *Gateway) vaultLoop(ctx context.Context) {
 		case <-time.After(3 * time.Second):
 		}
 		g.stores.sweep()
+		g.forget()
 		st := g.Ledger.State()
 		if st.Policy == nil || st.Unread != "" || st.LiveNode(g.Self.ID) == nil {
 			continue

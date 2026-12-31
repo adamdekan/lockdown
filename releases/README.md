@@ -13,6 +13,13 @@ It never changes a tag or a release that exists. If a run fails, nothing is publ
 
 - The end-to-end test isn't part of it, it needs a lab. Run it on the commit first, see "Prove it" in the [README](../README.md).
 - Each release waits for a person: the environment `release` in the settings of the repository has a required reviewer. Approve the run
-  under Actions. In a copy of this repository, add the reviewer yourself, or releases are published without waiting.
-- Check a download: `gh attestation verify FILE --repo adamdekan/lockdown`. This proves that this repository's workflow built the file.
+  under Actions. Protect `main` as well (Settings, Rules), so that nobody can change this workflow without a review. In a copy of this repository, add the reviewer yourself, or releases are published without waiting.
+- Check a download as below. This proves that this workflow built the file from `main`. Without the last two options, any other
+  workflow in any branch would do as well.
+
+  ```
+  gh attestation verify FILE --repo adamdekan/lockdown \
+    --signer-workflow adamdekan/lockdown/.github/workflows/release.yml --source-ref refs/heads/main
+  ```
+
   It doesn't replace a code signature: Windows and macOS don't look at it.

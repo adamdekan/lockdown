@@ -79,7 +79,7 @@ func auditors(ctx context.Context, dir string, st *store.Store) ([]string, error
 	}
 	l := trust.NewLedger(trust.NetID(g))
 	for rev := int64(0); ; {
-		recs, err := st.Since(ctx, rev, 500)
+		recs, _, err := st.Since(ctx, rev, 500)
 		if err != nil {
 			return nil, err
 		}

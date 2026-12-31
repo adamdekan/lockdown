@@ -194,7 +194,7 @@ func (g *Gateway) learn(ctx context.Context, k *keeper, n *trust.Node) error {
 			p.Seq, p.Hash = ev.Seq, envs[i].Hash()
 			continue
 		}
-		if len(envs) < 1000 {
+		if len(envs) == 0 {
 			return nil
 		}
 	}

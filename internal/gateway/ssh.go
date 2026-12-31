@@ -101,6 +101,12 @@ func (g *Gateway) sshUpstream(ctx context.Context, res *policy.Resource, login, 
 	return nil, last
 }
 
+// Each session can make the gateway keep 2 MB that the target hasn't taken yet.
+const (
+	maxShells = 100 // of one node
+	askWithin = 10 * time.Second
+)
+
 func (g *Gateway) serveSSH(ctx context.Context, c net.Conn, n *trust.Node, name string) {
 	// The mesh has already authenticated the peer with its node key.
 	cfg := &ssh.ServerConfig{NoClientAuth: true, ServerVersion: "SSH-2.0-lockdown"}
@@ -121,11 +127,19 @@ func (g *Gateway) serveSSH(ctx context.Context, c net.Conn, n *trust.Node, name 
 			nc.Reject(ssh.Prohibited, "only sessions are brokered")
 			continue
 		}
-		ch, rq, err := nc.Accept()
-		if err != nil {
+		if !g.shells.add(n.ID, maxShells) {
+			nc.Reject(ssh.ResourceShortage, fmt.Sprintf("more than %d sessions at once", maxShells))
 			continue
 		}
-		wg.Go(func() { g.sshSession(ctx, n, name, sc.User(), ch, rq) })
+		ch, rq, err := nc.Accept()
+		if err != nil {
+			g.shells.done(n.ID)
+			continue
+		}
+		wg.Go(func() {
+			defer g.shells.done(n.ID)
+			g.sshSession(ctx, n, name, sc.User(), ch, rq)
+		})
 	}
 	cancel()
 	wg.Wait()
@@ -155,6 +169,8 @@ func (g *Gateway) sshSession(ctx context.Context, n *trust.Node, name, login str
 	var pty *ptyReq
 	a := &Access{Node: n, Resource: name, Facts: policy.Facts{Login: login}}
 	sub := ""
+	late := time.AfterFunc(askWithin, func() { ch.Close() })
+	defer late.Stop()
 	for a.Action == "" {
 		r, ok := <-rq
 		if !ok {
@@ -189,6 +205,9 @@ func (g *Gateway) sshSession(ctx context.Context, n *trust.Node, name, login str
 		default:
 			r.Reply(false, nil) // env, x11, agent forwarding
 		}
+	}
+	if !late.Stop() {
+		return
 	}
 	say := func(s string) { fmt.Fprintf(ch.Stderr(), "lockdown: %s\r\n", s) }
 	res := g.Ledger.State().Policy.Resource(name)
@@ -283,8 +302,17 @@ func (g *Gateway) sshSession(ctx context.Context, n *trust.Node, name, login str
 		return func(b []byte) { s.Rec.Add(t, string(b)) }
 	}
 	go func() {
+		defer in.Close()
+		if s.single && a.Action == "ssh:exec" {
+			// The approver has read the command and nothing else.
+			in.Close()
+			if n, _ := io.Copy(io.Discard, ch); n > 0 {
+				s.Note("input", "left out")
+				say("the approval is for the command alone, so your input was left out")
+			}
+			return
+		}
 		tee(in, ch, rec("i"))
-		in.Close()
 	}()
 	var wg sync.WaitGroup
 	wg.Go(func() { tee(ch, out, rec("o")) })

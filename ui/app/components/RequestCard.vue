@@ -8,6 +8,7 @@ const all = computed(() => p.steps || [p.r])
 const whole = computed(() => !p.steps || p.steps.length === p.r.of)
 const waiting = computed(() => all.value.some(isWaiting))
 const can = computed(() => whole.value && all.value.every(r => r.can_decide))
+const unread = computed(() => all.value.some(r => r.unread))
 const old = computed(() => waiting.value && now.value - Date.parse(p.r.created) > 24 * 3600e3)
 const type = computed(() => net.value.policy?.resources?.find(x => x.name === p.r.resource)?.type || 'tcp')
 const tone = computed(() => p.r.state === 'denied' ? ['error', 'Denied'] : waiting.value ? ['warning', p.r.need > 1 ? `${p.r.have} of ${p.r.need} approvals` : 'Waiting'] : p.r.state === 'approved' ? ['success', 'Approved'] : ['neutral', p.r.exact ? 'Used or expired' : 'Expired'])
@@ -27,6 +28,7 @@ const tone = computed(() => p.r.state === 'denied' ? ['error', 'Denied'] : waiti
         </li>
       </ol>
       <pre v-else-if="r.exact && r.summary" class="mono text-xs bg-muted rounded-md px-3 py-2 mt-2 whitespace-pre-wrap break-all max-h-40 overflow-auto">{{ r.summary }}</pre>
+      <p v-if="waiting && unread" class="text-sm text-warning mt-1">The text of this call can't be opened with your keys, so it can only be refused. Ask for it again.</p>
       <p class="text-xs text-muted mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
         <span>{{ ago(r.created, now) }}</span>
         <span v-if="steps && !whole" class="text-warning">some steps are missing, so it can't be approved</span>
@@ -40,7 +42,7 @@ const tone = computed(() => p.r.state === 'denied' ? ['error', 'Denied'] : waiti
     <div class="flex items-center gap-2 shrink-0">
       <template v-if="waiting && can && !old">
         <UButton size="sm" color="neutral" variant="subtle" @click="decide(r, false, steps)">Deny</UButton>
-        <UButton size="sm" icon="i-lucide-check" @click="decide(r, true, steps)">Approve</UButton>
+        <UButton v-if="!unread" size="sm" icon="i-lucide-check" @click="decide(r, true, steps)">Approve</UButton>
       </template>
       <UBadge v-else :color="tone[0] as any" variant="subtle">{{ tone[1] }}</UBadge>
     </div>

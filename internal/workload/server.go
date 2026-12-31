@@ -275,7 +275,7 @@ func (s *Server) who(ctx context.Context, raw, nodeID string) (*rule, map[string
 	if len(raw) > 16<<10 {
 		return nil, nil, &refused{"the token is too long"}
 	}
-	t, err := jose.ParseSigned(raw, algs)
+	t, err := jose.ParseSignedCompact(raw, algs)
 	if err != nil {
 		return nil, nil, &refused{"no token of a platform"}
 	}
@@ -358,7 +358,7 @@ func (r *rule) verify(ctx context.Context) (*oidc.IDTokenVerifier, error) {
 type keySet jose.JSONWebKeySet
 
 func (k keySet) VerifySignature(_ context.Context, raw string) ([]byte, error) {
-	t, err := jose.ParseSigned(raw, algs)
+	t, err := jose.ParseSignedCompact(raw, algs)
 	if err != nil {
 		return nil, err
 	}

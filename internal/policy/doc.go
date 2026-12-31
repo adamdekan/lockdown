@@ -174,6 +174,9 @@ func (k *SecurityKey) Check() error {
 		if p.N.BitLen() < 2048 {
 			return errors.New("the RSA key is too short")
 		}
+		if p.E != 65537 {
+			return errors.New("the RSA key has an unusual exponent")
+		}
 	default:
 		return errors.New("unknown kind of public key")
 	}

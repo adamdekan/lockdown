@@ -31,6 +31,7 @@ import (
 	"github.com/adamdekan/lockdown/internal/trust"
 	"github.com/adamdekan/lockdown/internal/workload"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/time/rate"
 )
 
 // Token is a join token. It pins the network, so a rogue server cannot
@@ -214,16 +215,17 @@ type Node struct {
 	Phone  *phone.Server
 	Log    *slog.Logger
 
-	mu      sync.Mutex
-	linkErr error
-	linkAt  time.Time
-	flows   map[string]time.Time
-	flowQ   chan audit.Event
+	mu        sync.Mutex
+	linkErr   error
+	linkAt    time.Time
+	flows     map[string]time.Time
+	flowRates map[string]*flowRate
+	flowQ     chan audit.Event
 }
 
 // Run operates the node until ctx ends.
 func Run(ctx context.Context, opt Options, id *Identity) error {
-	n := &Node{Opt: opt, ID: id, Log: opt.Log, flows: map[string]time.Time{}, flowQ: make(chan audit.Event, 1024)}
+	n := &Node{Opt: opt, ID: id, Log: opt.Log, flows: map[string]time.Time{}, flowRates: map[string]*flowRate{}, flowQ: make(chan audit.Event, 1024)}
 	var err error
 	if n.Key, err = trust.KeyFromSeed(id.Sign); err != nil {
 		return err
@@ -509,6 +511,18 @@ func (n *Node) onFlow(src *trust.Node, dst netip.Addr, proto string, port uint16
 		clear(n.flows)
 	}
 	n.flows[key] = time.Now()
+	// One device that tries thousands of ports must not fill the log, which
+	// everybody keeps. What isn't written is counted.
+	r := n.flowRates[who+ev.Outcome]
+	if r == nil {
+		r = &flowRate{l: rate.NewLimiter(1, 100), ev: audit.Event{Type: "flow.more", Outcome: ev.Outcome, Principal: who, Node: ev.Node, User: ev.User}}
+		n.flowRates[who+ev.Outcome] = r
+	}
+	if !r.l.Allow() {
+		r.more++
+		n.mu.Unlock()
+		return
+	}
 	n.mu.Unlock()
 	select {
 	case n.flowQ <- ev:
@@ -516,11 +530,40 @@ func (n *Node) onFlow(src *trust.Node, dst netip.Addr, proto string, port uint16
 	}
 }
 
+// flowRate limits the events about the connections of one device.
+type flowRate struct {
+	l    *rate.Limiter
+	ev   audit.Event
+	more int64 // not written since the last summary
+}
+
+// moreFlows says how many connections are missing in the log.
+func (n *Node) moreFlows() (out []audit.Event) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for k, r := range n.flowRates {
+		if r.more > 0 {
+			ev := r.ev
+			ev.Detail = map[string]string{"count": fmt.Sprint(r.more)}
+			out, r.more = append(out, ev), 0
+		} else if r.l.Tokens() >= 100 {
+			delete(n.flowRates, k)
+		}
+	}
+	return out
+}
+
 func (n *Node) flowWriter(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-t.C:
+			for _, ev := range n.moreFlows() {
+				n.Audit.Write(ev)
+			}
 		case ev := <-n.flowQ:
 			n.Audit.Write(ev)
 		}

@@ -30,8 +30,8 @@ public struct Touch: Codable, Sendable {
 
 /// The code that the phone and the computer show, to compare.
 public func keyCode(_ publicKey: Data) -> String {
-    let hex = SHA256.hash(data: publicKey).prefix(6).map { String(format: "%02x", $0) }.joined()
-    return [hex.prefix(4), hex.dropFirst(4).prefix(4), hex.dropFirst(8)].joined(separator: " ")
+    let hex = Array(SHA256.hash(data: publicKey).prefix(10).map { String(format: "%02x", $0) }.joined())
+    return stride(from: 0, to: hex.count, by: 4).map { String(hex[$0..<$0 + 4]) }.joined(separator: " ")
 }
 
 public extension Data {

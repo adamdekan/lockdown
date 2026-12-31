@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,6 +75,8 @@ type uiPending struct {
 	Kind    string    `json:"kind"`
 	ID      string    `json:"id"`
 	Title   string    `json:"title"`
+	Hash    string    `json:"hash"`             // what exactly is shown here
+	Unseen  bool      `json:"unseen,omitempty"` // there is more in it than Before and After tell
 	Signers []string  `json:"signers"`
 	Need    int       `json:"need"`
 	Mine    bool      `json:"mine"` // signed by the unlocked admin
@@ -422,7 +428,7 @@ func groupsOf(st *trust.State, user string) []string {
 func pending(l *trust.Ledger, st *trust.State, mine string) []uiPending {
 	out := []uiPending{}
 	add := func(kind string, it *trust.Item, title string, at time.Time) *uiPending {
-		p := uiPending{Kind: kind, ID: it.ID, Title: title, Signers: []string{}, Need: st.Authority.Threshold, Created: at, Mine: mine != "" && st.Authority.Signed(st.Net, it.Env, mine)}
+		p := uiPending{Kind: kind, ID: it.ID, Title: trust.Printable(title), Hash: it.Env.Hash(), Signers: []string{}, Need: st.Authority.Threshold, Created: at, Mine: mine != "" && st.Authority.Signed(st.Net, it.Env, mine)}
 		for _, a := range st.Authority.Admins {
 			if st.Authority.Signed(st.Net, it.Env, a.Key) {
 				p.Signers = append(p.Signers, a.Name)
@@ -441,6 +447,7 @@ func pending(l *trust.Ledger, st *trust.State, mine string) []uiPending {
 				if st.Policy != nil {
 					p.Before = yamlText(st.Policy)
 				}
+				p.Unseen = !allShown(d, p.After)
 			}
 		}
 	}
@@ -448,13 +455,14 @@ func pending(l *trust.Ledger, st *trust.State, mine string) []uiPending {
 		if a, err := trust.Decode[trust.Authority](it.Env); err == nil && a.Epoch == st.Authority.Epoch+1 {
 			if p := add(trust.KAuthority, it, "Change of the admins", a.Created); p != nil {
 				p.Before, p.After = authorityText(st.Authority), authorityText(a)
+				p.Unseen = p.After == p.Before
 			}
 		}
 	}
 	for _, it := range l.All(trust.KDelegation) {
 		if d, err := trust.Decode[trust.Delegation](it.Env); err == nil && st.Delegations[d.ID] == nil && time.Now().Before(d.NotAfter) {
 			if p := add(trust.KDelegation, it, "New "+d.Kind+" "+d.Name, d.NotBefore); p != nil {
-				p.After = fmt.Sprintf("kind: %s\nname: %s\ntags: %s\nuses: %d\nvalid until: %s\n", d.Kind, d.Name, strings.Join(d.Tags, ", "), d.MaxUses, d.NotAfter.UTC().Format(time.RFC3339))
+				p.After = delegationText(d)
 			}
 		}
 	}
@@ -462,12 +470,70 @@ func pending(l *trust.Ledger, st *trust.State, mine string) []uiPending {
 	return out
 }
 
-func authorityText(a *trust.Authority) string {
-	s := fmt.Sprintf("signatures needed: %d\nadmins:\n", a.Threshold)
-	for _, x := range a.Admins {
-		s += "  - " + x.Name + " (key " + short(x.Key) + ")\n"
+// inLine keeps a value from looking like further lines of the text around it.
+func inLine(s string) string {
+	if strings.ContainsAny(s, "\n\r\u0085\u2028\u2029") {
+		return strconv.Quote(s)
 	}
 	return s
+}
+
+func authorityText(a *trust.Authority) string {
+	s := fmt.Sprintf("network: %s\nsignatures needed: %d\nadmins:\n", inLine(a.Name), a.Threshold)
+	for _, x := range a.Admins {
+		s += "  - " + inLine(x.Name) + " (key " + short(x.Key) + ")\n    recovers secrets with: " + digest(x.Recipient) + "\n"
+		for _, k := range x.SecurityKeys {
+			s += "    signs only with security key: " + inLine(k.Name) + " (" + keyCode(k.Key) + ")\n"
+		}
+	}
+	if a.Range4 != "" {
+		s += "addresses: " + inLine(a.Range4) + "\n"
+	}
+	if a.Needs > 0 {
+		s += fmt.Sprintf("needs programs with policy format: %d\n", a.Needs)
+	}
+	if a.PolicyMin > 0 {
+		s += fmt.Sprintf("no policy older than version: %d\n", a.PolicyMin)
+	}
+	return s
+}
+
+func delegationText(d *trust.Delegation) string {
+	or := func(v, empty string) string { return cmp.Or(inLine(v), empty) }
+	uses, ends := "without limit", "with the longest life the network allows"
+	if d.MaxUses > 0 {
+		uses = fmt.Sprint(d.MaxUses)
+	}
+	if d.NodeTTL > 0 {
+		ends = d.NodeTTL.String() + " after it joined"
+	}
+	return fmt.Sprintf("kind: %s\nname: %s\nperson: %s\ntags: %s\nuses: %s\nvalid from: %s\nvalid until: %s\nwhat joins with it ends: %s\nkey: %s\n", inLine(d.Kind), or(d.Name, "any"), or(d.User, "none"), or(strings.Join(d.Tags, ", "), "none"), uses,
+		d.NotBefore.UTC().Format(time.RFC3339), d.NotAfter.UTC().Format(time.RFC3339), ends, short(d.Key))
+}
+
+func digest(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:8])
+}
+
+// keyCode is the code that the console and the phone show for a key.
+func keyCode(key string) string {
+	b, _ := base64.RawURLEncoding.DecodeString(key)
+	h := sha256.Sum256(b)
+	c := hex.EncodeToString(h[:10])
+	return strings.Join([]string{c[:4], c[4:8], c[8:12], c[12:16], c[16:]}, " ")
+}
+
+// allShown tells whether a text holds everything that is in a policy.
+func allShown(d *policy.Doc, text string) bool {
+	o, err := policy.ParseYAML([]byte(text))
+	if err != nil {
+		return false
+	}
+	o.Epoch, o.Needs, o.Created = d.Epoch, d.Needs, d.Created
+	a, _ := json.Marshal(o)
+	b, _ := json.Marshal(d)
+	return bytes.Equal(a, b)
 }
 
 func yamlText(d *policy.Doc) string {

@@ -59,7 +59,6 @@ type desk struct {
 	s     *Session
 	mu    sync.Mutex
 	perms map[string]perm
-	noted map[string]bool
 }
 
 type perm struct {

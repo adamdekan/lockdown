@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -58,13 +59,15 @@ type Gateway struct {
 	kills     map[string]myKill     // by resource and thread number
 	streams   map[string]streamFail // why a kubectl stream did not open
 	versions  map[string]string     // of MySQL servers, by address
+	opened    map[string]opened     // credentials used within the last minute
 	seen      map[string]int64      // highest secret version used, survives restarts
 	lastLink  atomic.Int64
 	unread    string // as last logged, see trust.State
 	conns     connCount
+	shells    connCount          // SSH sessions
 	bodies    netx.Budget        // calls that are still arriving, by node
 	budgets   map[string]*budget // by task and kind of limit
-	used      map[string]bool    // approvals for one exact call, already spent here
+	used      map[string]int64   // approvals for one exact call, already spent here, and when
 	tools     toolCache
 	stores    storeCache
 	kick      chan struct{}
@@ -95,14 +98,19 @@ func (g *Gateway) Kick() {
 func (g *Gateway) Init() error {
 	g.sessions, g.listeners = map[string]*Session{}, map[string]*listener{}
 	g.limits, g.sso, g.cancels = map[string]*rate.Limiter{}, map[string]ssoResult{}, map[uint64]func(){}
-	g.streams, g.used, g.budgets = map[string]streamFail{}, map[string]bool{}, map[string]*budget{}
+	g.streams, g.used, g.budgets = map[string]streamFail{}, map[string]int64{}, map[string]*budget{}
 	g.conns.n = map[string]int{}
 	g.bodies.Share = maxBodies
 	g.kills, g.versions = map[string]myKill{}, map[string]string{}
 	g.kick, g.recq = make(chan struct{}, 1), make(chan struct{}, 1)
-	g.seen = map[string]int64{}
+	g.seen, g.opened = map[string]int64{}, map[string]opened{}
 	if b, err := os.ReadFile(filepath.Join(g.Dir, "secrets.seen")); err == nil {
 		if err := json.Unmarshal(b, &g.seen); err != nil {
+			return err
+		}
+	}
+	if b, err := os.ReadFile(g.usedFile()); err == nil {
+		if err := json.Unmarshal(b, &g.used); err != nil {
 			return err
 		}
 	}
@@ -508,26 +516,38 @@ func (g *Gateway) admit(ctx context.Context, typ string, a *Access) (z authz, er
 // redeem uses up an approval of one call. The server keeps the record for all
 // gateways. This gateway also remembers on its own, in case that server lies.
 func (g *Gateway) redeem(ctx context.Context, request string) (bool, error) {
-	g.mu.Lock()
-	used := g.used[request]
-	g.used[request] = true
-	g.mu.Unlock()
+	mark := func(at int64) (was bool, err error) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if was = g.used[request] != 0; at == 0 {
+			delete(g.used, request)
+		} else {
+			g.used[request] = at
+		}
+		maps.DeleteFunc(g.used, func(_ string, at int64) bool { return time.Now().Unix()-at > 90*24*3600 })
+		b, _ := json.Marshal(g.used)
+		return was, trust.WriteFile(g.usedFile(), b)
+	}
+	used, err := mark(time.Now().Unix())
 	if used {
 		return false, nil
 	}
-	ok, err := g.Ctl.Claim(ctx, "op/"+request, 0)
+	ok := false
+	if err == nil {
+		ok, err = g.Ctl.Claim(ctx, "op/"+request, 0)
+	}
 	if err != nil {
-		g.mu.Lock()
-		delete(g.used, request)
-		g.mu.Unlock()
+		mark(0)
 	}
 	return ok, err
 }
 
+func (g *Gateway) usedFile() string { return filepath.Join(g.Dir, "approvals.used") }
+
 func (g *Gateway) wasUsed(request string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.used[request]
+	return g.used[request] != 0
 }
 
 // stepsTaken tells whether these approvals were redeemed, at any gateway.
@@ -613,6 +633,7 @@ type Session struct {
 	max     time.Duration
 	task    *trust.Task
 	reason  string
+	single  bool // began with an approval for one call, which is used up now
 	detail  map[string]string
 }
 
@@ -629,7 +650,7 @@ func (g *Gateway) open(ctx context.Context, a *Access, header any) (*Session, *a
 // begin starts the session of an admitted access.
 func (g *Gateway) begin(ctx context.Context, a *Access, z *authz, header any) (_ *Session, err error) {
 	id := g.Self.ID + "-" + trust.NewID()
-	s := &Session{ID: id, Access: a, Started: time.Now(), g: g, task: z.task, max: z.res.Limits.MaxSession.D(), detail: map[string]string{}}
+	s := &Session{ID: id, Access: a, Started: time.Now(), g: g, task: z.task, max: z.res.Limits.MaxSession.D(), single: z.grant != nil && z.res.Approval.PerRequest, detail: map[string]string{}}
 	s.Ctx, s.cancel = context.WithCancel(ctx)
 	if z.res.Type != "tcp" {
 		if s.Rec, err = g.newRecorder(id, header, func(err error) { s.End("recording failed: " + err.Error()) }); err != nil {
@@ -701,7 +722,7 @@ func (g *Gateway) recheck() {
 		z, err := g.evaluate(s.Access, false)
 		if err != nil {
 			s.End(err.Error())
-		} else if z.v.Outcome != policy.Allow && !(z.v.Outcome == policy.NeedsApproval && z.res.Approval.PerRequest) {
+		} else if z.v.Outcome != policy.Allow && !(z.v.Outcome == policy.NeedsApproval && z.res.Approval.PerRequest && s.single) {
 			s.End("access withdrawn: now " + string(z.v.Outcome))
 		}
 	}

@@ -1,18 +1,18 @@
 <script setup lang="ts">
 const { load } = usePhone()
 const busy = ref(false), error = ref('')
-let ready: Promise<{ challenge: string }> | undefined, at = 0
+let ready: Promise<{ challenge: string, nonce: string }> | undefined, at = 0
 // Fetched ahead, because Safari wants the passkey right after the tap.
-function prepare() { at = Date.now(); ready = call<{ challenge: string }>('login/start', {}); ready.catch(() => {}) }
+function prepare() { at = Date.now(); ready = call<{ challenge: string, nonce: string }>('login/start', {}); ready.catch(() => {}) }
 onMounted(prepare)
 async function go() {
   busy.value = true
   error.value = ''
   try {
     if (Date.now() - at > 90e3) prepare()
-    const { challenge } = await ready!
+    const { challenge, nonce } = await ready!
     const a = await assertion(challenge, location.hostname)
-    await call('login', { challenge, ...a })
+    await call('login', { challenge, nonce, ...a })
     await load()
   } catch (e) { error.value = explain(e) } finally { busy.value = false; prepare() }
 }

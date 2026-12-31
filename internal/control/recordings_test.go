@@ -9,6 +9,7 @@ import (
 
 	"github.com/adamdekan/lockdown/internal/audit"
 	"github.com/adamdekan/lockdown/internal/policy"
+	"github.com/adamdekan/lockdown/internal/store"
 	"github.com/adamdekan/lockdown/internal/trust"
 )
 
@@ -34,6 +35,10 @@ func TestRecordingsAreKept(t *testing.T) {
 	old := time.Now().Add(-1000 * time.Hour)
 	rec := sign(gk, "recording.expire", sess, "db", time.Now())
 	end := sign(gk, "session.end", sess, "db", old)
+	logged, _ := json.Marshal(end)
+	if err := x.st.AppendAudit(ctx, []store.AuditRec{{Emitter: gw.ID, Seq: 1, Data: logged}}); err != nil {
+		t.Fatal(err)
+	}
 	refused := func(what string, code int) {
 		t.Helper()
 		if r, _ := x.st.Recording(ctx, sess); code != http.StatusForbidden || !r.Gone.IsZero() {
@@ -67,6 +72,8 @@ func TestRecordingsAreKept(t *testing.T) {
 	refused("on hold", ask(gk, end, rec))
 	keep(&policy.Recordings{Keep: policy.Days(time.Hour), ByResource: map[string]policy.Days{"db": policy.Days(5000 * time.Hour)}})
 	refused("before the time of its resource", ask(gk, end, rec))
+
+	refused("with a proof that tells another story than the log", ask(gk, sign(gk, "session.end", sess, "test", old), rec))
 
 	keep(&policy.Recordings{Keep: policy.Days(time.Hour)})
 	if c := ask(gk, end, rec); c != 200 {

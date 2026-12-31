@@ -101,7 +101,7 @@ jobs:
         run: |
           shopt -s nullglob
           mkdir out
-          cp dist/*.deb dist/*.rpm dist/*.msi dist/Lockdown-*.zip dist/lockdown-verify-* dist/*.cdx.json out/
+          cp dist/*.deb dist/*.rpm dist/*.msi dist/Lockdown-*.zip dist/lockdown-verify-* dist/*.cdx.json LICENSE NOTICE THIRD_PARTY_NOTICES.txt out/
           cd out && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS .
           { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

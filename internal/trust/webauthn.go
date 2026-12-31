@@ -128,7 +128,7 @@ func CheckAssertion(k *policy.SecurityKey, challenge []byte, a *Assertion) error
 	case ed25519.PublicKey:
 		ok = ed25519.Verify(p, msg, a.Sig)
 	case *rsa.PublicKey:
-		ok = p.N.BitLen() >= 2048 && rsa.VerifyPKCS1v15(p, crypto.SHA256, sum[:], a.Sig) == nil
+		ok = p.N.BitLen() >= 2048 && p.E == 65537 && rsa.VerifyPKCS1v15(p, crypto.SHA256, sum[:], a.Sig) == nil
 	}
 	if !ok {
 		return bad

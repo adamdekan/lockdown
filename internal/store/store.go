@@ -177,6 +177,21 @@ func (s *Store) listen(ctx context.Context, dsn string) {
 // locked until commit, so revisions become visible strictly in order.
 // With create set, an existing different item is a conflict.
 func (s *Store) Put(ctx context.Context, kind, id string, data []byte, create bool) (int64, error) {
+	return s.write(ctx, kind, id, func(old []byte) ([]byte, error) {
+		if create && old != nil {
+			return nil, ErrConflict
+		}
+		return data, nil
+	}, true)
+}
+
+// Change replaces what is stored by what f makes of it. Nobody else can change
+// it in between. When f returns nothing, it stays as it is.
+func (s *Store) Change(ctx context.Context, kind, id string, f func(old []byte) []byte) (int64, error) {
+	return s.write(ctx, kind, id, func(old []byte) ([]byte, error) { return f(old), nil }, false)
+}
+
+func (s *Store) write(ctx context.Context, kind, id string, f func(old []byte) ([]byte, error), empty bool) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -186,14 +201,19 @@ func (s *Store) Put(ctx context.Context, kind, id string, data []byte, create bo
 	if err := tx.QueryRowContext(ctx, "UPDATE meta SET rev = rev + 1 WHERE one = 1 RETURNING rev").Scan(&rev); err != nil {
 		return 0, err
 	}
-	if create {
-		var old []byte
-		err := tx.QueryRowContext(ctx, s.q("SELECT data FROM items WHERE kind = $1 AND id = $2"), kind, id).Scan(&old)
-		if err == nil && old != nil {
-			return 0, ErrConflict
-		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return 0, err
-		}
+	// The statement above lets only one writer in at a time.
+	var old []byte
+	var was int64
+	err = tx.QueryRowContext(ctx, s.q("SELECT data, rev FROM items WHERE kind = $1 AND id = $2"), kind, id).Scan(&old, &was)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	data, err := f(old)
+	if err != nil {
+		return 0, err
+	}
+	if data == nil && !empty {
+		return was, nil
 	}
 	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO items (kind, id, rev, data) VALUES ($1, $2, $3, $4)
 		ON CONFLICT (kind, id) DO UPDATE SET rev = excluded.rev, data = excluded.data`), kind, id, rev, data); err != nil {
@@ -211,22 +231,31 @@ func (s *Store) Put(ctx context.Context, kind, id string, data []byte, create bo
 	return rev, nil
 }
 
-func (s *Store) Since(ctx context.Context, rev int64, limit int) ([]Rec, error) {
+// It returns fewer than there are when they are large, and more tells that.
+func (s *Store) Since(ctx context.Context, rev int64, limit int) (out []Rec, more bool, err error) {
 	rows, err := s.db.QueryContext(ctx, s.q("SELECT kind, id, rev, data FROM items WHERE rev > $1 ORDER BY rev LIMIT $2"), rev, limit)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
-	var out []Rec
-	for rows.Next() {
+	for size := 0; rows.Next(); {
 		var r Rec
 		if err := rows.Scan(&r.Kind, &r.ID, &r.Rev, &r.Data); err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		out = append(out, r)
+		if out = append(out, r); len(out) == limit {
+			return out, true, nil
+		}
+		if size += len(r.Data); size > maxRead {
+			return out, true, nil
+		}
 	}
-	return out, rows.Err()
+	return out, false, rows.Err()
 }
+
+// maxRead is about how much one reading returns. Clients take no more than
+// 64 MB at once, and nobody may be able to make an answer too large for them.
+const maxRead = 8 << 20
 
 // Claimed tells whether somebody holds a claim.
 func (s *Store) Claimed(ctx context.Context, key string) (ok bool, err error) {
@@ -289,12 +318,13 @@ func (s *Store) Audit(ctx context.Context, emitter string, after int64, limit in
 	}
 	defer rows.Close()
 	var out []AuditRec
-	for rows.Next() {
+	for size := 0; size <= maxRead && rows.Next(); {
 		var r AuditRec
 		if err := rows.Scan(&r.Emitter, &r.Seq, &r.Data); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
+		size += len(r.Data)
 	}
 	return out, rows.Err()
 }

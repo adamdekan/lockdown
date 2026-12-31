@@ -14,3 +14,7 @@ func Run(context.Context, *Spec) (int, error) {
 
 func Setup() error { return errors.New("not on this system") }
 func Init() error  { return errors.New("not on this system") }
+
+func own(string) bool { return false }
+
+const carefully = 0

@@ -53,7 +53,7 @@ export interface Doc {
 export interface Access { resource: string, type: string, address: string, logins?: string[], database?: string, actions: Record<string, string>, cells: Cell[] }
 export interface Request {
   id: string, who: string, user: string, resource: string, action: string, created: string, window: string, state: string
-  have: number, need: number, by?: string[], until?: string, exact: boolean, summary?: string, reason?: string, can_decide: boolean, plan?: string, step?: number, of?: number, title?: string
+  have: number, need: number, by?: string[], until?: string, exact: boolean, summary?: string, reason?: string, can_decide: boolean, unread?: boolean, plan?: string, step?: number, of?: number, title?: string
 }
 export interface NetNode {
   id: string, name: string, kind: string, user?: string, tags: string[], ip4: string, ip6: string, path: string, endpoint?: string, alive: boolean, pq: boolean
@@ -61,7 +61,7 @@ export interface NetNode {
 }
 export interface Task { id: string, agent: string, node: string, purpose: string, resources: string[], created: string, not_after: string, limits?: { calls?: number, rows?: number, changes?: number }, withdrawn?: boolean }
 export interface SecretInfo { name: string, versions: { version: number, state: string, by: string, created: string, readers: number }[], cut_off: boolean, reveal: string, rotate: string }
-export interface Pending { kind: string, id: string, title: string, signers: string[], need: number, mine: boolean, created: string, before?: string, after?: string }
+export interface Pending { kind: string, id: string, title: string, hash: string, unseen?: boolean, signers: string[], need: number, mine: boolean, created: string, before?: string, after?: string }
 export interface Token { id: string, kind: string, user?: string, name?: string, tags: string[], max_uses: number, uses: number, not_after: string, dead?: string }
 export interface Finding { level: 'high' | 'medium' | 'low', title: string, detail: string, to: string, control: string }
 export interface Forward { id: string, resource: string, type: string, listen: string, since: string }

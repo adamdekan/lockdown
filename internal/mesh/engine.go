@@ -74,6 +74,7 @@ type Engine struct {
 	lastPres string
 	lastPub  time.Time
 	forward  bool
+	routes   []netip.Prefix // of others, in use here
 	kick     chan struct{}
 	ctx      context.Context
 }
@@ -91,7 +92,9 @@ func New(ctx context.Context, cfg Config, l *trust.Ledger, log *slog.Logger) (*E
 	e.bind.onSTUN = func(a netip.AddrPort) {
 		e.mu.Lock()
 		_, known := e.mapped[a]
-		e.mapped[a] = time.Now()
+		if known || len(e.mapped) < 16 {
+			e.mapped[a] = time.Now()
+		}
 		e.mu.Unlock()
 		if !known {
 			e.Kick()
@@ -194,7 +197,7 @@ func (e *Engine) stun() {
 			_, port, _ := net.SplitHostPort(r.STUN)
 			for _, h := range a {
 				if ap, err := netip.ParseAddrPort(net.JoinHostPort(h, port)); err == nil {
-					e.bind.sendTo(ap, relay.STUNRequest())
+					e.bind.ask(ap)
 				}
 			}
 		}()
@@ -224,16 +227,19 @@ func (e *Engine) endpoints() []netip.AddrPort {
 		}
 		out = append(out, netip.AddrPortFrom(ip, port))
 	}
+	slices.SortFunc(out, netip.AddrPort.Compare)
+	var seen []netip.AddrPort // by others
 	e.mu.Lock()
 	for a, t := range e.mapped {
 		if time.Since(t) > time.Minute {
 			delete(e.mapped, a)
 		} else if !slices.Contains(out, a) {
-			out = append(out, a)
+			seen = append(seen, a)
 		}
 	}
 	e.mu.Unlock()
-	slices.SortFunc(out, netip.AddrPort.Compare)
+	slices.SortFunc(seen, netip.AddrPort.Compare)
+	out = append(out[:min(len(out), 20)], seen...)
 	if len(out) > 24 {
 		out = out[:24]
 	}
@@ -376,13 +382,24 @@ func rendezvous(self string, ns []*trust.Node) []*trust.Node {
 	return ns
 }
 
+// running lists the tasks in force. When one ends, so does what it allowed.
+func running(st *trust.State, now time.Time) (ids []string) {
+	for id, t := range st.Tasks {
+		if now.Before(t.NotAfter) && !now.Before(t.Created.Add(-2*time.Minute)) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 // apply brings WireGuard, routes and relays in line with the verified state.
 func (e *Engine) apply() {
 	st := e.ledger.State()
 	now := time.Now()
 	self := st.Nodes[e.cfg.Self.ID]
 	e.mu.Lock()
-	if now := st.PolicyHash + fmt.Sprint(len(st.Dead), len(st.Nodes), st.Unread, st.Groups); now != e.policy {
+	if now := st.PolicyHash + fmt.Sprint(len(st.Dead), len(st.Nodes), st.Unread, st.Groups, running(st, now)); now != e.policy {
 		e.policy = now
 		e.filter.Invalidate()
 	}
@@ -512,6 +529,7 @@ func (e *Engine) apply() {
 			e.drop(id, p)
 		}
 	}
+	e.routes = routes
 	if err := e.cfg.Stack.SetRoutes(routes, exit); err != nil {
 		e.log.Warn("routes", "err", err)
 	}
@@ -643,6 +661,20 @@ func (e *Engine) WhoIs(a net.Addr) *trust.Node {
 	return e.ledger.State().ByIP(ap.Addr())
 }
 
+// reaches tells whether packets to this address travel through the mesh. Others
+// would leave this computer the ordinary way, without any protection.
+func (e *Engine) reaches(ip netip.Addr) bool {
+	if e.cfg.Addrs.Range.Contains(ip) || trust.Prefix6(e.net).Contains(ip) {
+		return true
+	}
+	if !ip.IsGlobalUnicast() {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.ContainsFunc(e.routes, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
 // Dial connects to a mesh name or address.
 func (e *Engine) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
@@ -652,6 +684,9 @@ func (e *Engine) Dial(ctx context.Context, network, addr string) (net.Conn, erro
 	st := e.ledger.State()
 	ips := Usable(e.cfg.Stack, Resolve(st, host)...)
 	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip = ip.Unmap(); !e.reaches(ip) {
+			return nil, fmt.Errorf("%s is not an address on this network", host)
+		}
 		ips = []netip.Addr{ip}
 	}
 	if len(ips) == 0 {

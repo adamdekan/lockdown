@@ -3,7 +3,7 @@ const p = defineProps<{ before: string, after: string }>()
 interface Line { k: ' ' | '+' | '-' | '…', t: string }
 // A plain longest common subsequence over lines, with three lines of context.
 const lines = computed<Line[]>(() => {
-  const a = p.before.split('\n'), b = p.after.split('\n')
+  const a = printable(p.before).split('\n'), b = printable(p.after).split('\n')
   let s = 0
   while (s < a.length && s < b.length && a[s] === b[s]) s++
   let e = 0

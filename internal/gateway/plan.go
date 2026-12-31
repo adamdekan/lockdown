@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 
@@ -62,7 +61,7 @@ type PlanReply struct {
 }
 
 // access turns the description into the same Access that the call itself gets.
-func (q *Call) access(n *trust.Node, res *policy.Resource) (*Access, error) {
+func (q *Call) access(n *trust.Node, st *trust.State, res *policy.Resource) (*Access, error) {
 	req := func(method, path, body string) (*http.Request, error) {
 		if !strings.HasPrefix(path, "/") {
 			return nil, errors.New("path must start with /")
@@ -77,7 +76,7 @@ func (q *Call) access(n *trust.Node, res *policy.Resource) (*Access, error) {
 		if !cleanPath(r.URL) {
 			return nil, errors.New("ambiguous path")
 		}
-		return r, nil
+		return r, plainRequest(r)
 	}
 	switch res.Type {
 	case "http":
@@ -95,10 +94,16 @@ func (q *Call) access(n *trust.Node, res *policy.Resource) (*Access, error) {
 		if err != nil {
 			return nil, err
 		}
+		if r.Method == http.MethodPatch && r.Header.Get("Content-Type") == "" {
+			return nil, errors.New("the Content-Type of a patch says how it is applied, so name it under headers")
+		}
+		if k.unread && st.Policy.NamesObjects() {
+			return nil, errForm
+		}
 		if k.action == "" {
 			return nil, errors.New("this only looks around, it needs no step")
 		}
-		return kubeAccess(n, res.Name, k, r.Method, r.URL, []byte(q.Body)), nil
+		return kubeAccess(n, res.Name, k, r, []byte(q.Body)), nil
 	case "mcp":
 		args := q.Arguments
 		if args == nil {
@@ -106,7 +111,11 @@ func (q *Call) access(n *trust.Node, res *policy.Resource) (*Access, error) {
 		}
 		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": q.Tool, "arguments": args}})
 		a := &Access{Node: n, Resource: res.Name}
-		_, err := mcpAccess(a, &http.Request{Method: "POST", URL: &url.URL{Path: "/"}, Header: http.Header{}}, b)
+		r, err := req("POST", "/", "")
+		if err != nil {
+			return nil, err
+		}
+		_, err = mcpAccess(a, res, r, b)
 		return a, err
 	case "postgres", "mysql":
 		if _, ok := res.Profiles[q.Profile]; !ok || strings.TrimSpace(q.SQL) == "" {
@@ -150,7 +159,7 @@ func (g *Gateway) planStep(w http.ResponseWriter, r *http.Request) {
 		refuse(w, 400, "bad_request", "a plan has up to 30 steps that need an approval", "")
 		return
 	}
-	a, err := q.access(n, res)
+	a, err := q.access(n, st, res)
 	if err != nil {
 		refuse(w, 400, "bad_request", err.Error(), "")
 		return

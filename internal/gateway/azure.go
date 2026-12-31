@@ -63,27 +63,38 @@ func (g *Gateway) azureCerts(now time.Time) ([]azureCert, error) {
 		}
 	}
 	good := slices.DeleteFunc(slices.Clone(g.stores.certs), func(c azureCert) bool { return !now.Before(c.crt.NotAfter) })
-	if len(good) == 0 || good[0].crt.NotAfter.Sub(now) < azureRenew {
-		c, err := newAzureCert(g.Self.Name+" "+g.Self.ID, now)
-		if err != nil {
+	if len(good) == 0 || good[0].crt.NotAfter.Sub(now) < azureRenew && now.Sub(g.stores.certFailed) > time.Hour {
+		more, err := g.newAzureCerts(good, now)
+		if err != nil && len(good) == 0 {
 			return nil, err
-		}
-		good = slices.Insert(good, 0, c)
-		var b bytes.Buffer
-		for _, c := range good {
-			k, err := x509.MarshalPKCS8PrivateKey(c.key)
-			if err != nil {
-				return nil, err
-			}
-			pem.Encode(&b, &pem.Block{Type: "PRIVATE KEY", Bytes: k})
-			pem.Encode(&b, &pem.Block{Type: "CERTIFICATE", Bytes: c.crt.Raw})
-		}
-		if err := trust.WriteFile(g.azureFile(), b.Bytes()); err != nil {
-			return nil, err
+		} else if err != nil { // the one from before still works
+			g.stores.certFailed = now
+			g.Log.Error("the certificate for Azure can't be renewed", "until", good[0].crt.NotAfter, "err", err)
+		} else {
+			good = more
 		}
 	}
 	g.stores.certs = good
 	return good, nil
+}
+
+// newAzureCerts puts one more certificate in front and stores them all.
+func (g *Gateway) newAzureCerts(good []azureCert, now time.Time) ([]azureCert, error) {
+	c, err := newAzureCert(g.Self.Name+" "+g.Self.ID, now)
+	if err != nil {
+		return nil, err
+	}
+	good = slices.Insert(slices.Clone(good), 0, c)
+	var b bytes.Buffer
+	for _, c := range good {
+		k, err := x509.MarshalPKCS8PrivateKey(c.key)
+		if err != nil {
+			return nil, err
+		}
+		pem.Encode(&b, &pem.Block{Type: "PRIVATE KEY", Bytes: k})
+		pem.Encode(&b, &pem.Block{Type: "CERTIFICATE", Bytes: c.crt.Raw})
+	}
+	return good, trust.WriteFile(g.azureFile(), b.Bytes())
 }
 
 func newAzureCert(name string, now time.Time) (c azureCert, err error) {
@@ -223,7 +234,7 @@ func (c *storeClient) azureRead(ctx context.Context, tok string, d *policy.Secre
 	}
 	version := ""
 	if p := strings.Split(got.ID, "/"); len(p) > 5 {
-		version = trust.Printable(p[5])
+		version = trust.Printable(p[5][:min(len(p[5]), 64)])
 	}
 	if len(d.From.Names) == 0 {
 		need, _ := d.Fields()
@@ -273,20 +284,20 @@ func azureSetup(st *trust.State, s *policy.Store) (string, error) {
 		line("# It replaces all certificates and passwords of the application, so use the application for nothing else.")
 		more := ""
 		for _, c := range certs {
-			line("cat > %s.pem <<'EOF'\n%sEOF", c.name, c.pem)
-			line("az ad app credential reset --id %s --cert @%s.pem%s --output none", s.Client, c.name, more)
+			line("cat > '%s.pem' <<'EOF'\n%sEOF", c.name, c.pem)
+			line("az ad app credential reset --id %s --cert '@%s.pem'%s --output none", s.Client, c.name, more)
 			more = " --append"
 		}
 		line("az ad sp show --id %s --output none || az ad sp create --id %s --output none", s.Client, s.Client)
 	}
-	line("vault=$(az keyvault show --name %s --query id --output tsv)", name)
+	line("vault=$(az keyvault show --name '%s' --query id --output tsv)", name)
 	seen := map[string]bool{}
 	for _, d := range st.Policy.Secrets {
 		if d.From == nil || d.From.Store != s.Name || seen[d.From.Path] {
 			continue
 		}
 		seen[d.From.Path] = true
-		line(`az role assignment create --role "Key Vault Secrets User" --assignee %s --scope "$vault/secrets/%s" --output none`, s.Client, d.From.Path)
+		line(`az role assignment create --role "Key Vault Secrets User" --assignee %s --scope "$vault/secrets/"'%s' --output none`, s.Client, d.From.Path)
 	}
 	line("# This should list exactly the secrets above. Remove others with: az role assignment delete --ids ID")
 	line("az role assignment list --all --assignee %s --query '[].{role:roleDefinitionName, scope:scope, id:id}' --output table", s.Client)

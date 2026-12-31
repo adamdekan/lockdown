@@ -258,6 +258,8 @@ lockdown-verify --network NETWORK_ID task.jsonl                    # anywhere, o
 - **What it checks:** the chain from the network's first admins to each device, the task, every event, every approval against
   the exact call that ran, the order of plans, the limits and the recordings. One changed byte makes the file invalid.
 - **Get the network ID from the owner of the network**, not from the file. `lockdown status` shows it.
+- **Ask the owner for the version of the admin list, too,** and add `--admins VERSION`. Without it, somebody who was removed as an
+  admin could have made a file that ends before that. The report says so.
 - **`--whole-log`** adds every event since the task began. The file then proves itself that none is missing, but it also
   holds the events of other people. Without it, the person who makes the file vouches for that by signature.
 

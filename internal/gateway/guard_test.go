@@ -117,7 +117,7 @@ func TestTrailersAndEarlyHints(t *testing.T) {
 	const secret = "s3cr3t-value"
 	tr := http.Header{"X-Echo": {"it is " + secret}}
 	d := &redactor{values: []string{secret}}
-	io.ReadAll(d.wrap(io.NopCloser(strings.NewReader("body")), tr))
+	io.ReadAll(d.wrap(io.NopCloser(strings.NewReader("body")), &http.Response{Trailer: tr}))
 	if strings.Contains(tr.Get("X-Echo"), secret) || d.hits != 1 {
 		t.Error("the credential leaves in a trailer")
 	}

@@ -20,7 +20,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -118,6 +117,3 @@ func ServerCert(dir string) (tls.Certificate, string, error) {
 	}
 	return c, Pin(x), nil
 }
-
-// SplitTag trims the "tag:" prefix for display.
-func SplitTag(s string) string { return strings.TrimPrefix(s, "tag:") }

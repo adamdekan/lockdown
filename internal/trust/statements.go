@@ -49,6 +49,9 @@ type Authority struct {
 	Nonce     string    `json:"nonce,omitempty"`
 	Range4    string    `json:"range4,omitempty"` // only the first one counts, see Addrs
 	Needs     int       `json:"needs,omitempty"`  // lowest policy.Format that knows all of this
+	// PolicyMin is the policy in force when this list was made. Under it no
+	// older one counts any more.
+	PolicyMin int64 `json:"policy_min,omitempty"`
 }
 
 func (a *Authority) Keys() []string {

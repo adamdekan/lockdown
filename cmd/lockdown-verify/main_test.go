@@ -210,7 +210,7 @@ func TestGoodFile(t *testing.T) {
 	w.usual()
 	for _, whole := range []bool{false, true} {
 		f := w.file(whole)
-		r := Verify(f, w.net)
+		r := Verify(f, w.net, -1)
 		out := print(r)
 		if len(r.Bad) > 0 {
 			t.Fatal(out)
@@ -227,10 +227,10 @@ func TestGoodFile(t *testing.T) {
 			t.Error("other people's events are shown")
 		}
 	}
-	if r := Verify(w.file(false), "other"); len(r.Bad) == 0 {
+	if r := Verify(w.file(false), "other", -1); len(r.Bad) == 0 {
 		t.Error("another network passes")
 	}
-	if r := Verify(w.file(false), ""); len(r.Bad) > 0 || !strings.Contains(print(r), "made up a whole network") {
+	if r := Verify(w.file(false), "", -1); len(r.Bad) > 0 || !strings.Contains(print(r), "made up a whole network") {
 		t.Error("no warning without the network's identity")
 	}
 }
@@ -250,12 +250,12 @@ func TestEveryChangedByte(t *testing.T) {
 		}
 		g := slices.Clone(f)
 		g[i] ^= 1
-		if r := Verify(g, w.net); len(r.Bad) == 0 {
+		if r := Verify(g, w.net, -1); len(r.Bad) == 0 {
 			t.Fatalf("byte %d of %d changed from %q to %q and nobody noticed", i, len(f), f[i], g[i])
 		}
 	}
 	for _, g := range [][]byte{f[:len(f)-1], append(slices.Clone(f), '\n'), nil, []byte("{}\n"), f[first+1:]} {
-		if r := Verify(g, w.net); len(r.Bad) == 0 {
+		if r := Verify(g, w.net, -1); len(r.Bad) == 0 {
 			t.Error("a longer or shorter file passes")
 		}
 	}
@@ -271,7 +271,7 @@ func TestDishonestMaker(t *testing.T) {
 	var top trust.Envelope
 	json.Unmarshal(first, &top)
 	seal := func() *evidence.Seal { s, _ := trust.Decode[evidence.Seal](&top); return s }
-	if r := Verify(w.seal(seal(), body), w.net); len(r.Bad) > 0 {
+	if r := Verify(w.seal(seal(), body), w.net, -1); len(r.Bad) > 0 {
 		t.Fatal(r.Bad)
 	}
 	lines := bytes.SplitAfter(bytes.TrimSuffix(body, []byte("\n")), []byte("\n"))
@@ -281,7 +281,7 @@ func TestDishonestMaker(t *testing.T) {
 			t.Fatal(i)
 		}
 		less := bytes.Join(slices.Delete(slices.Clone(lines), i, i+1), nil)
-		if r := Verify(w.seal(seal(), less), w.net); len(r.Bad) == 0 && l.Type != "recording" && l.Env.Kind != trust.KRequest {
+		if r := Verify(w.seal(seal(), less), w.net, -1); len(r.Bad) == 0 && l.Type != "recording" && l.Env.Kind != trust.KRequest {
 			t.Errorf("line %d (%s) left out and nobody noticed: %.150s", i, l.Type, lines[i])
 		}
 		if l.Type == "recording" {
@@ -292,7 +292,7 @@ func TestDishonestMaker(t *testing.T) {
 		b, _ := json.Marshal(&l)
 		more := slices.Clone(lines)
 		more[i] = append(b, '\n')
-		if r := Verify(w.seal(seal(), bytes.Join(more, nil)), w.net); len(r.Bad) == 0 {
+		if r := Verify(w.seal(seal(), bytes.Join(more, nil)), w.net, -1); len(r.Bad) == 0 {
 			t.Errorf("line %d (%s) changed and nobody noticed", i, l.Type)
 		}
 	}
@@ -374,7 +374,7 @@ func TestWhatTheLogClaims(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld(t)
 			x.do(w)
-			r := Verify(w.file(true), w.net)
+			r := Verify(w.file(true), w.net, -1)
 			if got := strings.Join(r.Bad, "; "); (x.want == "") != (got == "") || !strings.Contains(got, x.want) {
 				t.Errorf("want %q, got %q", x.want, got)
 			}

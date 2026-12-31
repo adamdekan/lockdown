@@ -393,6 +393,7 @@ type consoleCall struct {
 	YAML       string               `json:"yaml"`
 	Passphrase string               `json:"passphrase"`
 	Admin      string               `json:"admin"`
+	Hash       string               `json:"hash"`
 	Touch      *touchAnswer         `json:"touch"`
 	Doc        json.RawMessage      `json:"doc"`
 	With       map[string]any       `json:"with"`

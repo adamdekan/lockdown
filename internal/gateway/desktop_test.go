@@ -85,7 +85,7 @@ func connectInitial(names ...string) []byte {
 }
 
 func TestRDPChannels(t *testing.T) {
-	r := &rdpRelay{d: testDesk("desktop:control", "desktop:clipboard"), proto: rdpNLA, channels: map[uint16]string{}, drop: map[string]bool{}}
+	r := &rdpRelay{d: testDesk("desktop:control", "desktop:clipboard"), proto: rdpNLA, channels: map[uint16]string{}, open: map[string]bool{}}
 	out, err := r.fromClient(connectInitial("rdpdr", "cliprdr", "drdynvc", "rail", "rdpsnd"))
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +111,7 @@ func TestRDPChannels(t *testing.T) {
 }
 
 func TestRDPClipboardFiles(t *testing.T) {
-	r := &rdpRelay{d: testDesk("desktop:control", "desktop:clipboard"), channels: map[uint16]string{1004: "cliprdr"}, io: 1003, signedIn: true, drop: map[string]bool{}}
+	r := &rdpRelay{d: testDesk("desktop:control", "desktop:clipboard"), channels: map[uint16]string{1004: "cliprdr"}, io: 1003, signedIn: true, open: map[string]bool{}}
 	msg := func(typ byte) []byte {
 		m := append([]byte{40, 0, 0, 0, 3, 0, 0, 0, typ, 0, 0, 0}, make([]byte, 36)...)
 		return sendData(0x64, 1005, 1004, m)
@@ -180,7 +180,7 @@ func FuzzRDP(f *testing.F) {
 			return
 		}
 		for _, signed := range []bool{false, true} {
-			r := &rdpRelay{d: testDesk("desktop:control", "desktop:clipboard"), names: nil, io: 1003, channels: map[uint16]string{1004: "cliprdr"}, drop: map[string]bool{}, signedIn: signed, active: signed}
+			r := &rdpRelay{d: testDesk("desktop:control", "desktop:clipboard"), names: nil, io: 1003, channels: map[uint16]string{1004: "cliprdr"}, open: map[string]bool{}, signedIn: signed, active: signed}
 			if client {
 				r.fromClient(bytes.Clone(p))
 			} else {

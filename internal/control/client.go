@@ -202,10 +202,6 @@ func (c *Client) Audit(ctx context.Context, emitter string, after int64, limit i
 	return out, c.call(ctx, "GET", fmt.Sprintf("/v1/audit?emitter=%s&after=%d&limit=%d", emitter, after, limit), nil, &out)
 }
 
-func (c *Client) AuditHeads(ctx context.Context) (out map[string]int64, err error) {
-	return out, c.call(ctx, "GET", "/v1/audit/heads", nil, &out)
-}
-
 // Seen asks every control server when it last heard from each node, and keeps
 // the most recent answer.
 func (c *Client) Seen(ctx context.Context) (map[string]time.Time, error) {
@@ -239,16 +235,6 @@ func (c *Client) Seen(ctx context.Context) (map[string]time.Time, error) {
 func (c *Client) PutChunk(ctx context.Context, id string, n int64, b []byte) error {
 	_, err := c.Do(ctx, "PUT", fmt.Sprintf("/v1/rec/%s/%d", id, n), b)
 	return err
-}
-
-// Chunk returns nil at the end of a recording.
-func (c *Client) Chunk(ctx context.Context, id string, n int64) ([]byte, error) {
-	b, err := c.Do(ctx, "GET", fmt.Sprintf("/v1/rec/%s/%d", id, n), nil)
-	var ae *APIError
-	if errors.As(err, &ae) && ae.Code == http.StatusNotFound {
-		return nil, nil
-	}
-	return b, err
 }
 
 // SyncOnce pulls everything after since into the ledger.
@@ -301,7 +287,7 @@ func (c *Client) Pull(ctx context.Context) (*trust.Ledger, error) {
 func (c *Client) Follow(ctx context.Context, l *trust.Ledger, log *slog.Logger, onChange func(), onLink func(error)) {
 	var since int64
 	backoff := 200 * time.Millisecond
-	policy := ""
+	policy, missed := "", false
 	for ctx.Err() == nil {
 		rctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 		next, changed, err := c.SyncOnce(rctx, l, since, 25, log)
@@ -311,13 +297,16 @@ func (c *Client) Follow(ctx context.Context, l *trust.Ledger, log *slog.Logger, 
 		}
 		onLink(err)
 		if err != nil {
+			// What came before the failure is already in the ledger.
+			since, missed = next, missed || changed
 			time.Sleep(backoff + rand.N(backoff))
 			backoff = min(backoff*2, 5*time.Second)
 			continue
 		}
 		backoff = 200 * time.Millisecond
 		since = next
-		if changed {
+		if changed || missed {
+			missed = false
 			// Visibility depends on policy, so older items may have opened up.
 			if h := l.State().PolicyHash; h != policy {
 				if policy != "" {

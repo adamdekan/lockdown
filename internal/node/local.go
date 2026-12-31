@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -324,7 +325,7 @@ func (l *Local) Dial(ctx context.Context, addr string) (net.Conn, error) {
 	}
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
-	fmt.Fprintf(c, "GET /dial?addr=%s HTTP/1.1\r\nHost: local\r\n\r\n", addr)
+	fmt.Fprintf(c, "GET /dial?addr=%s HTTP/1.1\r\nHost: local\r\n\r\n", url.QueryEscape(addr))
 	// Read the header byte by byte, what follows belongs to the stream.
 	var h []byte
 	one := make([]byte, 1)

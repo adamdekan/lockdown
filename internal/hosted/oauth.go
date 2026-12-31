@@ -352,8 +352,12 @@ type code struct {
 // callback is where the identity provider sends the person back to.
 func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if !s.rates.Allow(netx.Network(r.RemoteAddr)) {
+		page(w, 429, "Too many attempts", "Wait a minute and try again.", nil)
+		return
+	}
 	x := s.asked(r, "login", q.Get("state"))
-	if x == nil {
+	if x == nil || !s.first(x) {
 		page(w, 400, "This took too long", "Start again in the assistant.", nil)
 		return
 	}
@@ -365,8 +369,10 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	detail := map[string]string{"client": x.Name, "to": host(x.Redirect), "person": user}
 	if err != nil {
 		s.Log.Warn("sign-in refused", "agent", x.Agent, "err", err)
-		detail["why"] = err.Error()
-		a.Tell("agent.signin", "denied", detail)
+		if user != "" { // a stranger without a login must not fill the agent's log
+			detail["why"] = err.Error()
+			a.Tell("agent.signin", "denied", detail)
+		}
 		s.back(w, r, x.Redirect, x.State, url.Values{"error": {"access_denied"}, "error_description": {err.Error()}})
 		return
 	}
@@ -385,6 +391,23 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	s.codes[hash(c)] = &code{ask: *x, user: user, until: time.Now().Add(codeFor)}
 	s.mu.Unlock()
 	s.back(w, r, x.Redirect, x.State, url.Values{"code": {c}})
+}
+
+// first tells whether this request comes back for the first time.
+func (s *Server) first(x *ask) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, t := range s.used {
+		if time.Now().After(t) {
+			delete(s.used, k)
+		}
+	}
+	k := "ask " + x.ID
+	if _, ok := s.used[k]; ok {
+		return false
+	}
+	s.used[k] = time.Unix(x.Until+1, 0)
+	return true
 }
 
 func host(raw string) string {
@@ -426,7 +449,7 @@ func (s *Server) person(t *oidc.IDToken) (string, error) {
 	if err := t.Claims(&cl); err != nil {
 		return "", err
 	}
-	if v, ok := cl["email_verified"].(bool); ok && !v {
+	if !netx.Verified(cl) {
 		return "", errors.New("the email address is not verified")
 	}
 	u, _ := cl[s.Login.Claim].(string)
@@ -436,11 +459,18 @@ func (s *Server) person(t *oidc.IDToken) (string, error) {
 	return strings.ToLower(u), nil
 }
 
+// ErrAway means that nobody can say at the moment whether an agent is still in
+// the network, because its node doesn't answer.
+var ErrAway = errors.New("this agent isn't reachable at the moment")
+
 // may tells whether this person answers for the agent, right now.
 func (s *Server) may(r *http.Request, a *Agent, user string) error {
 	name, owner, err := a.Who(r.Context())
 	if err != nil {
 		s.Log.Warn("agent not usable", "agent", a.Path, "err", err)
+		if errors.Is(err, ErrAway) {
+			return ErrAway
+		}
 		return errors.New("this agent is not in the network")
 	}
 	if user == "" || !strings.EqualFold(user, owner) {
@@ -601,12 +631,17 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 		o = *x
 	}
 	s.mu.Unlock()
-	if x == nil || o.Refresh == "" || time.Now().After(o.Until) || f.Get("client_id") != o.Client {
+	a := s.agents[o.Agent] // nil when it was taken out of the configuration
+	if x == nil || a == nil || o.Refresh == "" || time.Now().After(o.Until) || f.Get("client_id") != o.Client {
 		bad()
 		return
 	}
 	// The person may have left since, or the agent was stopped.
-	err := s.may(r, s.agents[o.Agent], o.User)
+	err := s.may(r, a, o.User)
+	if errors.Is(err, ErrAway) { // for example while it restarts
+		fail(w, 503, "temporarily_unavailable", ErrAway.Error())
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if x = s.sess[id]; x == nil {
@@ -615,13 +650,12 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 	}
 	h := hash(t)
 	// An answer can get lost, so the token before works a moment longer. After
-	// that its use means that somebody has a copy.
+	// that its use means that somebody has a copy, and so does any older one:
+	// whoever knows the id of a sign-in once had a token of it.
 	if err != nil || h != x.Refresh && (h != x.Before || time.Since(x.Turned) > 30*time.Second) {
-		if err != nil || h == x.Before {
-			s.Log.Warn("a sign-in was ended", "agent", x.Agent, "why", err)
-			delete(s.sess, id)
-			s.save()
-		}
+		s.Log.Warn("a sign-in was ended", "agent", x.Agent, "why", err)
+		delete(s.sess, id)
+		s.save()
 		bad()
 		return
 	}

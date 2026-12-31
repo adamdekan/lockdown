@@ -53,22 +53,22 @@ func names(domain, name string) []string {
 }
 
 // dropHeaders removes what a policy didn't see but a target may act on:
-// other methods and paths, and names with an underscore, which many servers
+// other methods and paths, who a proxy in front has signed in, and names with an underscore, which many servers
 // read as a dash, so that they could stand in for a header set here.
 func dropHeaders(h http.Header) {
 	for k := range h {
 		switch {
-		case strings.Contains(k, "_"), strings.HasPrefix(k, "Lockdown-"):
+		case strings.Contains(k, "_"), strings.HasPrefix(k, "Lockdown-"), strings.HasPrefix(k, "X-Forwarded-"):
 			delete(h, k)
 		}
 	}
-	for _, k := range []string{"X-Http-Method-Override", "X-Http-Method", "X-Method-Override", "X-Original-Url", "X-Original-Uri", "X-Rewrite-Url", "X-Forwarded-Uri", "X-Forwarded-Method", "X-Forwarded-Prefix"} {
+	for _, k := range []string{"X-Http-Method-Override", "X-Http-Method", "X-Method-Override", "X-Original-Url", "X-Original-Uri", "X-Rewrite-Url", "X-Real-Ip", "Forwarded"} {
 		h.Del(k)
 	}
 }
 
 // Headers that say nothing about what a call does, or differ on every try.
-var plainHeaders = regexp.MustCompile(`^(?i)(accept(-.*)?|user-agent|host|connection|content-length|cache-control|pragma|origin|referer|priority|dnt|te|keep-alive|expect|range|if-(none-match|modified-since)|upgrade-insecure-requests|sec-.*|proxy-.*|via|forwarded|x-forwarded-.*|x-real-ip|x-request-id|x-correlation-id|x-amzn-trace-id|idempotency-key|traceparent|tracestate|baggage|mcp-.*)$`)
+var plainHeaders = regexp.MustCompile(`^(?i)(accept(-.*)?|user-agent|host|connection|content-length|cache-control|pragma|origin|referer|priority|dnt|te|keep-alive|expect|range|if-(none-match|modified-since)|upgrade-insecure-requests|sec-.*|proxy-.*|via|x-request-id|x-correlation-id|x-amzn-trace-id|idempotency-key|traceparent|tracestate|baggage|mcp-(session-id|protocol-version))$`)
 
 // callHeaders lists the headers that can change what a call does, for the
 // approver and for the digest of the operation. inject is set by the gateway.
@@ -90,12 +90,16 @@ func callHeaders(h http.Header, inject string) (out []string) {
 	return out
 }
 
+const blanks = `\t\v\f\r\x{85}\p{Zs}\x{115f}\x{1160}\x{2800}\x{3164}\x{ffa0}`
+
 // maxShown is how much of a call an approver is asked to read.
 const maxShown = 16 << 10
 
 var (
-	manyBlanks = regexp.MustCompile(`[ \t\r]{40,}`)
-	manyLines  = regexp.MustCompile(`(?:[ \t\r]*\n){5,}`)
+	// Also those that aren't blanks by name and look like one.
+	manyBlanks = regexp.MustCompile(`[` + blanks + `]{40,}`)
+	lineEnds   = regexp.MustCompile(`[\n\x{2028}\x{2029}]`)
+	manyLines  = regexp.MustCompile(`(?:[` + blanks + `]*[\n\x{2028}\x{2029}]){5,}`)
 )
 
 // describe sets the text for approvers. Nothing may be hidden from them: long
@@ -104,8 +108,10 @@ func (a *Access) describe(text string) {
 	if !utf8.ValidString(text) {
 		text = "[binary data, sha256 " + policy.Digest(text) + "]\n" + strings.ToValidUTF8(text, "\ufffd")
 	}
-	text = manyBlanks.ReplaceAllStringFunc(text, func(s string) string { return fmt.Sprintf(" [%d blanks] ", len(s)) })
-	text = manyLines.ReplaceAllStringFunc(text, func(s string) string { return fmt.Sprintf("\n[%d empty lines]\n", strings.Count(s, "\n")-1) })
+	text = manyBlanks.ReplaceAllStringFunc(text, func(s string) string { return fmt.Sprintf(" [%d blanks] ", utf8.RuneCountInString(s)) })
+	text = manyLines.ReplaceAllStringFunc(text, func(s string) string {
+		return fmt.Sprintf("\n[%d empty lines]\n", len(lineEnds.FindAllString(s, -1))-1)
+	})
 	a.cut = len(text) > maxShown
 	if a.cut {
 		n := maxShown
@@ -123,6 +129,27 @@ const maxConns = 256
 type connCount struct {
 	mu sync.Mutex
 	n  map[string]int
+}
+
+func (c *connCount) add(id string, limit int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n == nil {
+		c.n = map[string]int{}
+	}
+	if c.n[id] >= limit {
+		return false
+	}
+	c.n[id]++
+	return true
+}
+
+func (c *connCount) done(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n[id]--; c.n[id] <= 0 {
+		delete(c.n, id)
+	}
 }
 
 // fairListener keeps one node from using up the gateway.
@@ -143,23 +170,11 @@ func (l *fairListener) Accept() (net.Conn, error) {
 			c.Close()
 			continue
 		}
-		l.count.mu.Lock()
-		ok := l.count.n[n.ID] < maxConns
-		if ok {
-			l.count.n[n.ID]++
-		}
-		l.count.mu.Unlock()
-		if !ok {
+		if !l.count.add(n.ID, maxConns) {
 			c.Close()
 			continue
 		}
-		return &fairConn{Conn: c, done: sync.OnceFunc(func() {
-			l.count.mu.Lock()
-			defer l.count.mu.Unlock()
-			if l.count.n[n.ID]--; l.count.n[n.ID] <= 0 {
-				delete(l.count.n, n.ID)
-			}
-		})}, nil
+		return &fairConn{Conn: c, done: sync.OnceFunc(func() { l.count.done(n.ID) })}, nil
 	}
 }
 

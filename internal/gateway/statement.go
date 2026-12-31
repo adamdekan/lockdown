@@ -43,6 +43,7 @@ func (g *Gateway) pgStatements(ctx context.Context, c net.Conn, be *pgproto3.Bac
 		pgFatal(be, "08001", "the database cannot be reached or refused the gateway")
 		return
 	}
+	be.SetMaxBodyLen(1 << 20) // nobody could approve more
 	be.Send(&pgproto3.AuthenticationOk{})
 	for _, k := range []string{"server_version", "server_encoding", "client_encoding", "DateStyle", "IntervalStyle", "TimeZone", "integer_datetimes", "standard_conforming_strings"} {
 		if v := adm.ParameterStatus(k); v != "" {
@@ -100,7 +101,12 @@ func (g *Gateway) pgStatements(ctx context.Context, c net.Conn, be *pgproto3.Bac
 
 // pgOne runs one approved statement. The error is for a client that is gone.
 func (g *Gateway) pgOne(ctx context.Context, c net.Conn, be *pgproto3.Backend, n *trust.Node, res *policy.Resource, profile, sql string, ck uint64, refuse func(code, msg string)) error {
-	s, z, err := g.open(ctx, statement(n, res, profile, sql), map[string]any{"type": "postgres", "database": res.Database, "profile": profile, "timestamp": time.Now().Unix()})
+	a := statement(n, res, profile, sql)
+	if err := g.uncounted(a, sql, false); err != nil {
+		refuse("54000", err.Error())
+		return nil
+	}
+	s, z, err := g.open(ctx, a, map[string]any{"type": "postgres", "database": res.Database, "profile": profile, "timestamp": time.Now().Unix()})
 	if err != nil {
 		refuse("28000", err.Error())
 		return nil
@@ -148,6 +154,8 @@ func (g *Gateway) pgOne(ctx context.Context, c net.Conn, be *pgproto3.Backend, n
 	}
 	s.Note("statements", "1")
 	var rows int64
+	out := false // rows of a COPY go to the client
+	s.spent("changes", pgDefines(sql))
 	defer func() { s.Note("rows", fmt.Sprint(rows)) }()
 	for {
 		m, err := fe.Receive()
@@ -172,6 +180,8 @@ func (g *Gateway) pgOne(ctx context.Context, c net.Conn, be *pgproto3.Backend, n
 				return fail("the connection to the database broke", err)
 			}
 			continue
+		case *pgproto3.CopyOutResponse:
+			out = true
 		case *pgproto3.DataRow, *pgproto3.CopyData:
 			if rows++; res.Limits.Rows > 0 && rows > res.Limits.Rows {
 				why := fmt.Sprintf("row limit of %d reached", res.Limits.Rows)
@@ -186,7 +196,8 @@ func (g *Gateway) pgOne(ctx context.Context, c net.Conn, be *pgproto3.Backend, n
 			}
 		case *pgproto3.CommandComplete:
 			s.Rec.Add("r", string(m.CommandTag))
-			s.spent("changes", pgChanges(string(m.CommandTag))) // the next one is refused
+			s.spent("changes", pgChanges(string(m.CommandTag), out)) // the next one is refused
+			out = false
 		case *pgproto3.ErrorResponse:
 			s.Rec.Add("e", m.Code+" "+m.Message)
 		case *pgproto3.ParameterStatus:
@@ -207,6 +218,7 @@ var myChatter = regexp.MustCompile(`(?is)^\s*select\s+(@@version_comment\s+limit
 
 // myStatements talks to a client after its sign-in.
 func (g *Gateway) myStatements(ctx context.Context, cl *myConn, n *trust.Node, res *policy.Resource, h *myHello, thread uint32) {
+	cl.most = 1 << 20 // far more than an approver can be shown
 	for {
 		cl.c.SetReadDeadline(time.Now().Add(res.Limits.MaxSession.D()))
 		cl.seq = 0
@@ -227,9 +239,7 @@ func (g *Gateway) myStatements(ctx context.Context, cl *myConn, n *trust.Node, r
 			}
 		case 24, 25: // no answer
 		case 3:
-			if q := string(b[1:]); len(b) == maxChunk {
-				return
-			} else if myChatter.MatchString(q) {
+			if q := string(b[1:]); myChatter.MatchString(q) {
 				err = cl.send(myErr(1235, "42000", oneByOne))
 			} else {
 				err = g.myOne(ctx, cl, n, res, h, q, thread)
@@ -246,7 +256,11 @@ func (g *Gateway) myStatements(ctx context.Context, cl *myConn, n *trust.Node, r
 // myOne runs one approved statement. The error is for a client that is gone.
 func (g *Gateway) myOne(ctx context.Context, cl *myConn, n *trust.Node, res *policy.Resource, h *myHello, q string, shown uint32) error {
 	refuse := func(code uint16, state, msg string) error { return cl.send(myErr(code, state, msg)) }
-	s, z, err := g.open(ctx, statement(n, res, h.user, q), map[string]any{"type": "mysql", "database": res.Database, "profile": h.user, "timestamp": time.Now().Unix()})
+	a := statement(n, res, h.user, q)
+	if err := g.uncounted(a, q, true); err != nil {
+		return refuse(1235, "42000", err.Error())
+	}
+	s, z, err := g.open(ctx, a, map[string]any{"type": "mysql", "database": res.Database, "profile": h.user, "timestamp": time.Now().Unix()})
 	if err != nil {
 		return refuse(1045, "28000", err.Error())
 	}
@@ -269,7 +283,7 @@ func (g *Gateway) myOne(ctx context.Context, cl *myConn, n *trust.Node, res *pol
 	defer g.myKillable(n, res, thread, shown)()
 	defer context.AfterFunc(s.Ctx, func() { up.c.SetDeadline(time.Now()) })()
 
-	r := &myRelay{g: g, s: s, res: res, node: n, name: res.Name, cl: cl, up: up, prepared: map[uint32]string{}}
+	r := &myRelay{g: g, s: s, res: res, node: n, name: res.Name, cl: cl, up: up, prepared: map[uint32]myStmt{}, long: map[uint32]*bulk{}}
 	s.Rec.Add("q", q)
 	s.Note("statements", "1")
 	defer func() { s.Note("rows", fmt.Sprint(r.rows)) }()

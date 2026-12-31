@@ -33,6 +33,7 @@ type flow struct {
 const (
 	blockFor = 30  // seconds
 	maxFlows = 512 // that one peer can start, per shard
+	udpStays = 60  // seconds
 )
 
 type shard struct {
@@ -51,15 +52,17 @@ func (s *shard) remove(k flowKey) {
 }
 
 // add stores a flow. A peer with too many loses an old one of its own, which
-// only means that its next packet goes through the policy again.
-func (s *shard) add(k flowKey, fl *flow) {
+// only means that its next packet goes through the policy again. That isn't so
+// for UDP while the program here still sends: its next packet would look like
+// the start of a new flow from this side. So those stay, and add says no.
+func (s *shard) add(k flowKey, fl *flow) bool {
 	s.remove(k)
 	if a := k.remote.Addr(); !fl.out {
 		if s.in[a] >= maxFlows {
 			var old flowKey
 			n, seen := 0, int64(0)
 			for x, y := range s.m {
-				if y.out || x.remote.Addr() != a {
+				if y.out || x.remote.Addr() != a || x.proto == pUDP && fl.seen-y.seen < min(udpStays, y.ttl(pUDP)) {
 					continue
 				}
 				if n == 0 || y.seen < seen {
@@ -69,11 +72,15 @@ func (s *shard) add(k flowKey, fl *flow) {
 					break
 				}
 			}
+			if n == 0 {
+				return false
+			}
 			s.remove(old)
 		}
 		s.in[a]++
 	}
 	s.m[k] = fl
+	return true
 }
 
 // Decider answers whether a peer may open a connection to this node.
@@ -89,10 +96,19 @@ type Filter struct {
 	shards  [64]shard
 	Dropped atomic.Int64
 	now     atomic.Int64
+
+	fragMu sync.Mutex
+	frags  map[fragKey]int64 // packets whose first fragment was let in, and when
+}
+
+type fragKey struct {
+	src, dst netip.Addr
+	proto    uint8
+	id       uint32
 }
 
 func NewFilter(d tun.Device, decide Decider) *Filter {
-	f := &Filter{Device: d, decide: decide, seed: maphash.MakeSeed()}
+	f := &Filter{Device: d, decide: decide, seed: maphash.MakeSeed(), frags: map[fragKey]int64{}}
 	for i := range f.shards {
 		f.shards[i].m, f.shards[i].in = map[flowKey]*flow{}, map[netip.Addr]int{}
 	}
@@ -115,6 +131,8 @@ type pkt struct {
 	echoReq      bool
 	icmpErr      bool
 	fragment     bool // not the first fragment
+	more         bool // the first one of several
+	id           uint32
 }
 
 func parse(b []byte) (p pkt, ok bool) {
@@ -130,6 +148,7 @@ func parse(b []byte) (p pkt, ok bool) {
 		}
 		p.src, p.dst, p.proto = netip.AddrFrom4([4]byte(b[12:16])), netip.AddrFrom4([4]byte(b[16:20])), b[9]
 		frag := binary.BigEndian.Uint16(b[6:])
+		p.id, p.more = uint32(binary.BigEndian.Uint16(b[4:])), frag&0x2000 != 0
 		if off := frag & 0x1fff; off != 0 {
 			// A tiny offset could overwrite the header that was checked.
 			p.fragment = true
@@ -147,6 +166,7 @@ func parse(b []byte) (p pkt, ok bool) {
 				return p, false
 			}
 			p.proto = l4[0]
+			p.id, p.more = binary.BigEndian.Uint32(l4[4:]), l4[3]&1 != 0
 			if off := binary.BigEndian.Uint16(l4[2:]) >> 3; off != 0 {
 				p.fragment = true
 				return p, off >= 8
@@ -222,11 +242,9 @@ func (f *Filter) outbound(b []byte) bool {
 	s.Lock()
 	defer s.Unlock()
 	if fl := s.m[k]; fl != nil && now-fl.seen < fl.ttl(p.proto) {
-		if fl.blocked {
-			return false
-		}
+		// A blocked flow stays blocked for as long as the program here sends.
 		fl.seen = now
-		return true
+		return !fl.blocked
 	}
 	// Only a connection attempt may open a TCP flow. Otherwise a late reply on
 	// a connection that policy just closed would open it again.
@@ -242,11 +260,64 @@ func (f *Filter) inbound(b []byte) bool {
 		return false
 	}
 	if p.fragment {
-		return true // useless without the first fragment, which is checked
+		f.fragMu.Lock()
+		defer f.fragMu.Unlock()
+		at, ok := f.frags[fragKey{p.src, p.dst, p.proto, p.id}]
+		return ok && f.now.Load()-at < fragFor
 	}
 	if p.icmpErr {
-		return true
+		return f.about(b, p)
 	}
+	if !f.passes(p) {
+		return false
+	}
+	if p.more {
+		f.fragMu.Lock()
+		if len(f.frags) >= 4096 {
+			clear(f.frags)
+		}
+		f.frags[fragKey{p.src, p.dst, p.proto, p.id}] = f.now.Load()
+		f.fragMu.Unlock()
+	}
+	return true
+}
+
+const fragFor = 30 // seconds, as long as others wait for the rest of a packet
+
+// about lets an ICMP error in when it belongs to something that is open. It
+// carries the start of the packet that it is about.
+func (f *Filter) about(b []byte, p pkt) bool {
+	in := b[min(len(b), 48):]
+	if p.proto == pICMP {
+		in = b[min(len(b), int(b[0]&15)*4+8):]
+	}
+	var k flowKey
+	var l4 []byte
+	switch {
+	case p.proto == pICMP && len(in) >= 20 && in[0]>>4 == 4 && binary.BigEndian.Uint16(in[6:])&0x1fff == 0:
+		k.proto, l4 = in[9], in[min(len(in), int(in[0]&15)*4):]
+		k.local, k.remote = netip.AddrPortFrom(netip.AddrFrom4([4]byte(in[12:16])), 0), netip.AddrPortFrom(netip.AddrFrom4([4]byte(in[16:20])), 0)
+	case p.proto == pICMPv6 && len(in) >= 40 && in[0]>>4 == 6:
+		k.proto, l4 = in[6], in[40:]
+		k.local, k.remote = netip.AddrPortFrom(netip.AddrFrom16([16]byte(in[8:24])), 0), netip.AddrPortFrom(netip.AddrFrom16([16]byte(in[24:40])), 0)
+	}
+	if len(l4) < 8 || k.local.Addr() != p.dst {
+		return false
+	}
+	from, to := binary.BigEndian.Uint16(l4), binary.BigEndian.Uint16(l4[2:])
+	if k.proto == pICMP || k.proto == pICMPv6 {
+		from = binary.BigEndian.Uint16(l4[4:])
+		to = from
+	}
+	k.local, k.remote = netip.AddrPortFrom(k.local.Addr(), from), netip.AddrPortFrom(k.remote.Addr(), to)
+	s := f.shard(k)
+	s.Lock()
+	defer s.Unlock()
+	fl := s.m[k]
+	return fl != nil && !fl.blocked && f.now.Load()-fl.seen < fl.ttl(k.proto)
+}
+
+func (f *Filter) passes(p pkt) bool {
 	k := flowKey{netip.AddrPortFrom(p.dst, p.dport), netip.AddrPortFrom(p.src, p.sport), p.proto}
 	s, now, gen := f.shard(k), f.now.Load(), f.gen.Load()
 	s.Lock()
@@ -277,15 +348,21 @@ func (f *Filter) inbound(b []byte) bool {
 		return false
 	}
 	s.Lock()
-	s.add(k, &flow{gen: gen, seen: now})
-	s.Unlock()
-	return true
+	defer s.Unlock()
+	return s.add(k, &flow{gen: gen, seen: now})
 }
 
 // Sweep drops idle flows. It runs about once a second and also drives the clock.
 func (f *Filter) Sweep() {
 	now := time.Now().Unix()
 	f.now.Store(now)
+	f.fragMu.Lock()
+	for k, at := range f.frags {
+		if now-at >= fragFor {
+			delete(f.frags, k)
+		}
+	}
+	f.fragMu.Unlock()
 	s := &f.shards[now%int64(len(f.shards))]
 	s.Lock()
 	defer s.Unlock()

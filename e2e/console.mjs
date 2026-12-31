@@ -506,6 +506,52 @@ await check("a credential moves to OpenBao and back, all from the page", async (
   await until("the value from here", works);
 });
 
+await check("the same with Azure Key Vault, from the page", async () => {
+  await bob.go("/vault", "Vault");
+  await btn(bob, "Add manager").click();
+  let d = dialog(bob);
+  await d.getByLabel("Name", { exact: true }).fill("cloud");
+  await d.getByLabel("Kind").click();
+  await bob.getByRole("option", { name: "Azure Key Vault" }).click();
+  await d.getByLabel("Address", { exact: true }).fill("https://10.10.0.18:8444");
+  await d.getByLabel("Application (client) ID").fill(process.env.AZURE_CLIENT);
+  await d.getByLabel("Directory (tenant) ID").fill(process.env.AZURE_TENANT);
+  await d.getByLabel("Sign-in address").fill("https://10.10.0.18:8443");
+  await d.getByLabel("Certificate authority").fill(readFileSync(RUN + "/azure/ca.pem", "utf8"));
+  await bob.screenshot({ path: `${shots}/vault-azure.png` });
+  await btn(d, "Add to draft").click();
+  const c = bob.getByRole("article", { name: "tickets-token" });
+  await btn(c, "Take from a manager: tickets-token").click();
+  d = dialog(bob);
+  await d.getByLabel("Path").or(d.getByLabel("Name of the secret")).first().fill("tickets");
+  await bob.screenshot({ path: `${shots}/vault-azure-place.png` });
+  await btn(d, "Add to draft").click();
+  await publish(bob);
+  await toast(bob, "is in force");
+  await bob.getByRole("dialog").waitFor({ state: "detached" });
+  await bob.go("/vault", "Vault");
+  const works = () => ns("alice", "curl", "-s", "--noproxy", "*", "http://tickets.acme.internal/tickets").includes("disk almost full");
+  must(!works(), "it worked before Azure knew the gateways");
+  let text = "";
+  await until("both certificates", async () => {
+    await btn(bob, "Setup commands for cloud").click();
+    const box = dialog(bob).locator("pre, code").first();
+    text = await box.textContent({ timeout: 3000 }).catch(() => "");
+    if (text) await bob.screenshot({ path: `${shots}/vault-azure-setup.png` });
+    await bob.keyboard.press("Escape");
+    return (text.match(/BEGIN CERTIFICATE/g) || []).length === 2;
+  });
+  writeFileSync(RUN + "/azure/page.sh", readFileSync(RUN + "/azure/admin.sh", "utf8") + text);
+  ns("ops", "sh", "-e", RUN + "/azure/page.sh");
+  await until("the value from Azure", works);
+  await btn(c, "Keep it here instead: tickets-token").click();
+  await btn(bob, "Remove cloud").click();
+  await publish(bob);
+  await toast(bob, "is in force");
+  await bob.getByRole("dialog").waitFor({ state: "detached" });
+  await until("the value from here", works);
+});
+
 // A security key made of software, plugged into bob's browser. Chromium speaks
 // CTAP2 to it like to a real one.
 const usb = await bob.context().newCDPSession(bob);
@@ -529,7 +575,7 @@ await check("bob registers a security key, an admin compares the code and accept
   await bob.screenshot({ path: `${shots}/security-key.png` });
   await bob.go("/people", "People");
   const offer = bob.locator("li", { hasText: "Blue key" });
-  must(await offer.locator("code").textContent() === code && /^([0-9a-f]{4} ){2}[0-9a-f]{4}$/.test(code), "the codes differ");
+  must(await offer.locator("code").textContent() === code && /^([0-9a-f]{4} ){4}[0-9a-f]{4}$/.test(code), "the codes differ");
   await bob.screenshot({ path: `${shots}/security-key-accept.png` });
   await btn(offer, "Add to draft").click();
   await bob.go("/resources/orders-db");

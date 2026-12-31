@@ -131,6 +131,7 @@ func (l *Log) Write(ev Event) error { return l.Append(&ev) }
 
 // Append is Write that also fills in the place of the event in the log.
 func (l *Log) Append(ev *Event) error {
+	ev.fit()
 	p := pending{ev, make(chan error, 1)}
 	select {
 	case l.in <- p:
@@ -143,6 +144,62 @@ func (l *Log) Append(ev *Event) error {
 	case <-l.stopped:
 		return errors.New("audit log closed")
 	}
+}
+
+const (
+	longText = 16 << 10 // the longest text in an event
+	maxEvent = 256 << 10
+	maxBatch = 3 << 20 // a server takes 4 MB at once
+)
+
+// fit cuts texts that are too long. One event that no server takes would hold
+// up all that come after it.
+func (e *Event) fit() {
+	from := *e
+	for most := longText; ; most /= 4 {
+		*e = from
+		cut := func(s string) string {
+			if len(s) <= most {
+				return s
+			}
+			return strings.ToValidUTF8(s[:most], "") + fmt.Sprintf(" [cut, %d bytes]", len(s))
+		}
+		for _, s := range []*string{&e.Type, &e.Outcome, &e.Principal, &e.User, &e.Node, &e.Resource, &e.Action, &e.Session, &e.Task, &e.Purpose} {
+			*s = cut(*s)
+		}
+		d := make(map[string]string, len(e.Detail)) // the caller's stays as it is
+		for k, v := range e.Detail {
+			if d[cut(k)] = cut(v); len(d) >= 200 {
+				break
+			}
+		}
+		if e.Detail != nil {
+			e.Detail = d
+		}
+		for i := range e.Policies {
+			if len(e.Policies[i]) > most {
+				e.Policies = slices.Clone(e.Policies)
+				e.Policies[i] = cut(e.Policies[i])
+			}
+		}
+		if len(e.Policies) > 200 {
+			e.Policies = e.Policies[:200]
+		}
+		if b, _ := json.Marshal(e); len(b) <= maxEvent || most < 256 {
+			return
+		}
+	}
+}
+
+// some returns as many events from the start as fit into one upload.
+func some(envs []*trust.Envelope) []*trust.Envelope {
+	size := 0
+	for i, e := range envs[:min(len(envs), 200)] {
+		if size += len(e.Payload)*4/3 + 500; size > maxBatch && i > 0 {
+			return slices.Clone(envs[:i])
+		}
+	}
+	return slices.Clone(envs[:min(len(envs), 200)])
 }
 
 // run commits events in groups so that one fsync covers all waiting writers.
@@ -332,7 +389,7 @@ func (l *Log) unsentAfter(sent int64) ([]*trust.Envelope, error) {
 		l.recent, l.first = l.recent[d:], l.first+d
 	}
 	if len(l.recent) > 0 && l.first == sent+1 {
-		return slices.Clone(l.recent[:min(len(l.recent), 200)]), nil
+		return some(l.recent), nil
 	}
 	envs, _, err := readFile(l.path)
 	if err != nil {
@@ -346,7 +403,7 @@ func (l *Log) unsentAfter(sent int64) ([]*trust.Envelope, error) {
 			}
 			envs = envs[i:]
 			l.recent, l.first = slices.Clone(envs[:min(len(envs), maxRecent)]), h.Seq
-			return slices.Clone(l.recent[:min(len(l.recent), 200)]), nil
+			return some(l.recent), nil
 		}
 	}
 	return nil, nil

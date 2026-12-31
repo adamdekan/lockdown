@@ -1,6 +1,7 @@
 package netx
 
 import (
+	"net/netip"
 	"sync"
 
 	"golang.org/x/time/rate"
@@ -38,4 +39,23 @@ func (r *Rates) Allow(who string) bool {
 		r.by[who] = l
 	}
 	return l.Allow()
+}
+
+// Verified tells whether a login's email address counts. Providers that say
+// nothing about it are fine, but whatever isn't a clear yes is a no: some
+// write the answer as text.
+func Verified(claims map[string]any) bool {
+	v, said := claims["email_verified"]
+	return !said || v == true || v == "true"
+}
+
+// Site is Network with the bigger share of the address space that one customer
+// of a provider commonly gets.
+func Site(addr string) string {
+	n := Network(addr)
+	if p, err := netip.ParsePrefix(n); err == nil {
+		p, _ = p.Addr().Prefix(48)
+		return p.String()
+	}
+	return n
 }

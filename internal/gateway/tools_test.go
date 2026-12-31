@@ -127,7 +127,7 @@ func TestToolDigest(t *testing.T) {
 func TestOtherSpellingsOfToolCalls(t *testing.T) {
 	for _, m := range []string{"Tools/Call", "tools/call ", "TOOLS/LIST", "tools/li\u017ft"} {
 		b, _ := json.Marshal(map[string]any{"method": m, "params": map[string]any{"name": "x"}})
-		if _, err := mcpAccess(&Access{}, httptest.NewRequest("POST", "/mcp", nil), b); err == nil {
+		if _, err := mcpAccess(&Access{}, &policy.Resource{}, httptest.NewRequest("POST", "/mcp", nil), b); err == nil {
 			t.Errorf("%q would reach the server", m)
 		}
 	}

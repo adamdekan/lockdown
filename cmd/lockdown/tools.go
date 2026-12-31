@@ -31,6 +31,9 @@ func toolsFrom(ctx context.Context, l *node.Local, st *trust.State, resource str
 	if err := json.Unmarshal(b, &r); err != nil {
 		return r, err
 	}
+	if r.Resource != resource || r.Upstream != gateway.MCPAddress(res.Upstream) { // both stand in the lines an admin puts into the policy
+		return r, errors.New("the gateway speaks of another server, it may have another policy still")
+	}
 	missing := false
 	for i, t := range r.Tools {
 		if t.Now != nil {
@@ -122,7 +125,7 @@ func cmdTools(ctx context.Context, args []string) error {
 		fmt.Printf("%s accepts every tool that the rules allow, also when the server changes it.\n", r.Resource)
 	}
 	for _, t := range r.Tools {
-		fmt.Printf("\n%s: %s\n", t.Name, map[string]string{"accepted": "accepted", "changed": "CHANGED since it was accepted, blocked", "new": "new, blocked until it is accepted",
+		fmt.Printf("\n%s: %s\n", trust.Printable(t.Name), map[string]string{"accepted": "accepted", "changed": "CHANGED since it was accepted, blocked", "new": "new, blocked until it is accepted",
 			"gone": "accepted, but the server doesn't offer it any more", "open": "not checked"}[t.State])
 		switch {
 		case t.State == "changed" && t.Before != nil:

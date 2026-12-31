@@ -28,5 +28,5 @@ export async function credential(rpId: string, user: string, have: string[], res
 // someone else has slipped in.
 export async function keyCode(key: string) {
   const h = new Uint8Array(await crypto.subtle.digest('SHA-256', unb64(key)))
-  return [...h.slice(0, 6)].map(x => x.toString(16).padStart(2, '0')).join('').replace(/(.{4})(?=.)/g, '$1 ')
+  return [...h.slice(0, 10)].map(x => x.toString(16).padStart(2, '0')).join('').replace(/(.{4})(?=.)/g, '$1 ')
 }

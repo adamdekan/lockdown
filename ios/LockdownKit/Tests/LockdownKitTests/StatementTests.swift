@@ -95,3 +95,7 @@ private struct Key: Signer {
     #expect(span(3600) == "1 hour" && span(1800) == "30 minutes" && span(5400) == "90 minutes")
     #expect(Statement.date("2027-01-15T08:00:00.5Z") == now && Statement.date("2027-01-15T09:00:00+01:00") == now && Statement.date("x") == nil)
 }
+
+@Test func keyCodeIsTheOneOfTheComputer() {
+    #expect(keyCode(Data([0])) == "6e34 0b9c ffb3 7a98 9ca5")
+}

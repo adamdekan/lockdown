@@ -104,7 +104,7 @@ public actor Gateway {
         let _: Done = try await call("join", ["join": ticket, "id": enrolment.id, "key": signer.publicKey.base64URL])
     }
 
-    private struct Login: Encodable { let id, challenge: String; let touch: Touch }
+    private struct Login: Encodable { let id, challenge, nonce: String; let touch: Touch }
 
     /// Signs in and returns the network this gateway belongs to.
     @discardableResult
@@ -112,7 +112,7 @@ public actor Gateway {
         let s: SignIn = try await call("login/start", [String: String]())
         let hash = try s.check(net: enrolment.net)
         let t = try await Touch.make(hash, host: enrolment.host, signer: signer, reason: "Sign in to see what waits for you")
-        let _: Done = try await call("login", Login(id: enrolment.id, challenge: s.challenge, touch: t))
+        let _: Done = try await call("login", Login(id: enrolment.id, challenge: s.challenge, nonce: s.nonce, touch: t))
         enrolment.net = s.net
         return s.net
     }

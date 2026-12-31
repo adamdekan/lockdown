@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -72,7 +73,7 @@ func cmdAgent(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	s := &cage.Spec{Command: f.pos, Project: *project, RW: rw, RO: ro, Hide: append(list{".env", ".env.*", "*.pem", "*.p12", "*.pfx", "id_rsa", "id_ed25519", "id_ecdsa"}, hide...)}
+	s := &cage.Spec{Command: f.pos, Project: *project, RW: rw, RO: ro, Hide: append(list{".env", ".env.*", "*.pem", "*.p12", "*.pfx", "id_rsa", "id_ed25519", "id_ecdsa", "*.key", "*.jks", "*.keystore", ".pypirc", ".credentials.json", "credentials.toml"}, hide...)}
 	if s.Home, err = filepath.EvalSymlinks(filepath.Join(*dir, "home")); err != nil {
 		return err
 	}
@@ -159,7 +160,8 @@ func cmdAgent(ctx context.Context, args []string) error {
 			return fmt.Errorf("%s is not set", k)
 		}
 	}
-	before := cage.Runners(s.Project)
+	folders := append([]string{s.Project}, s.RW...)
+	before := cage.Runners(folders...)
 	if err := tell(audit.Event{Type: "agent.start", Outcome: "ok", Detail: map[string]string{"command": trust.Printable(filepath.Base(f.pos[0])), "project": filepath.Base(s.Project), "env": strings.Join(env, " ")}}); err != nil {
 		return fmt.Errorf("the start can't be recorded: %w", err)
 	}
@@ -173,7 +175,7 @@ func cmdAgent(ctx context.Context, args []string) error {
 		out.Outcome, out.Detail["error"] = "error", err.Error()
 	}
 	var changed []string
-	for p, now := range cage.Runners(s.Project) {
+	for p, now := range cage.Runners(folders...) {
 		if was, ok := before[p]; !ok || was != now {
 			changed = append(changed, p)
 		}
@@ -225,6 +227,9 @@ type wayOut struct {
 }
 
 func (d *wayOut) dial(ctx context.Context, _, addr string) (net.Conn, error) {
+	if len(addr) > 253+6 { // no name is longer
+		return nil, errors.New("this isn't a name")
+	}
 	led, _, err := d.l.Ledger(ctx)
 	if err != nil {
 		return nil, err
@@ -268,6 +273,9 @@ func (d *wayOut) self(st *trust.State) string {
 	return ""
 }
 
+// maxSaid is how many different addresses an hour count as many.
+const maxSaid = 2000
+
 // note writes each address once an hour, a loop must not fill the log.
 func (d *wayOut) note(addr string, err error) {
 	o := "allow"
@@ -279,7 +287,11 @@ func (d *wayOut) note(addr string, err error) {
 	if err != nil {
 		d.refused++
 	}
-	seen := time.Since(d.said[o+addr]) < time.Hour || len(d.said) > 2000
+	if len(d.said) >= maxSaid {
+		maps.DeleteFunc(d.said, func(_ string, t time.Time) bool { return time.Since(t) > time.Hour })
+	}
+	// What was reached is always noted, refused names must not use up the room.
+	seen := time.Since(d.said[o+addr]) < time.Hour || err != nil && len(d.said) >= maxSaid
 	if !seen {
 		d.said[o+addr] = time.Now()
 	}

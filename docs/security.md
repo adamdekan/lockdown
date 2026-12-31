@@ -22,9 +22,19 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 - **Confined agents** (`lockdown agent run`, Linux) share the kernel with you. A flaw in the kernel can be a way out. For
   code that you must assume to be hostile, use a virtual machine of its own and run the agent's node there.
   - An allowed host is a way for data to leave. Allow few, and none that accept uploads from anybody.
-  - The agent can change the project. What you run there afterwards runs as you: read the changes first. Git hooks,
-    the git configuration and editor settings that exist at the start can't be changed, others are named at the end.
-  - Hidden files are found by their name. A password in another file of the project is readable, also in the git history.
+  - The agent can change the project. What you run there runs as you: read the changes first, and don't use git, an editor or
+    a shell that shows the git state in this folder while the agent works. It can make a new repository in a subfolder whose
+    settings run a program as soon as git looks at it.
+  - Git hooks, the git configuration with the files it includes, and editor settings that exist at the start can't be changed, also those
+    of submodules, worktrees and repositories below. Others are named at the end. An agent that makes a `commondir` or `config.worktree`
+    in a repository that was there is stopped within a tenth of a second, and the file is renamed.
+    If you change a locked file outside while the agent runs, it loses this protection until the next start.
+  - It gets a terminal of its own. What you type reaches it only while it is in the foreground.
+  - Hidden files are found by their name, at the start. A password in another file of the project is readable, also in the git
+    history, and so is a hidden kind of file that somebody adds while the agent runs. A project's `.npmrc` stays visible because
+    npm needs it. If it holds a token, add `--hide .npmrc`.
+  - When a hidden file is replaced outside, as many editors do on saving, the agent is stopped within a tenth of a second. In that time it could read the new one.
+  - A folder of yours that can't be listed stops the start, because nobody knows what would have to be hidden in it.
   - Sockets inside the project folder can be used by the agent.
   - An agent started in any other way than this one is not confined.
 - **Assistants that run elsewhere** (`lockdown agent serve`). What a tool answers goes to the provider of the assistant.
@@ -32,9 +42,10 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   - The machine with the address holds the keys of its agents. Whoever takes it over can work as these agents, within
     their tasks and approvals, and can't sign a task or an approval. Give it nothing else to do.
   - It faces the internet. It accepts only listed hosts, limits attempts per network, and shows no page with a password.
-  - An access token is valid for 10 minutes for one address. A refresh token changes with every use, and a copied one ends the sign-in.
+  - An access token is valid for 10 minutes for one address. A refresh token changes with every use, and any older one ends the sign-in.
   - A program on your computer can claim any name before the login. Go on only if you have just started it.
   - The login is checked by this machine, not by the gateways. The gateways check the agent, its task and its approvals.
+- **Credentials in use.** A gateway keeps a stored credential that it has used readable in its memory for about a minute.
 - **Secrets in your own manager** (`stores`). The gateways can read what the manager lets them read, and hold it in memory for up to five minutes.
   - **A stolen gateway:** `lockdown admin revoke` ends its access to the network, not to the manager. Its key works there until
     you run the commands of `lockdown admin store-setup` again. Do that at once, and change the secrets it could read.
@@ -46,6 +57,12 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   - Break glass can't open such a secret. Have a way into the manager that doesn't need Lockdown.
 - **A rotation that is cut off** by an outage leaves two values, and nobody knows at first which one the target accepted.
   Both are kept, shown and marked, also by break glass. The gateway tries them as soon as it reaches the target, and keeps the right one.
+- **Order of statements.** Each node goes by the order in which it got things itself, not by what the server says. A server that
+  delays a revocation delays its effect on nodes that haven't seen it.
+  - An older policy or admin list never replaces a newer one that a node knows. A new node takes the policy that was in force when
+    the admins last changed as the oldest possible one.
+  - A hostile control server can send valid but useless statements and fill the memory of nodes. That stops them, and opens nothing.
+  - A hostile server together with a stolen gateway that was revoked can bring in new versions of the secrets this gateway looked after. Change those secrets yourself after a theft.
 - **Withheld revocations.** `offline_max` in the policy (24 hours by default, set it
   lower for critical systems) ends access when a gateway reaches **no** control server.
   It doesn't help against a **hostile** one that answers but leaves out a revocation. If you
@@ -57,7 +74,8 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 - **Redaction is best effort.** A target that returns a credential in a changed
   form, for example reversed, gets past it. Don't expose such endpoints.
 - **SSH recordings contain what people type**, including passwords for sudo. They
-  are encrypted to the auditors only.
+  are encrypted to the auditors only. The same goes for what is sent into `kubectl exec` and for the data of COPY. Of large
+  transfers the first 64 KB are kept, with the size and a SHA-256 of all of it.
 - **HTTP bodies aren't recorded**, only method, path and status. A call that somebody approved exactly is
   kept with its body, encrypted to the auditors like a recording and for the same time.
 - **`ssh:shell` can't be limited by command.** Use `ssh:exec` with `context.simple`
@@ -72,9 +90,16 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 - **Browsers.** A resource and the gateway's API answer only under their own names and refuse calls
   that come from a page of another origin. Two web apps behind Lockdown therefore can't call each other from the browser.
 - **Approving an exact call** isn't possible when the call is longer than the approver can be shown (16 KB).
-  Blanks are shortened and named, and so are headers that change the meaning.
+  Blanks are shortened and named, and so are headers that change the meaning. Headers in which a proxy names the person
+  (`X-Forwarded-*`, `Forwarded`, `X-Real-Ip`) never reach the target when a caller sends them.
+  - An approved SSH command gets no input. What the caller sends to it is left out, because the approver hasn't seen it.
   - Databases that are approved statement by statement take no prepared statements, and no COPY from the client. Each approved statement
     commits on its own. A transaction works only when it is sent, and approved, as one text.
+  - For MySQL the connection must use a character set in which a byte always means the same, such as utf8mb4. `gbk`, `big5`, `sjis`,
+    `cp932` and `gb18030` are refused there, because the approver could be shown another text than the one that runs.
+  - A URL with parts that can't be read is refused. For MCP the approver also sees the query, special headers and the other parameters
+    of the call. Extra data in `_meta` isn't passed on.
+  - An approval works once. Two gateways that a hostile control server keeps apart could each accept it once.
 - **Plans.** The gateway that takes a step asks the control server if the step before it was taken at another gateway.
   A captured control server can wrongly confirm that, so steps could run out of order. It can't change, add or repeat one.
   - A step counts as taken when its approval is used, also when the target then answers with an error. Later steps can still
@@ -82,11 +107,16 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 - **Limits of a task** depend on the control server, which adds up what the gateways used.
   - The statement that crosses `max-changes` has already happened. Then everything stops. To prevent a single large change,
     require an approval for it.
-  - Rows count as changed when the database reports them. Changes inside a function that a SELECT calls aren't seen.
+  - Rows count as changed when the database reports them. With `max-changes` only kinds of statements run that can be counted.
+    Refused are a change inside `WITH` or `EXPLAIN ANALYZE`, `DO`, `CALL`, blocks, new functions and triggers, comments
+    that MySQL runs, `PREPARE` in MySQL, and settings that change how the database reads text. Changes that existing functions and
+    triggers make aren't seen, so don't give such a profile the right to run functions that change data.
   - Gateways take parts of a limit in advance. A gateway that restarts loses its part, so a task can end early, never late.
 - **Evidence files** prove what gateways and people have signed.
   - A captured gateway can leave out or invent what the agent did there. It can't invent a task or an approval of a person.
   - The checker compares approvals with the policy, but it doesn't evaluate the Cedar rules again. It shows which rule the gateway named.
+  - The report names the newest admin list in the file. Somebody who was removed as an admin could have made a file that ends
+    before that. Ask the owner for the current version and pass it with `--admins VERSION`.
   - Membership in a group that comes from the identity provider isn't provable from the file. The report says so.
   - What an approval was for can be proven from this version on. Older gateways didn't keep the request.
   - Times come from the clocks of gateways and people's devices, not from a time-stamping service.
@@ -107,6 +137,8 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 - **Storage.** Recordings end a session at 4 GiB and are kept until the policy's `recordings` says they may go. Watch the disk of
   the database and set `max_session`. People's devices and agents may store 64 KiB/s each.
 - **Removed admins** can still revoke, but nothing else. That is on purpose: revoking must always work.
+- **One admin can create a join token for any person**, also with a quorum. Whoever uses it is that person for the policy, with their
+  standing access. The log shows it. Where this matters, set `security_key: true` on the resource: the key of the person is in the policy, which needs the quorum.
 - **Single sign-on** trusts the identity provider for the address. If it lets people enter an address that
   it doesn't check, and doesn't send `email_verified`, name another claim in the policy.
 - **Groups from the identity provider** are as good as its admins: whoever can change a mapped group there can
@@ -119,6 +151,7 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 - **The SCIM service** can only take away. Whoever steals its token, or the whole machine, can lock people
   out, at most 10 an hour with the token alone, and can give nobody access. Revocations can't be undone,
   the people need a new invitation. Give this machine no other tag.
+  - When somebody leaves, names from before count as well, unless another person has the name now. If no device is found, the log says so.
 - **Keys are files**, locked with a passphrase. There is no TPM or HSM support. Protect the disk.
 - **Admin keys with security keys** (Settings, Admins). Then nothing an admin signs counts without the touch, on every
   node. Only revoking stays possible with the admin key alone.
@@ -133,7 +166,7 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 - **Security keys** confirm approvals, tasks and what admins sign. Auditor keys don't use them.
   - A security key has no screen. Malware on the laptop can show you one request and have you
     touch for another. Use a second approver for the critical targets.
-  - Accept a new key only after comparing its code by phone or in person. An attacker with
+  - Accept a new key only after comparing its whole code by phone or in person. It has 20 characters since 0.1.5, 12 before. Both sides need the same version. An attacker with
     laptop and passphrase can offer a key too.
   - Approvals made without the key stop counting when the key comes into force.
 - **Approvals from a phone** use a page that a gateway serves. This is the one exception to the
@@ -167,6 +200,8 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
   `lockdown-caller` of the cluster's audit log, and rights come from the `lockdown:` groups. After an
   update from an older version, apply `lockdown admin kube-setup` again. Whoever may create pods can mount secrets of that namespace. Grant
   `k8s:write` per namespace and with approval. What goes through a forwarded port isn't recorded.
+  - When the policy has rules on object names, new objects must be sent as JSON, as kubectl does, with one plain name. Other forms, a field that is
+    there twice and `generateName` are refused, because the name can't be checked.
 - **Remote desktops.** The gateway ends the connection on both sides and sees the screen.
   - Pin the certificate of the target. Windows renews its own about every six months, then the
     pin must be renewed as well. A certificate from your own CA avoids that.
@@ -202,6 +237,8 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
     checked, 8 MB for one source network. During a flood such uploads may have to wait, but everything else
     works. This ends when all devices are updated.
   - One member can hold 32 MB on a control server and 32 MB on a gateway with requests in progress.
+  - One member can have 100 SSH sessions at once at a gateway, each with up to 2 MB on its way.
+  - Statements that a device or agent makes itself can be 512 KB large, and any statement comes with 128 signatures at most.
   - Every listener closes connections that nobody uses, the local ones after a minute. Open sessions stay.
   - Many plain TCP or TLS connections from many addresses still cost memory and file handles, like on any
     server. Limit new connections for each address in the firewall in front of public control servers and
@@ -232,7 +269,7 @@ The gateway is the most valuable target. Give each trust zone its own gateway ta
 ## Status of assurance
 
 Tested by its own unit and end-to-end tests, and scanned with govulncheck. In December 2026
-Claude, which also wrote the code, audited it and fixed what it found. That isn't independent. A
+Claude, which also wrote the code, audited it three times and fixed what it found. That isn't independent. A
 security test of a running 0.1.1 found two weaknesses in availability, fixed in 0.1.2. **Not**
 done: independent review, penetration test, formal analysis of the protocol,
 long-term operation, load tests with many real nodes. Don't call it certified,

@@ -23,6 +23,7 @@ import (
 const (
 	storeFresh = time.Minute     // a value is read again after this time
 	storeKeep  = 5 * time.Minute // and used for so long if the store doesn't answer
+	storeAgain = 20 * time.Second
 	storeAnswr = 1 << 20
 )
 
@@ -49,8 +50,9 @@ type storeCache struct {
 	secrets map[string]*stored
 	logins  map[string]*login
 
-	certMu sync.Mutex
-	certs  []azureCert
+	certMu     sync.Mutex
+	certs      []azureCert
+	certFailed time.Time
 }
 
 func entry[T any](mu *sync.Mutex, m *map[string]*T, name string) *T {
@@ -107,10 +109,12 @@ func (g *Gateway) fromStore(d *policy.Secret, s *policy.Store) (map[string]strin
 	if c.fields != nil && time.Since(c.at) < storeFresh {
 		return c.fields, nil
 	}
+	// While there is a value to go on with, nobody waits for a store that is
+	// down more than once in a while.
+	if c.fields != nil && time.Since(c.at) < storeKeep && time.Since(c.failed) < storeAgain {
+		return c.fields, nil
+	}
 	if time.Since(c.failed) < 2*time.Second {
-		if c.fields != nil && time.Since(c.at) < storeKeep {
-			return c.fields, nil
-		}
 		return nil, c.err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

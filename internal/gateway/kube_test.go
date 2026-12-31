@@ -30,7 +30,7 @@ func TestParseKube(t *testing.T) {
 	} {
 		u, _ := url.Parse(c.uri)
 		k, err := parseKube(c.method, u, []byte(c.body))
-		if want := (kubeCall{c.action, c.verb, c.ns, c.kind, c.object}); err != nil || k != want {
+		if want := (kubeCall{c.action, c.verb, c.ns, c.kind, c.object, false}); err != nil || k != want {
 			t.Errorf("%s %s: %+v %v", c.method, c.uri, k, err)
 		}
 	}

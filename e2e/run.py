@@ -666,7 +666,7 @@ def store_checks(product="bao"):
     r = cli("bob", "secret", "rotate", "orders-admin")
     x = lab.admin("secret", "put", "tickets-token", "--value-file", RUN / "secret/tickets-token", check=False)
     y = lab.admin("breakglass", "tickets-token", check=False)
-    check("rotating, storing and break glass say where the value is", all("safe" in out(z) for z in (r, x)) and "bao kv get -mount=secret" in out(y), [out(r), out(x), out(y)])
+    check("rotating, storing and break glass say where the value is", all("safe" in out(z) for z in (r, x)) and "bao kv get -mount='secret'" in out(y), [out(r), out(x), out(y)])
     disk = [str(f) for g in ("gw1", "gw2") for f in (RUN / "node" / g).rglob("*") if f.is_file() and mark.encode() in f.read_bytes()]
     check("the value of the store is on no gateway's disk and not in the log", not disk and mark not in cli("bob", "audit", "tail").stdout and mark not in "".join((RUN / f"log/{g}.log").read_text() for g in ("gw1", "gw2")), disk)
     ev = reads()
@@ -755,7 +755,9 @@ def azure_checks():
     azure.put(d, "tickets", token, enabled=False)
     t = time.time()
     wait("the refusal", lambda: "not available" in tickets(), 75, 1)
-    check("a disabled secret ends the use within a minute", "SecretDisabled" in reads("error")[-1]["detail"]["error"], f"after {time.time() - t:.0f}s: {reads('error')[-1]['detail']['error'][:120]}")
+    took = time.time() - t
+    said = wait("the reason in the log", lambda: next((e["detail"]["error"] for e in reads("error") if "SecretDisabled" in e["detail"]["error"]), None), 10, 0.5)
+    check("a disabled secret ends the use within a minute", said, f"after {took:.0f}s: {said[:120]}")
     azure.put(d, "tickets", token)
     wait("it works again", lambda: "disk" in tickets(), 20, 1)
 
@@ -1008,7 +1010,14 @@ def console_checks():
     lab.bao("bao", "secrets", "enable", "-path=secret", "-version=2", "kv")
     lab.bao("bao", "kv", "put", "-mount=secret", "apps/tickets", f"value={(RUN / 'secret/tickets-token').read_text().strip()}")
     (d / "admin.sh").write_text(f'export BAO_ADDR=https://10.10.0.18:8200 BAO_CACERT={d}/ca.pem BAO_TOKEN={(d / "root").read_text()} PATH=/opt/lab-stores:$PATH\n')
-    env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/node22/bin", HOME="/root", LAB=str(RUN), BIN=str(BIN), OLD=str(released_011()), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
+    import azure_standin as azure
+    d = lab.azure()
+    azure.put(d, "tickets", (RUN / "secret/tickets-token").read_text().strip())
+    (d / "bin").mkdir()
+    (d / "bin/az").write_text(f'#!/bin/sh\nexec {sys.executable} {lab.ROOT / "azure_standin.py"} az "$@"\n')
+    (d / "bin/az").chmod(0o755)
+    (d / "admin.sh").write_text(f'export AZ_DIR={d} PATH={d}/bin:$PATH\ncd {d}\n')
+    env = dict(PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/node22/bin", HOME="/root", LAB=str(RUN), BIN=str(BIN), AZURE_TENANT=azure.TENANT, AZURE_CLIENT=azure.CLIENT, OLD=str(released_011()), PLAYWRIGHT_BROWSERS_PATH="/opt/pw-browsers")
     if only := os.environ.get("ONLY"):  # names of steps, for work on one of them
         env["ONLY"] = only
     if app := os.environ.get("LOCKDOWN_PHONE"):
@@ -1059,8 +1068,9 @@ def disaster_checks(ag):
     ep = status("bob")["Policy"] + 1
     lab.admin("policy", "apply", RUN / "policy.yaml")
     wait("the new policy", lambda: all(status(x)["Policy"] == ep for x in ("bob", "gw1", "gw2")))
+    old = {e["session"] for e in sessions()}
     cli("alice", "ssh", "lab-deploy@web1", "echo written after the backup")
-    late = wait("its end on record", lambda: [e for e in sessions() if e["resource"] == "web1"], 15)[-1]["session"]
+    late = wait("its end on record", lambda: [e for e in sessions() if e["resource"] == "web1" and e["session"] not in old], 15)[-1]["session"]
     n_events = int(dbq("select count(*) from audit"))
     count = {k: server_knows(k) for k in ("node", "revoke", "secret", "policy")}
 
@@ -1579,6 +1589,32 @@ script -qc 'echo tty $(tty)' /dev/null""", *(["--ro", tool] if not str(tool).sta
     check("its exit code comes through", r.returncode == 7, r.returncode)
     r = inside("printf '{\"scripts\": {\"postinstall\": \"x\"}}' > package.json")
     check("the person is told about changed files that run by themselves later", "package.json" in r.stderr, out(r))
+    # A submodule's settings, a folder nobody can look into, signals, and a hidden file that is replaced.
+    owner(["bash", "-ec", "mkdir -p .git/modules/lib/hooks .git/worktrees/x; echo '[core]' > .git/modules/lib/config; echo ../.. > .git/worktrees/x/commondir"], cwd=here)
+    r = inside("""echo x >> .git/modules/lib/config; echo x > .git/modules/lib/hooks/post-checkout; mv .git/modules .git/m; mv .git/modules/lib .git/modules/l
+echo x > .git/worktrees/x/commondir; mkfifo .git/modules/lib/config.worktree; git init -q sub 2>/dev/null; echo '[core]' > sub/.git/hooks/pre-commit; echo end""")
+    kept = (here / ".git/modules/lib/config").read_text() == "[core]\n" and not list((here / ".git/modules/lib/hooks").iterdir()) and (here / ".git/worktrees/x/commondir").read_text() == "../..\n"
+    check("settings and hooks of submodules and worktrees can't be changed, and a new repository's are reported", "end" in r.stdout and kept and "sub/.git/hooks/pre-commit" in r.stderr, out(r))
+    owner(["rm", "-rf", "sub"], cwd=here)
+    r = inside("mkdir .git/x; cp .git/HEAD .git/x; mkdir .git/x/objects .git/x/refs; printf '[core]\\n\\tfsmonitor = touch %s/ran; false\\n' $PWD > .git/x/config; echo x > .git/commondir; sleep 5; echo survived")
+    owner(["git", "status"], cwd=here)
+    check("an agent that sends git outside to settings of its own is stopped, and git doesn't follow them", r.returncode != 0 and "survived" not in r.stdout and "commondir.from-agent" in r.stderr and not (here / "ran").exists(), out(r))
+    owner(["rm", "-rf", ".git/x", ".git/commondir.from-agent"], cwd=here)
+    owner(["bash", "-c", "mkdir shut; echo synthetic > shut/a.pem; chmod 111 shut"], cwd=here)
+    r = inside("true")
+    check("a folder of one's own that can't be searched for secrets stops the start", r.returncode != 0 and "shut" in r.stderr, out(r))
+    owner(["bash", "-c", "chmod 700 shut; rm -r shut"], cwd=here)
+    r = owner(["bash", "-c", """trap 'echo HIT' TERM USR1; "$@"; echo "after $?" """, "x", *run, "python3", "-c", "import os, signal, time; signal.signal(10, signal.SIG_IGN); os.kill(0, 10); print('sent', flush=True); time.sleep(0.3)"])
+    check("a signal to its own group stays inside", "sent" in r.stdout and "HIT" not in r.stdout and "after 0" in r.stdout, out(r))
+    r = owner([sys.executable, lab.ROOT / "terminal.py", *run, "bash", "--norc", "-i"])
+    check("at a terminal, Ctrl-C, Ctrl-Z and fg work as usual", r.returncode == 0 and "all fine" in r.stdout, out(r))
+    r = owner([sys.executable, lab.ROOT / "keys.py", here / "keys", *run], cwd=here)
+    check("what the person types while the agent is paused or in the background never reaches it", r.returncode == 0 and "all fine" in r.stdout, out(r))
+    q = subprocess.Popen(["ip", "netns", "exec", ns, "setpriv", f"--reuid={OWNER_UID}", f"--regid={OWNER_UID}", "--clear-groups", "env", "-i", f"HOME={home}", "PATH=/usr/bin:/bin", *map(str, run), "sh", "-c", "echo up; while :; do cat server.pem; sleep 0.02; done"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    q.stdout.readline()
+    owner(["bash", "-c", "echo 'synthetic new' > new.tmp; sleep 1; mv new.tmp server.pem"], cwd=here)
+    said = q.communicate(timeout=20)[1]
+    check("the agent stops when a file that is hidden from it is replaced outside", q.returncode != 0 and "server.pem was replaced" in said, said)
     for bad, why in ((home, "whole home"), (home / ".ssh", "keys"), ("/etc", "system")):
         r = owner([prog, "agent", "run", "--project", bad, "--", "true"])
         check(f"a folder that opens the walls is refused: {bad}", r.returncode != 0 and why in out(r), out(r))
@@ -1866,6 +1902,27 @@ def approval_checks(ag):
     rs = [make(x) for x in posts]
     check("2 changes and no third, although it was approved", rs[:2] == ["", ""] and "limit of 2 changes" in rs[2], rs)
 
+    # The same limit where the agent may write without asking.
+    e = json.loads(ld("status", "--dir", RUN / "node/gw1", "--json", ns="gw1").stdout)["Policy"]
+    (RUN / "policy.limit.yaml").write_text((RUN / "policy.yaml").read_text().replace("cedar: |\n", """cedar: |
+  @id("bot-db-write") permit (principal == Agent::"triage-bot", action == Action::"db:write", resource) when { context.task };
+  @id("alice-db-write") permit (principal == User::"alice@acme.test", action == Action::"db:write", resource);
+""", 1).replace('{as: alice@acme.test, action: "db:write", resource: orders-db, expect: approval}', '{as: alice@acme.test, action: "db:write", resource: orders-db, expect: allow}').replace('{as: "agent:triage-bot@alice@acme.test", action: "db:write", resource: orders-db, with: {task: true, approved: true}, expect: deny}', '{as: "agent:triage-bot@alice@acme.test", action: "db:write", resource: orders-db, with: {task: true}, expect: allow}'))
+    lab.admin("policy", "apply", RUN / "policy.limit.yaml")
+    wait("the policy at both gateways", lambda: all(json.loads(ld("status", "--dir", RUN / "node" / g, "--json", ns=g).stdout)["Policy"] > e for g in ("gw1", "gw2")))
+    cli("alice", "task", "triage-bot", "--purpose", "few changes", "--resources", "orders-db,shop-db", "--for", "5h", "--max-changes", "3", *p)
+    time.sleep(1.5)
+    write = lambda res, q: ag.tool("db_query", resource=res, profile="write", sql=q)
+    hide = "update orders set item = 'hidden' where id > 0"
+    tries = [("orders-db", q) for q in (f'explain ("analyze") {hide}', f"with x as ({hide} returning 1) select count(*) from x", f"prepare p as {hide}; explain analyze execute p", f"do $$ begin {hide}; end $$",
+                                       f"with a as (select E'a'\n'\\'' as c), x as ({hide} returning 1) select count(*), '' from x", f"set standard_conforming_strings = off; with a as (select '\\'' as c), x as ({hide} returning 1) select count(*), '' from x")]
+    tries += [("shop-db", q) for q in (f"/*!999999 x */ {hide}", "do 1--1; " + hide, "begin not atomic " + hide + "; end", f"execute immediate \"{hide}\"")]
+    rs = [write(*x) for x in tries]
+    seen = item(1) + item(300) + mysql("alice", "shop-db", "read", "select item from orders where id = 1").stdout
+    check("with a limit on changes, statements that hide how much they change don't run", all("limit on changes" in r.get("error", "") for r in rs) and "hidden" not in seen, [r for r in rs if "limit on changes" not in r.get("error", "")] or f"{len(rs)} ways refused")
+    rs = [write("orders-db", "update orders set item = 'counted' where id = 7"), write("shop-db", "update orders set item = 'counted' where id = 7")]
+    check("ordinary changes run and count", all("error" not in r for r in rs), rs)
+
     rows = json.loads(cli("bob", "audit", "approvals", "--json").stdout)
     b = next(x for x in rows if x["who"] == "bob@acme.test")
     check("the report says how fast people approve", b["decisions"] >= 3 and b["quick"] >= 1, rows)
@@ -2023,7 +2080,7 @@ workloads:{rule("agent", "ci")}{rule("brief", "brief")}
     took = time.time() - at
     check("100 agents join, use an API and leave", s.get("succeeded") == 100, f"{took:.0f}s, 20 at a time, {s}" if s.get("succeeded") == 100 else logs("hundred")[-600:])
     ok = wait("the log", lambda: (x := {e["principal"] for e in events() if e["type"] == "http.request" and e["outcome"] == "allow" and e["principal"].startswith("agent:ci-")}) and len(x) >= 100 and x, 20)
-    check("the log names each of them, with the person who answers for it", len(ok) == 100 and all(e["user"] == "alice@acme.test" for e in events() if e["principal"].startswith("agent:ci-")), sorted(ok)[:2])
+    check("the log names each of them, with the person who answers for it", len(ok) == 100 and all(e["user"] == "alice@acme.test" for e in events() if e.get("principal", "").startswith("agent:ci-")), sorted(ok)[:2])
     left = wait("they are gone", lambda: [] if (x := live()) else "gone", 20)
     check("none of them is left in the network", left == "gone")
     spec = lab.kube("-n", "ci", "get", "job", "hundred", "-o", "yaml").stdout

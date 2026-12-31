@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,7 +76,8 @@ func (g *Gateway) spendCall(ctx context.Context, t *trust.Task, a *Access) error
 	switch {
 	case strings.HasPrefix(a.Action, "db:"): // how much it changes shows later
 		return g.spend(ctx, t, "changes", 0)
-	case a.Action == "http:write", a.Action == "k8s:write", a.Action == "k8s:exec":
+	case a.Action == "http:write", a.Action == "k8s:write", a.Action == "k8s:exec",
+		a.Action == "k8s:secrets" && !slices.Contains([]string{"get", "list", "watch"}, a.Facts.Verb):
 		return g.spend(ctx, t, "changes", 1)
 	}
 	return nil
@@ -90,17 +92,21 @@ func (s *Session) spent(kind string, n int64) error {
 }
 
 // pgChanges reads from the answer of PostgreSQL how much a statement changed.
-func pgChanges(tag string) int64 {
+// A COPY to the client changes nothing.
+func pgChanges(tag string, out bool) int64 {
 	word, rest, _ := strings.Cut(tag, " ")
 	switch word {
-	case "INSERT", "UPDATE", "DELETE", "MERGE":
+	case "INSERT", "UPDATE", "DELETE", "MERGE", "COPY":
+		if out {
+			return 0
+		}
 		n, err := strconv.ParseInt(rest[strings.LastIndexByte(rest, ' ')+1:], 10, 64)
 		if err != nil {
 			return 1
 		}
 		return n
 	case "SELECT", "SHOW", "SET", "RESET", "BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "FETCH", "MOVE", "DECLARE", "CLOSE", "EXPLAIN",
-		"PREPARE", "DEALLOCATE", "DISCARD", "LISTEN", "UNLISTEN", "LOCK", "COPY", "VALUES", "TABLE", "":
+		"PREPARE", "DEALLOCATE", "DISCARD", "LISTEN", "UNLISTEN", "LOCK", "VALUES", "TABLE", "":
 		return 0
 	}
 	return 1 // it changes what the database consists of

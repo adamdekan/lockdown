@@ -42,6 +42,9 @@ func (s *Server) giveBack(ctx context.Context, c *Caller, r *http.Request, body 
 	if err := json.Unmarshal(body, e); err != nil {
 		return nil, 0, err
 	}
+	if len(e.Sigs) > trust.MaxSent {
+		return nil, 0, errors.New("too many signatures")
+	}
 	if err := s.catchUp(ctx); err != nil {
 		return internal(err)
 	}

@@ -6,12 +6,15 @@ package phone
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"embed"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,7 +47,7 @@ const (
 	joinTime = 10 * time.Minute
 
 	perAddress = 40 // attempts at once from one address
-	maxJoins   = 10 // phones that wait, from one address
+	maxJoins   = 10 // phones that wait, from one place
 )
 
 type Server struct {
@@ -64,7 +67,8 @@ type Server struct {
 	limit    netx.Rates // attempts
 	mu       sync.Mutex
 	sessions map[string]*session
-	nonces   map[string]time.Time // open sign-ins, by challenge
+	secret   []byte               // proves that a sign-in was started here
+	spent    map[string]time.Time // sign-ins that were finished, by challenge
 	joins    map[string]*join     // phones that wait for their owner's computer
 	push     *pusher
 }
@@ -127,6 +131,27 @@ func (s *Server) Kick() {
 	}
 }
 
+// pack compresses scripts and styles once, phones often have a slow line.
+func pack(files fs.FS) map[string][]byte {
+	out := map[string][]byte{}
+	fs.WalkDir(files, "_nuxt", func(p string, _ fs.DirEntry, err error) error {
+		if err != nil || !strings.HasSuffix(p, ".js") && !strings.HasSuffix(p, ".css") {
+			return nil
+		}
+		b, err := fs.ReadFile(files, p)
+		if err != nil {
+			return nil
+		}
+		var z bytes.Buffer
+		w, _ := gzip.NewWriterLevel(&z, gzip.BestCompression)
+		w.Write(b)
+		w.Close()
+		out[p] = z.Bytes()
+		return nil
+	})
+	return out
+}
+
 var scripts = regexp.MustCompile(`(?s)<script([^>]*)>(.*?)</script>`)
 
 func (s *Server) handler() (http.Handler, error) {
@@ -144,18 +169,28 @@ func (s *Server) handler() (http.Handler, error) {
 	}
 	s.csp = "default-src 'none'; script-src 'self'" + src + "; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 	s.limit = netx.Rates{Every: 5, Burst: perAddress}
-	s.sessions, s.nonces, s.joins = map[string]*session{}, map[string]time.Time{}, map[string]*join{}
+	s.sessions, s.spent, s.joins = map[string]*session{}, map[string]time.Time{}, map[string]*join{}
+	s.secret = make([]byte, 32)
+	rand.Read(s.secret)
 	if s.push, err = newPusher(s); err != nil {
 		return nil, err
 	}
 
 	m := http.NewServeMux()
-	static := http.FileServerFS(files)
+	static, packed := http.FileServerFS(files), pack(files)
 	m.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(r.URL.Path, "/")
 		if st, err := fs.Stat(files, p); p != "" && err == nil && !st.IsDir() {
 			if strings.HasPrefix(p, "_nuxt/") { // names carry a content hash
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
+			if b := packed[p]; b != nil {
+				w.Header().Set("Vary", "Accept-Encoding")
+				if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+					w.Header().Set("Content-Encoding", "gzip")
+					http.ServeContent(w, r, p, time.Time{}, bytes.NewReader(b))
+					return
+				}
 			}
 			static.ServeHTTP(w, r)
 			return
@@ -207,6 +242,7 @@ type call struct {
 	Plan      bool             `json:"plan"` // the page shows all steps of the plan
 	Comment   string           `json:"comment"`
 	Challenge string           `json:"challenge"`
+	Nonce     string           `json:"nonce"`
 	Endpoint  string           `json:"endpoint"`
 	Touch     *trust.Assertion `json:"touch"`
 }
@@ -343,7 +379,7 @@ func (s *Server) join(_ http.ResponseWriter, r *http.Request, q *call) (any, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	mine, ip := 0, netx.Network(r.RemoteAddr)
+	mine, ip := 0, netx.Site(r.RemoteAddr)
 	for t, j := range s.joins {
 		if time.Now().After(j.until) {
 			delete(s.joins, t)
@@ -371,45 +407,58 @@ func (s *Server) joined(_ http.ResponseWriter, r *http.Request, _ *call) (any, e
 	return j, nil
 }
 
+// seal makes the second half of a nonce from the first. So nothing is kept for
+// sign-ins that were only started, and nobody can use up the room for them.
+func (s *Server) seal(half []byte) []byte {
+	m := hmac.New(sha256.New, s.secret)
+	m.Write(half)
+	return m.Sum(nil)[:16]
+}
+
 func (s *Server) loginStart(http.ResponseWriter, *http.Request, *call) (any, error) {
-	nonce := make([]byte, 32)
-	rand.Read(nonce)
+	nonce := make([]byte, 16)
+	rand.Read(nonce[4:])
+	binary.BigEndian.PutUint32(nonce, uint32(time.Now().Unix()))
+	nonce = append(nonce, s.seal(nonce)...)
 	net := s.Ledger.State().Net
-	c := b64.EncodeToString(trust.PhoneLogin(net, nonce))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for k, t := range s.nonces {
-		if time.Now().After(t) {
-			delete(s.nonces, k)
-		}
-	}
-	if len(s.nonces) > 100000 {
-		return nil, &failure{http.StatusTooManyRequests, "too many attempts, wait a moment"}
-	}
-	s.nonces[c] = time.Now().Add(signTime)
 	// With the nonce, an app of its own can tell a sign-in from a disguised statement.
-	return map[string]string{"challenge": c, "net": net, "nonce": b64.EncodeToString(nonce)}, nil
+	return map[string]string{"challenge": b64.EncodeToString(trust.PhoneLogin(net, nonce)), "net": net, "nonce": b64.EncodeToString(nonce)}, nil
+}
+
+// started returns the challenge for a nonce of ours that isn't too old.
+func (s *Server) started(text string) []byte {
+	n, err := b64.DecodeString(text)
+	if err != nil || len(n) != 32 || !hmac.Equal(n[16:], s.seal(n[:16])) || time.Since(time.Unix(int64(binary.BigEndian.Uint32(n)), 0)) > signTime {
+		return nil
+	}
+	return trust.PhoneLogin(s.Ledger.State().Net, n)
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request, q *call) (any, error) {
-	s.mu.Lock()
-	until, ok := s.nonces[q.Challenge]
-	delete(s.nonces, q.Challenge)
-	s.mu.Unlock()
-	if !ok || time.Now().After(until) || q.Touch == nil {
+	c := s.started(q.Nonce)
+	if c == nil || q.Touch == nil {
 		return nil, errors.New("this took too long, try again")
 	}
 	k := s.known(q.ID, r.Host)
 	if k == nil {
 		return nil, &failure{http.StatusForbidden, "this phone isn't accepted yet, or not any more"}
 	}
-	c, _ := b64.DecodeString(q.Challenge)
 	if err := trust.CheckAssertion(k, c, q.Touch); err != nil {
 		return nil, err
 	}
 	t := rand.Text() + rand.Text()
 	now := time.Now()
 	s.mu.Lock()
+	for n, at := range s.spent {
+		if now.Sub(at) > signTime+time.Second {
+			delete(s.spent, n)
+		}
+	}
+	if _, twice := s.spent[string(c)]; twice {
+		s.mu.Unlock()
+		return nil, errors.New("this took too long, try again")
+	}
+	s.spent[string(c)] = now
 	for id, x := range s.sessions {
 		if now.Sub(x.used) > idle || now.Sub(x.born) > longest {
 			delete(s.sessions, id)

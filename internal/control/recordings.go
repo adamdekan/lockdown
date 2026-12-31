@@ -106,6 +106,13 @@ func (s *Server) recDelete(ctx context.Context, c *Caller, r *http.Request, body
 	if err != nil || end.Session != id || end.Type != "session.end" && !(end.Type == "session.start" && c.Node.ID != owner) {
 		return forbidden("no signed proof of when this session was")
 	}
+	// Whoever holds the key of a gateway can sign another story later. What
+	// counts is what the log has had since then.
+	if log, err := s.Store.Audit(ctx, owner, end.Seq-1, 1); err != nil {
+		return internal(err)
+	} else if len(log) == 0 || log[0].Seq != end.Seq || !sameEvent(log[0].Data, x.Proof) {
+		return forbidden("the proof isn't what the log says about this session")
+	}
 	rec, err := signedEvent(st, x.Record, c.Node.ID)
 	if err != nil || rec.Session != id || rec.Type != "recording.expire" {
 		return forbidden("a deletion needs a signed record")
@@ -133,6 +140,11 @@ func (s *Server) recDelete(ctx context.Context, c *Caller, r *http.Request, body
 	}
 	s.Log.Info("recording deleted, its time is over", "session", id, "by", c.id(), "record", rec.Seq)
 	return map[string]bool{"ok": true}, 0, nil
+}
+
+func sameEvent(stored []byte, e *trust.Envelope) bool {
+	var have trust.Envelope
+	return json.Unmarshal(stored, &have) == nil && have.Hash() == e.Hash()
 }
 
 func signedEvent(st *trust.State, e *trust.Envelope, by string) (*audit.Event, error) {

@@ -10,8 +10,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -130,11 +132,10 @@ func (g *Gateway) pgRole(ctx context.Context, res *policy.Resource, profile stri
 	for _, gr := range res.Profiles[profile].Grants {
 		sql = append(sql, strings.ReplaceAll(gr, "{{role}}", ident(user)))
 	}
-	sql = append(sql, "COMMIT")
-	for _, q := range sql {
-		if _, err := c.Exec(ctx, q).ReadAll(); err != nil {
-			return "", "", fmt.Errorf("create session role: %w", err)
-		}
+	// In one go, so that a distant database costs one round trip and not six.
+	// The first error ends all of it, and closing the connection undoes it.
+	if _, err := c.Exec(ctx, strings.Join(append(sql, "COMMIT"), "\n;")).ReadAll(); err != nil {
+		return "", "", fmt.Errorf("create session role: %w", err)
 	}
 	return user, pass, nil
 }
@@ -191,6 +192,15 @@ func pgDrop(ctx context.Context, c *pgconn.PgConn, user string) error {
 		}
 		for _, v := range views {
 			run("ALTER VIEW " + string(v[0]) + " SET (security_invoker = true)")
+		}
+		// A function that ran with the rights of its owner could now reach what
+		// other sessions left behind.
+		fns, err := run("SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.prosecdef AND r.rolname IN ('" + user + "', '" + pgOwner + "')")
+		if err != nil {
+			return err
+		}
+		for _, x := range fns {
+			run("ALTER ROUTINE " + string(x[0]) + " SECURITY INVOKER")
 		}
 		// Unless the gateway's account is a superuser, the new owner of a function
 		// must be allowed to create in its schema.
@@ -343,8 +353,21 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 	g.mu.Unlock()
 	defer func() { g.mu.Lock(); delete(g.cancels, ck); g.mu.Unlock() }()
 
+	// With a limit on changes the text of statements is read here, so the
+	// database must read it the same way.
+	odd := func(k, v string) error {
+		if s.counts() && (k == "standard_conforming_strings" && v != "on" || k == "client_encoding" && !slices.Contains([]string{"UTF8", "LATIN1", "SQL_ASCII"}, v)) {
+			return errHidden
+		}
+		return nil
+	}
 	be.Send(&pgproto3.AuthenticationOk{})
 	for k, v := range hj.ParameterStatuses {
+		if err := odd(k, v); err != nil {
+			s.End(err.Error())
+			pgFatal(be, "57P01", err.Error())
+			return
+		}
 		be.Send(&pgproto3.ParameterStatus{Name: k, Value: v})
 	}
 	be.Send(&pgproto3.BackendKeyData{ProcessID: pid, SecretKey: key})
@@ -361,6 +384,7 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 	done := make(chan error, 2)
 	go func() {
 		done <- func() error {
+			data := bulk{rec: s.Rec}
 			for {
 				m, err := be.Receive()
 				if err != nil {
@@ -370,15 +394,27 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 				switch m := m.(type) {
 				case *pgproto3.Query:
 					s.Rec.Add("q", m.String)
+					if err := errors.Join(s.countable(m.String, false), s.spent("changes", pgDefines(m.String))); err != nil {
+						return err
+					}
 					runs = true
 				case *pgproto3.Parse:
 					s.Rec.Add("q", m.Query)
+					if err := errors.Join(s.countable(m.Query, false), s.spent("changes", pgDefines(m.Query))); err != nil {
+						return err
+					}
 				case *pgproto3.Bind:
 					if len(m.Parameters) > 0 {
 						s.Rec.Add("q", "-- values: "+recordValues(m.Parameters))
 					}
 				case *pgproto3.Execute:
-					runs = true
+					if runs = true; s.counts() {
+						m.MaxRows = 0 // a change that is fetched in parts reports no count
+					}
+				case *pgproto3.CopyData:
+					data.add(m.Data)
+				case *pgproto3.CopyDone, *pgproto3.CopyFail:
+					data.end()
 				case *pgproto3.FunctionCall:
 					return errors.New("the function call protocol is off limits, it would leave no trace")
 				case *pgproto3.Terminate:
@@ -403,6 +439,7 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 	}()
 	go func() {
 		done <- func() error {
+			out := false // rows of a COPY go to the client
 			for {
 				m, err := fe.Receive()
 				if err != nil {
@@ -410,6 +447,8 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 				}
 				var over error
 				switch m := m.(type) {
+				case *pgproto3.CopyOutResponse:
+					out = true
 				case *pgproto3.DataRow, *pgproto3.CopyData:
 					if k := rows.Add(1); res.Limits.Rows > 0 && k > res.Limits.Rows {
 						return fmt.Errorf("row limit of %d reached", res.Limits.Rows)
@@ -419,9 +458,12 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 					}
 				case *pgproto3.CommandComplete:
 					s.Rec.Add("r", string(m.CommandTag))
-					over = s.spent("changes", pgChanges(string(m.CommandTag)))
+					over = s.spent("changes", pgChanges(string(m.CommandTag), out))
+					out = false
 				case *pgproto3.ErrorResponse:
 					s.Rec.Add("e", m.Code+" "+m.Message)
+				case *pgproto3.ParameterStatus:
+					over = odd(m.Name, m.Value)
 				}
 				be.Send(m)
 				if fe.ReadBufferLen() == 0 || over != nil {
@@ -440,7 +482,7 @@ func (g *Gateway) servePostgres(ctx context.Context, c net.Conn, n *trust.Node, 
 	why := "closed"
 	if s.Ctx.Err() != nil {
 		why = s.Reason()
-	} else if err != nil && strings.Contains(err.Error(), "limit") {
+	} else if err != nil && (errors.Is(err, errHidden) || strings.Contains(err.Error(), "limit")) {
 		why = err.Error()
 	}
 	if why != "closed" {
@@ -479,6 +521,34 @@ func recordValues(vs [][]byte) string {
 		}
 	}
 	return b.String()
+}
+
+// bulk records data that a client sends in bulk: the start of it, and size and
+// hash of the whole.
+type bulk struct {
+	rec *Recorder
+	n   int64
+	sum hash.Hash
+}
+
+const bulkShown = 64 << 10
+
+func (d *bulk) add(b []byte) {
+	if d.sum == nil {
+		d.sum = sha256.New()
+	}
+	if left := bulkShown - d.n; left > 0 {
+		d.rec.Add("q", fmt.Sprintf("-- data: %q", b[:min(left, int64(len(b)))]))
+	}
+	d.n += int64(len(b))
+	d.sum.Write(b)
+}
+
+func (d *bulk) end() {
+	if d.sum != nil {
+		d.rec.Add("q", fmt.Sprintf("-- data ends: %d bytes, sha256 %x", d.n, d.sum.Sum(nil)))
+	}
+	d.n, d.sum = 0, nil
 }
 
 func keyOf(b []byte) uint32 {

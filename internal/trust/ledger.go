@@ -2,6 +2,7 @@ package trust
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ type Item struct {
 	Rev     int64     `json:"rev"`
 	Env     *Envelope `json:"env,omitempty"`
 	Deleted bool      `json:"deleted,omitempty"`
+	Seen    int64     `json:"seen,omitempty"` // the order in which this ledger learned of it
 }
 
 // Ledger folds statements into a verified State. The result depends only on
@@ -35,9 +37,12 @@ type Ledger struct {
 	parsed  map[*Envelope]any
 	engines map[string]*policy.Engine
 	sigOK   map[string]bool
+	sigMax  int  // of those in sigOK
+	trial   bool // a statement is only being looked at, so nothing about it is kept
 	state   *State
 	dirty   bool
 	groups  map[string][]string
+	seen    int64
 }
 
 // SetGroups adds what this node has verified itself about the groups of people
@@ -65,7 +70,15 @@ func (l *Ledger) verified(e *Envelope, s Sig) bool {
 	ok, hit := l.sigOK[k]
 	if !hit {
 		ok = VerifyRaw(s.Key, l.Net, e.Kind, e.Payload, s.Sig)
-		if ok && e.Kind != KPresence && e.Kind != KSSO { // rewritten often, caching would grow without bound
+		if ok && !l.trial && e.Kind != KPresence && e.Kind != KSSO { // rewritten often, caching would grow without bound
+			if len(l.sigOK) >= max(l.sigMax, 50000) { // most are of statements that are gone
+				n := 0
+				for _, m := range l.items {
+					n += len(m)
+				}
+				clear(l.sigOK)
+				l.sigMax = 8 * n
+			}
 			l.sigOK[k] = true
 		}
 	}
@@ -99,6 +112,13 @@ func Ephemeral(kind string) bool {
 func (l *Ledger) Put(it *Item) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if e := it.Env; e != nil {
+		defer func() {
+			if o := l.items[e.Kind][it.ID]; o == nil || o.Env != e {
+				delete(l.parsed, e)
+			}
+		}()
+	}
 	if it.Deleted {
 		if Ephemeral(it.Kind) || l.longGone(it) {
 			if o := l.items[it.Kind][it.ID]; o != nil {
@@ -136,6 +156,7 @@ func (l *Ledger) Put(it *Item) error {
 			if l.at(old.Env).After(l.at(it.Env)) {
 				return nil
 			}
+			delete(l.parsed, old.Env)
 		default:
 			// Statements are immutable, so the first version wins. But whoever
 			// delivers them must not be able to block a real one by sending
@@ -152,28 +173,35 @@ func (l *Ledger) Put(it *Item) error {
 		merged := *it.Env
 		merged.Sigs = slices.Clone(old.Env.Sigs)
 		for _, s := range it.Env.Sigs {
-			if len(merged.Sigs) < maxSigs && !slices.ContainsFunc(merged.Sigs, func(o Sig) bool { return o.Key == s.Key && bytes.Equal(o.Sig, s.Sig) }) && l.sound(it.Env, s) {
+			if !slices.ContainsFunc(merged.Sigs, func(o Sig) bool { return sameSig(o, s) }) && l.sound(it.Env, s) {
 				merged.Sigs = append(merged.Sigs, s)
 			}
 		}
-		if len(merged.Sigs) == len(old.Env.Sigs) {
+		merged.Sigs = l.trim(&merged)
+		delete(l.parsed, &merged)
+		if slices.EqualFunc(merged.Sigs, old.Env.Sigs, sameSig) {
 			old.Rev = max(old.Rev, it.Rev)
 			return nil
 		}
 		// Keep the original position: uses of a delegation are counted in order.
 		delete(l.parsed, old.Env)
-		it = &Item{Kind: it.Kind, ID: it.ID, Rev: old.Rev, Env: &merged}
+		it = &Item{Kind: it.Kind, ID: it.ID, Rev: old.Rev, Seen: old.Seen, Env: &merged}
 	} else if slices.ContainsFunc(it.Env.Sigs, func(s Sig) bool { return !l.sound(it.Env, s) }) || len(it.Env.Sigs) > maxSigs {
 		// A bad signature under a real key would hide the good one later.
 		clean := *it.Env
 		clean.Sigs = nil
 		for _, s := range it.Env.Sigs {
-			if len(clean.Sigs) < maxSigs && l.sound(it.Env, s) {
+			if !slices.ContainsFunc(clean.Sigs, func(o Sig) bool { return sameSig(o, s) }) && l.sound(it.Env, s) {
 				clean.Sigs = append(clean.Sigs, s)
 			}
 		}
-		it = &Item{Kind: it.Kind, ID: it.ID, Rev: it.Rev, Env: &clean}
+		clean.Sigs = l.trim(&clean)
+		it = &Item{Kind: it.Kind, ID: it.ID, Rev: it.Rev, Seen: it.Seen, Env: &clean}
 	}
+	if it.Seen == 0 {
+		it.Seen = l.seen + 1
+	}
+	l.seen = max(l.seen, it.Seen)
 	m[id] = it
 	l.dirty = true
 	return nil
@@ -206,8 +234,13 @@ func (l *Ledger) longGone(it *Item) bool {
 }
 
 const (
-	maxSigs  = 64
+	maxSigs = 64
+	// MaxSent is how many signatures somebody may hand to a control server with
+	// one statement. Each has to be verified.
+	MaxSent  = 2 * maxSigs
 	maxAhead = 10 * time.Minute
+	// maxWindow is how long an approval can be asked for, unless the policy says more.
+	maxWindow = 30 * 24 * time.Hour
 	// MaxOpenRequests keeps one node from burying the approvers.
 	MaxOpenRequests = 30
 )
@@ -216,6 +249,94 @@ const (
 // the policy and are judged when the state is folded.
 func (l *Ledger) sound(e *Envelope, s Sig) bool {
 	return e.Kind == KPresence || strings.HasPrefix(s.Key, hwPrefix) || l.verified(e, s)
+}
+
+// sameSig tells whether two signatures say the same. One of each key is enough,
+// except for security keys, whose signatures can't be judged alone.
+func sameSig(a, b Sig) bool {
+	return a.Key == b.Key && (!strings.HasPrefix(a.Key, hwPrefix) || bytes.Equal(a.Sig, b.Sig))
+}
+
+// trim keeps the signatures of a statement few. Anybody can make keys and sign
+// with them, so those that can matter stay first.
+func (l *Ledger) trim(e *Envelope) []Sig {
+	if len(e.Sigs) <= maxSigs {
+		return e.Sigs
+	}
+	w := make(map[string]int, len(e.Sigs))
+	st := l.current()
+	for _, s := range e.Sigs {
+		k := s.Key + string(s.Sig)
+		if w[k] = l.weight(st, e, s.Key); strings.HasPrefix(s.Key, hwPrefix) && w[k] > 1 && !l.touchedBy(st, e, s) {
+			w[k] = 0
+		}
+	}
+	out := slices.Clone(e.Sigs)
+	slices.SortStableFunc(out, func(a, b Sig) int { return w[b.Key+string(b.Sig)] - w[a.Key+string(a.Sig)] })
+	return out[:maxSigs]
+}
+
+// weight tells how much a signature of this key can matter for a statement: 0
+// for a key that nobody knows, 3 for those that statements of its kind need.
+func (l *Ledger) weight(st *State, e *Envelope, key string) int {
+	if slices.Contains(st.EverAdmin, key) {
+		return 3
+	}
+	if e.Kind == KNode {
+		if n := parsed[Node](l, e); n != nil && (key == n.SignKey || st.Delegations[n.Delegation] != nil && key == st.Delegations[n.Delegation].Key) {
+			return 3
+		}
+	}
+	if id, ok := strings.CutPrefix(key, hwPrefix); ok {
+		if len(st.hwKeys(id)) > 0 {
+			return 2
+		}
+		return 1
+	}
+	for _, n := range st.Nodes {
+		if key == n.SignKey || key == n.ApproveKey {
+			return 2
+		}
+	}
+	for _, d := range st.Delegations {
+		if key == d.Key { // it ends the identity of a job
+			return 2
+		}
+	}
+	return 0
+}
+
+// hwKeys finds the security keys and phones with this id.
+func (s *State) hwKeys(id string) (out []policy.SecurityKey) {
+	is := func(k policy.SecurityKey) bool { return k.ID == id }
+	if s.Authority != nil {
+		for _, a := range s.Authority.Admins {
+			if i := slices.IndexFunc(a.SecurityKeys, is); i >= 0 {
+				out = append(out, a.SecurityKeys[i])
+			}
+		}
+	}
+	if s.Policy != nil {
+		if i := slices.IndexFunc(s.Policy.SecurityKeys, is); i >= 0 {
+			out = append(out, s.Policy.SecurityKeys[i])
+		}
+	}
+	return out
+}
+
+func (l *Ledger) touchedBy(st *State, e *Envelope, s Sig) bool {
+	one := *e
+	one.Sigs = []Sig{s}
+	keys := st.hwKeys(strings.TrimPrefix(s.Key, hwPrefix))
+	return one.Touched(l.Net, keys) || one.touchedHard(l.Net, keys)
+}
+
+// Matters tells whether a signature of this key can have any effect on this
+// statement. The server stores no others.
+func (l *Ledger) Matters(e *Envelope, key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.weight(l.current(), e, key) > 1
 }
 
 // ownNews tells whether a node reports about itself. Its id is the hash of the
@@ -395,6 +516,11 @@ func (l *Ledger) fold() *State {
 		s.Policy, s.Engine, s.PolicyHash = en.Doc, en, h
 		break
 	}
+	if s.Unread == "" && auth.PolicyMin > 0 && (s.Policy == nil || s.Policy.Epoch < auth.PolicyMin) {
+		// Older rules may still carry enough signatures. Whoever delivers the
+		// statements must not get them back by leaving out the newer ones.
+		s.Unread = fmt.Sprintf("policy %d or a newer one is missing here, or the admins of today haven't signed it yet", auth.PolicyMin)
+	}
 	if s.Unread != "" && s.Policy != nil {
 		s.Engine = policy.Closed(s.Policy)
 	}
@@ -418,7 +544,11 @@ func (l *Ledger) fold() *State {
 	// Nodes.
 	uses := map[string]int{}
 	var order []*Node
-	for _, it := range l.sorted(KNode) {
+	// By the order in which they came to this ledger and not by the numbers of
+	// the server, or a server could count a used token for somebody else.
+	nodes := l.sorted(KNode)
+	slices.SortStableFunc(nodes, func(a, b *Item) int { return cmp.Compare(a.Seen, b.Seen) })
+	for _, it := range nodes {
 		n := parsed[Node](l, it.Env)
 		if n == nil {
 			continue
@@ -822,7 +952,10 @@ func (l *Ledger) standing(s *State, e *Envelope) (int, *Node) {
 			}
 		}
 	case KRevoke:
-		if r := parsed[Revocation](l, e); r != nil && (l.anyAdminKey(e, s.EverAdmin) || len(l.signers(s, e, r)) > 0 || l.ended(s, e, r) || (r.Kind == "user" || r.Kind == "login") && l.directoryEver(s, e)) {
+		if l.anyAdminKey(e, s.EverAdmin) {
+			return 2, nil
+		}
+		if r := parsed[Revocation](l, e); r != nil && (len(l.signers(s, e, r)) > 0 || l.ended(s, e, r) || (r.Kind == "user" || r.Kind == "login") && l.directoryEver(s, e)) {
 			return 1, nil
 		}
 	case KSecret:
@@ -874,7 +1007,7 @@ func checkNode(net string, a Addrs, n *Node, d *Delegation) error {
 		return errors.New("address does not match key")
 	case !a.ForNode(n.IP4):
 		return errors.New("address out of range")
-	case n.Kind != d.Kind || !strings.EqualFold(n.User, d.User) || !slices.Equal(n.Tags, d.Tags):
+	case n.Kind != d.Kind || strings.ToLower(n.User) != strings.ToLower(d.User) || !slices.Equal(n.Tags, d.Tags):
 		return errors.New("claims exceed the join token")
 	case !policy.ValidName(n.Name) || !d.NameOK(n.Name):
 		return errors.New("name not allowed")
@@ -887,7 +1020,7 @@ func checkNode(net string, a Addrs, n *Node, d *Delegation) error {
 	case n.Kind != "human" && n.ApproveKey != "":
 		return errors.New("only a person can hold an approval key")
 	}
-	if b, err := b64.DecodeString(n.WGKey); err != nil || len(b) != 32 {
+	if b, err := b64.DecodeString(n.WGKey); err != nil || len(b) != 32 || b64.EncodeToString(b) != n.WGKey { // one spelling only
 		return errors.New("bad wireguard key")
 	}
 	return nil
@@ -1221,9 +1354,24 @@ func (s *State) Granted(node *Node, resource, action, op string, now time.Time, 
 func (l *Ledger) Backed(e *Envelope) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	n, _ := l.standing(l.current(), e)
+	st := l.current()
+	defer l.look(e)()
+	n, _ := l.standing(st, e)
 	return n > 0
 }
+
+// look is for statements that aren't stored, or not yet. It ends with the
+// function that it returns.
+func (l *Ledger) look(e *Envelope) func() {
+	l.trial = true
+	return func() {
+		l.trial = false
+		delete(l.parsed, e)
+	}
+}
+
+// maxPayload is for statements that a node can make without an admin.
+const maxPayload = 512 << 10
 
 // Check decides whether the control server should accept a new statement. It is
 // hygiene, not security: nodes fold and verify everything again themselves.
@@ -1237,6 +1385,10 @@ func (l *Ledger) Check(e *Envelope) error {
 	defer l.mu.Unlock()
 	if st.Authority == nil {
 		return errors.New("network not initialized")
+	}
+	defer l.look(e)()
+	if e.Kind != KAuthority && e.Kind != KPolicy && e.Kind != KDelegation && e.Kind != KSecret && len(e.Payload) > maxPayload {
+		return errors.New("too large")
 	}
 	rank, signer := l.standing(st, e)
 	if old := l.items[e.Kind][id]; old != nil && old.Env.Hash() != e.Hash() && e.Kind != KPresence && e.Kind != KSSO {
@@ -1339,8 +1491,11 @@ func (l *Ledger) Check(e *Envelope) error {
 				return errors.New("this node's clock is ahead")
 			}
 		case KRequest:
-			r := parsed[Request](l, e)
-			if r.Created.After(now.Add(maxAhead)) || r.Window < 0 {
+			r, longest := parsed[Request](l, e), maxWindow
+			if res := st.Policy.Resource(r.Resource); res != nil {
+				longest = max(longest, res.Approval.MaxWindow.D())
+			}
+			if now.Sub(r.Created).Abs() > maxAhead || r.Window < 0 || r.Window > longest {
 				return errors.New("request with a bad time")
 			}
 			open := 0

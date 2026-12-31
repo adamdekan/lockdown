@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -32,23 +33,24 @@ func (r *redactor) str(s string) string {
 	return s
 }
 
-func (r *redactor) wrap(src io.ReadCloser, trailer http.Header) io.ReadCloser {
+func (r *redactor) wrap(src io.ReadCloser, q *http.Response) io.ReadCloser {
 	m := 0
 	for _, v := range r.values {
 		m = max(m, len(v))
 	}
-	return &redactReader{r: r, src: src, keep: m - 1, trailer: trailer}
+	return &redactReader{r: r, src: src, keep: m - 1, q: q}
 }
 
 type redactReader struct {
 	r    *redactor
 	src  io.ReadCloser
 	keep int
-	buf  []byte // not yet released, may end in part of a credential
-	out  []byte
+	buf  []byte
+	out  []byte // the part of buf that was checked and can go out
+	rest []byte // not yet released, may be part of a credential
 	err  error
 
-	trailer http.Header // filled in when src ends
+	q *http.Response // its trailer is filled in when src ends
 }
 
 func (d *redactReader) Close() error { return d.src.Close() }
@@ -71,9 +73,11 @@ func (d *redactReader) Read(p []byte) (int, error) {
 		if d.err != nil {
 			return 0, d.err
 		}
-		tmp := make([]byte, 32<<10)
-		n, err := d.src.Read(tmp)
-		d.buf = append(d.buf, tmp[:n]...)
+		// What was given out is over, only the rest from before stays in front.
+		d.buf = append(d.buf[:0], d.rest...)
+		d.buf = slices.Grow(d.buf, 32<<10)
+		n, err := d.src.Read(d.buf[len(d.buf):][:32<<10])
+		d.buf = d.buf[:len(d.buf)+n]
 		for _, v := range d.r.values {
 			if c := bytes.Count(d.buf, []byte(v)); c > 0 {
 				d.r.hits += c
@@ -81,7 +85,7 @@ func (d *redactReader) Read(p []byte) (int, error) {
 			}
 		}
 		if err != nil {
-			for _, vs := range d.trailer {
+			for _, vs := range d.q.Trailer {
 				for i := range vs {
 					vs[i] = d.r.str(vs[i])
 				}
@@ -92,8 +96,8 @@ func (d *redactReader) Read(p []byte) (int, error) {
 			k = d.tail(d.buf)
 		}
 		cut := len(d.buf) - k
-		d.out = append([]byte(nil), d.buf[:cut]...)
-		d.buf = append([]byte(nil), d.buf[cut:]...)
+		d.out = d.buf[:cut]
+		d.rest = append(d.rest[:0], d.buf[cut:]...)
 		d.err = err
 	}
 	n := copy(p, d.out)

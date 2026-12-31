@@ -26,7 +26,10 @@ import (
 type kubeCall struct {
 	action                        string // empty for discovery, which holds no data of the cluster
 	verb, namespace, kind, object string
+	unread                        bool // the body names the object in a form that isn't JSON
 }
+
+var errForm = errors.New("the policy has rules about names of objects, so send this as JSON, where the name can be read")
 
 const kubeDiscovery = "k8s:discovery"
 
@@ -110,13 +113,18 @@ func parseKube(method string, u *url.URL, body []byte) (kubeCall, error) {
 		return k, errors.New("unsupported method")
 	}
 	if k.verb == "create" && k.object == "" {
-		var m struct {
-			Metadata struct {
-				Name string `json:"name"`
-			} `json:"metadata"`
-		}
-		if json.Unmarshal(body, &m) == nil {
-			k.object = m.Metadata.Name
+		// The cluster tells capital letters apart in these names, the ordinary
+		// way to read JSON in Go doesn't.
+		m, ok := fieldsOnce(body)
+		if !ok {
+			k.unread = len(body) > 0
+		} else if x := m["metadata"]; x != nil {
+			meta, ok := fieldsOnce(x)
+			name := meta["name"]
+			// With generateName the cluster makes up the name.
+			if !ok || name == nil && meta["generateName"] != nil || name != nil && (name[0] != '"' || json.Unmarshal(name, &k.object) != nil) {
+				k.unread = true
+			}
 		}
 	}
 	// Changing a secret also returns it, so every call on one counts as reading.
@@ -136,6 +144,33 @@ func parseKube(method string, u *url.URL, body []byte) (kubeCall, error) {
 		k.action = "k8s:write"
 	}
 	return k, nil
+}
+
+// fieldsOnce reads an object. If a field is there twice, programs differ in
+// which one they take or even mix both, so then it can't be read.
+func fieldsOnce(b []byte) (map[string]json.RawMessage, bool) {
+	d := json.NewDecoder(bytes.NewReader(b))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	m := map[string]json.RawMessage{}
+	for d.More() {
+		t, err := d.Token()
+		k, ok := t.(string)
+		if err != nil || !ok || m[k] != nil {
+			return nil, false
+		}
+		var v json.RawMessage
+		if d.Decode(&v) != nil {
+			return nil, false
+		}
+		m[k] = v
+	}
+	if _, err := d.Token(); err != nil {
+		return nil, false
+	}
+	_, err := d.Token()
+	return m, err == io.EOF
 }
 
 func (k kubeCall) String() string {
@@ -223,6 +258,10 @@ func (g *Gateway) kubeHandler(name string) http.Handler {
 			kubeRefuse(w, 400, "ambiguous path")
 			return
 		}
+		if err := plainRequest(r); err != nil {
+			kubeRefuse(w, 400, err.Error())
+			return
+		}
 		for k := range r.Header {
 			if strings.HasPrefix(k, "Impersonate-") {
 				kubeRefuse(w, 403, "you can't act as somebody else (--as)")
@@ -240,7 +279,11 @@ func (g *Gateway) kubeHandler(name string) http.Handler {
 			kubeRefuse(w, 400, err.Error())
 			return
 		}
-		a := kubeAccess(n, name, k, r.Method, r.URL, body)
+		if k.unread && st.Policy.NamesObjects() {
+			kubeRefuse(w, 400, errForm.Error())
+			return
+		}
+		a := kubeAccess(n, name, k, r, body)
 		head := func(h http.Header, f map[string]string) {
 			user, groups := kubeIdentity(g.Ledger.State(), n)
 			h.Del("Cookie")
@@ -292,12 +335,16 @@ func (g *Gateway) kubeHandler(name string) http.Handler {
 	})
 }
 
-func kubeAccess(n *trust.Node, name string, k kubeCall, method string, u *url.URL, body []byte) *Access {
+func kubeAccess(n *trust.Node, name string, k kubeCall, r *http.Request, body []byte) *Access {
 	a := &Access{Node: n, Resource: name, Action: k.action, Summary: k.String(),
-		Facts: policy.Facts{Method: method, Path: u.Path, Namespace: k.namespace, Kind: k.kind, Object: k.object, Verb: k.verb}}
+		Facts: policy.Facts{Method: r.Method, Path: r.URL.Path, Namespace: k.namespace, Kind: k.kind, Object: k.object, Verb: k.verb}}
 	if k.action != "" {
-		a.exact(method, u.RequestURI(), string(body))
-		a.describe(kubeText(k, u.Query(), body))
+		parts, text := []string{r.Method, r.URL.RequestURI(), string(body)}, kubeText(k, r.URL.Query(), body)
+		if t := r.Header.Get("Content-Type"); r.Method == http.MethodPatch { // it says how the patch is applied
+			parts, text = append(parts, t), text+"\nas "+t
+		}
+		a.exact(parts...)
+		a.describe(text)
 	}
 	return a
 }
@@ -415,8 +462,8 @@ func (g *Gateway) kubeStream(w http.ResponseWriter, r *http.Request, a *Access, 
 		return
 	}
 	defer cl.CloseNow()
-	up.SetReadLimit(-1)
-	cl.SetReadLimit(-1)
+	up.SetReadLimit(16 << 20)
+	cl.SetReadLimit(16 << 20)
 	if term {
 		s.Rec.Add("x", strings.Join(r.URL.Query()["command"], " "))
 	} else {
@@ -457,6 +504,9 @@ func (g *Gateway) kubeStream(w http.ResponseWriter, r *http.Request, a *Access, 
 	go relay(cl, up, func(b []byte) {
 		in += int64(len(b))
 		var z struct{ Width, Height int }
+		if term && len(b) > 1 && b[0] == 0 {
+			s.Rec.Add("i", string(b[1:]))
+		}
 		if term && len(b) > 1 && b[0] == 4 && json.Unmarshal(b[1:], &z) == nil {
 			s.Rec.Add("r", fmt.Sprintf("%dx%d", z.Width, z.Height))
 		}

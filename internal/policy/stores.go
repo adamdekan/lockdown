@@ -38,9 +38,9 @@ var azureClouds = map[string]string{
 // Command is how a person reads a secret without Lockdown.
 func (s *Store) Command(f *From) string {
 	if s.Type == "azure" {
-		return fmt.Sprintf("az keyvault secret show --id %s/secrets/%s --query value --output tsv", s.Address, f.Path)
+		return fmt.Sprintf("az keyvault secret show --id '%s/secrets/%s' --query value --output tsv", s.Address, f.Path)
 	}
-	return fmt.Sprintf("bao kv get -mount=%s -address=%s %q", f.Mount, s.Address, f.Path)
+	return fmt.Sprintf("bao kv get -mount='%s' -address='%s' '%s'", f.Mount, s.Address, f.Path)
 }
 
 // Audience is what a token for an Azure Key Vault is made out to.
@@ -92,6 +92,8 @@ var (
 	storePath = regexp.MustCompile(`^[A-Za-z0-9_@-][A-Za-z0-9_.@ -]*(/[A-Za-z0-9_@-][A-Za-z0-9_.@ -]*)*$`)
 	fieldName = regexp.MustCompile(`^[A-Za-z0-9_.@ -]{1,128}$`)
 	azureID   = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+	// Addresses also stand in commands that people copy into a shell.
+	hostPort  = regexp.MustCompile(`^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?$`)
 	azureName = regexp.MustCompile(`^[A-Za-z0-9-]{1,127}$`)
 )
 
@@ -149,7 +151,7 @@ func (d *Doc) checkStores() error {
 
 func plainHTTPS(s string) bool {
 	u, err := url.Parse(s)
-	return err == nil && u.Scheme == "https" && u.Hostname() != "" && s == "https://"+u.Host
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && s == "https://"+u.Host && hostPort.MatchString(u.Host)
 }
 
 func (s *Store) checkAzure() error {

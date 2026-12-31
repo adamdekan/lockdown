@@ -92,7 +92,7 @@ func (s *Server) catchUp(ctx context.Context) error {
 	defer s.syncMu.Unlock()
 	moved := false
 	for {
-		recs, err := s.Store.Since(ctx, s.rev, 500)
+		recs, more, err := s.Store.Since(ctx, s.rev, 500)
 		if err != nil {
 			return err
 		}
@@ -112,7 +112,7 @@ func (s *Server) catchUp(ctx context.Context) error {
 			s.rev = r.Rev
 			moved = true
 		}
-		if len(recs) < 500 {
+		if !more {
 			break
 		}
 	}
@@ -466,6 +466,9 @@ func (s *Server) put(ctx context.Context, c *Caller, r *http.Request, body []byt
 	if err := json.Unmarshal(body, e); err != nil {
 		return nil, 0, err
 	}
+	if len(e.Sigs) > trust.MaxSent {
+		return nil, 0, errors.New("too many signatures")
+	}
 	if err := s.catchUp(ctx); err != nil {
 		return internal(err)
 	}
@@ -473,36 +476,9 @@ func (s *Server) put(ctx context.Context, c *Caller, r *http.Request, body []byt
 		return nil, http.StatusConflict, err
 	}
 	id, _ := trust.ItemID(e)
-	create := true
-	if old := s.Ledger.Get(e.Kind, id); old != nil {
-		create = false
-		if old.Env.Hash() == e.Hash() { // more signatures for the same statement
-			m := *old.Env
-			m.Sigs = append([]trust.Sig{}, m.Sigs...)
-			for _, x := range e.Sigs {
-				if !old.Env.SignedBy(s.Net, x.Key) && e.SignedBy(s.Net, x.Key) {
-					m.Sigs = append(m.Sigs, x)
-				}
-			}
-			if c.Admin || s.returning(c) {
-				m.AddTouches(e)
-			}
-			if len(m.Sigs) == len(old.Env.Sigs) {
-				return map[string]int64{"rev": old.Rev}, 0, nil
-			}
-			e = &m
-		}
-	}
-	b, _ := json.Marshal(e)
-	rev, err := s.Store.Put(ctx, e.Kind, id, b, create)
-	if errors.Is(err, store.ErrConflict) && s.catchUp(ctx) == nil && s.Ledger.Get(e.Kind, id) == nil {
-		// What is stored there was never accepted. It must not block the place.
-		rev, err = s.Store.Put(ctx, e.Kind, id, b, false)
-	}
-	if errors.Is(err, store.ErrConflict) {
-		return nil, http.StatusConflict, err
-	} else if err != nil {
-		return internal(err)
+	rev, code, err := s.keep(ctx, e, id, c.Admin || s.returning(c))
+	if err != nil {
+		return nil, code, err
 	}
 	if err := s.catchUp(ctx); err != nil {
 		return internal(err)
@@ -511,6 +487,55 @@ func (s *Server) put(ctx context.Context, c *Caller, r *http.Request, body []byt
 		s.Log.Info("accepted", "kind", e.Kind, "id", id, "by", c.id())
 	}
 	return map[string]int64{"rev": rev}, 0, nil
+}
+
+// keep stores a statement, or adds its signatures to what is there.
+func (s *Server) keep(ctx context.Context, e *trust.Envelope, id string, touch bool) (rev int64, code int, err error) {
+	old := s.Ledger.Get(e.Kind, id)
+	if old != nil && old.Env.Hash() == e.Hash() {
+		var more []trust.Sig
+		for _, x := range e.Sigs {
+			if !slices.ContainsFunc(more, func(o trust.Sig) bool { return o.Key == x.Key }) && s.Ledger.Matters(e, x.Key) && trust.VerifyRaw(x.Key, s.Net, e.Kind, e.Payload, x.Sig) {
+				more = append(more, x)
+			}
+		}
+		// Another server may add one at the same moment, so this starts from
+		// what is stored and not from what is known here. Nobody else can
+		// write meanwhile, so there is little to do in here.
+		rev, err = s.Store.Change(ctx, e.Kind, id, func(b []byte) []byte {
+			m := &trust.Envelope{}
+			if json.Unmarshal(b, m) != nil || m.Hash() != e.Hash() {
+				m = old.Env.Clone()
+			}
+			n := len(m.Sigs)
+			for _, x := range more {
+				if !m.SignedBy(s.Net, x.Key) {
+					m.Sigs = append(m.Sigs, x)
+				}
+			}
+			if touch {
+				m.AddTouches(e)
+			}
+			if len(m.Sigs) == n {
+				return nil
+			}
+			b, _ = json.Marshal(m)
+			return b
+		})
+	} else {
+		b, _ := json.Marshal(e)
+		rev, err = s.Store.Put(ctx, e.Kind, id, b, old == nil)
+		if errors.Is(err, store.ErrConflict) && s.catchUp(ctx) == nil && s.Ledger.Get(e.Kind, id) == nil {
+			// What is stored there was never accepted. It must not block the place.
+			rev, err = s.Store.Put(ctx, e.Kind, id, b, false)
+		}
+	}
+	if errors.Is(err, store.ErrConflict) {
+		return 0, http.StatusConflict, err
+	} else if err != nil {
+		return 0, http.StatusInternalServerError, err
+	}
+	return rev, 0, nil
 }
 
 // jobsKept is how long the identity of a job stays after it has expired. An
@@ -609,12 +634,12 @@ func (s *Server) sync(ctx context.Context, c *Caller, r *http.Request, _ []byte)
 		ch := s.changed
 		s.mu.Unlock()
 		if s.revA.Load() > since {
-			recs, err := s.Store.Since(ctx, since, 500)
+			recs, more, err := s.Store.Since(ctx, since, 500)
 			if err != nil {
 				return internal(err)
 			}
 			st := s.Ledger.State()
-			rep := syncReply{Rev: since, More: len(recs) == 500, Store: s.Store.ID}
+			rep := syncReply{Rev: since, More: more, Store: s.Store.ID}
 			for _, x := range recs {
 				rep.Rev = x.Rev
 				it := &trust.Item{Kind: x.Kind, ID: x.ID, Rev: x.Rev, Deleted: x.Data == nil}
@@ -713,7 +738,7 @@ func (s *Server) auditPost(ctx context.Context, c *Caller, _ *http.Request, body
 			Emitter string `json:"emitter"`
 			Seq     int64  `json:"seq"`
 		}
-		if e == nil || json.Unmarshal(e.Payload, &h) != nil || h.Emitter != c.Node.ID || h.Seq < 1 || !e.SignedBy(s.Net, c.Node.SignKey) {
+		if e == nil || json.Unmarshal(e.Payload, &h) != nil || h.Emitter != c.Node.ID || h.Seq < 1 || len(e.Sigs) != 1 || !e.SignedBy(s.Net, c.Node.SignKey) {
 			return forbidden("event not signed by its emitter")
 		}
 		b, _ := json.Marshal(e)

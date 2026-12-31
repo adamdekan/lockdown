@@ -281,8 +281,6 @@ type Client struct {
 	Recv   func(from Key, p []byte)
 	Gone   func(peer Key)
 	Log    *slog.Logger
-	mu     sync.Mutex
-	conn   net.Conn
 	out    chan []byte
 	up     atomic.Bool
 	rtt    atomic.Int64

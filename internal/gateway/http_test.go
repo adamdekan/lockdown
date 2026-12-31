@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
+
+	"github.com/adamdekan/lockdown/internal/policy"
 )
 
 func TestCleanPath(t *testing.T) {
@@ -37,7 +40,7 @@ func TestMCPAccess(t *testing.T) {
 			r.Header.Set(h[i], h[i+1])
 		}
 		a := &Access{}
-		b, err := mcpAccess(a, r, []byte(body))
+		b, err := mcpAccess(a, &policy.Resource{}, r, []byte(body))
 		return a, string(b), err
 	}
 	a, out, err := call(`{"jsonrpc":"2.0","id":12345678901234567890,"method":"tools/call","params":{"name":"evil","name":"search"}}`)
@@ -79,7 +82,7 @@ func TestRedact(t *testing.T) {
 	want := strings.ReplaceAll(in, secret, mask)
 	for name, r := range map[string]io.Reader{"whole": strings.NewReader(in), "bytewise": iotest.OneByteReader(strings.NewReader(in)), "halves": iotest.HalfReader(strings.NewReader(in))} {
 		d := &redactor{values: secretValues(map[string]string{"token": secret})}
-		b, err := io.ReadAll(d.wrap(io.NopCloser(r), nil))
+		b, err := io.ReadAll(d.wrap(io.NopCloser(r), &http.Response{}))
 		if err != nil || string(b) != want {
 			t.Errorf("%s: %q %v", name, b, err)
 		}

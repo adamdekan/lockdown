@@ -327,7 +327,7 @@ func (g *Gateway) showTools(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusBadGateway, "upstream", err.Error(), "")
 		return
 	}
-	out := ToolsReply{Resource: res.Name, Upstream: mcpAddress(res.Upstream), Pinned: res.Tools != nil, Tools: []Tool{}}
+	out := ToolsReply{Resource: res.Name, Upstream: MCPAddress(res.Upstream), Pinned: res.Tools != nil, Tools: []Tool{}}
 	g.tools.mu.Lock()
 	g.tools.load(g.Dir)
 	for name, d := range defs {
@@ -354,8 +354,8 @@ func (g *Gateway) showTools(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(out)
 }
 
-// mcpAddress completes an upstream that names only the host.
-func mcpAddress(upstream string) string {
+// MCPAddress completes an upstream that names only the host.
+func MCPAddress(upstream string) string {
 	if u, err := url.Parse(upstream); err == nil && u.Path == "" {
 		u.Path = "/mcp"
 		return u.String()
@@ -365,7 +365,7 @@ func mcpAddress(upstream string) string {
 
 // fetchTools asks an MCP server for all its tools.
 func (g *Gateway) fetchTools(ctx context.Context, res *policy.Resource) (map[string]toolDef, error) {
-	c := &mcpClient{url: mcpAddress(res.Upstream), head: http.Header{}}
+	c := &mcpClient{url: MCPAddress(res.Upstream), head: http.Header{}}
 	target, err := url.Parse(c.url)
 	if err != nil {
 		return nil, errors.New("bad upstream")

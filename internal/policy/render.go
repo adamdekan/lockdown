@@ -92,6 +92,11 @@ func prune(n *yaml.Node) bool {
 	return false
 }
 
+// NamesObjects tells whether a rule looks at the names of objects in a cluster.
+func (d *Doc) NamesObjects() bool {
+	return strings.Contains(d.Cedar, ".object") || strings.Contains(d.Cedar, `"object"`)
+}
+
 // Rule is one Cedar statement and where it stands in the text.
 type Rule struct {
 	ID     string          `json:"id"`

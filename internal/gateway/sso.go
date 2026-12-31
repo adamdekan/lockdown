@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adamdekan/lockdown/internal/netx"
 	"github.com/adamdekan/lockdown/internal/policy"
 	"github.com/adamdekan/lockdown/internal/trust"
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -70,7 +71,7 @@ func VerifySSO(ctx context.Context, st *trust.State, n *trust.Node, raw string) 
 	if err := t.Claims(&cl); err != nil {
 		return nil, err
 	}
-	if v, ok := cl["email_verified"].(bool); ok && !v {
+	if !netx.Verified(cl) {
 		return nil, errors.New("email address is not verified")
 	}
 	if s, _ := cl[o.Claim].(string); s == "" || !strings.EqualFold(s, n.User) {

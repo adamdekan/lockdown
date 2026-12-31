@@ -268,7 +268,7 @@ func (g *Gateway) serveRDP(ctx context.Context, c net.Conn, n *trust.Node, name 
 		c.Close()
 		up.Close()
 	})()
-	r := &rdpRelay{d: d, cl: cl, up: up, proto: proto, offered: offered, acct: f, channels: map[uint16]string{}, drop: map[string]bool{}}
+	r := &rdpRelay{d: d, cl: cl, up: up, proto: proto, offered: offered, acct: f, channels: map[uint16]string{}, open: map[string]bool{}}
 	why := r.run()
 	if s.Ctx.Err() == nil {
 		s.End(why)
@@ -286,7 +286,7 @@ type rdpRelay struct {
 	names    []string          // channels the client asked for, by position
 	io       uint16            // the channel of screen and input
 	channels map[uint16]string // the others
-	drop     map[string]bool   // a clipboard message that is being left out, per direction
+	open     map[string]bool   // a clipboard message is on its way that may pass, per direction
 	signedIn bool
 	active   bool
 }
@@ -506,19 +506,58 @@ func (r *rdpRelay) fromClient(b []byte) ([]byte, error) {
 		}
 		return sendData(0x64, binary.BigEndian.Uint16(b[8:])+1001, ch, info), nil
 	}
-	if len(p) < 6 {
-		return b, nil
+	if le := binary.LittleEndian; !r.active && len(p) >= 4 && le.Uint16(p)&0x80 != 0 && le.Uint16(p[2:]) == 0 {
+		return b, nil // about licences
 	}
-	switch binary.LittleEndian.Uint16(p[2:]) & 0xf {
-	case 3:
-		r.active = true
-		return b, plainCaps(p)
-	case 7:
-		if len(p) >= 15 && p[14] == 0x1c && !r.d.may("desktop:control") {
-			return nil, nil
+	// One packet can hold several messages, the server reads them all.
+	kept := make([]byte, 0, len(p))
+	for q := p; len(q) > 0; {
+		m, rest := rdpMessage(q)
+		if m == nil {
+			return nil, errRDP
 		}
+		q = rest
+		switch m[2] & 0xf {
+		case 3:
+			r.active = true
+			if err := plainCaps(m); err != nil {
+				return nil, err
+			}
+		case 7:
+			if len(m) < 15 {
+				return nil, errRDP
+			}
+			if m[14] == 0x1c && !r.d.may("desktop:control") {
+				continue
+			}
+		}
+		kept = append(kept, m...)
 	}
-	return b, nil
+	return repack(b, p, kept), nil
+}
+
+// rdpMessage cuts the first message off a packet, or returns nil when the
+// length it names can't be right.
+func rdpMessage(p []byte) (m, rest []byte) {
+	if len(p) < 6 {
+		return nil, p
+	}
+	n := int(binary.LittleEndian.Uint16(p))
+	if n < 6 || n > len(p) {
+		return nil, p
+	}
+	return p[:n], p[n:]
+}
+
+// repack is the packet b, which held p, with only the messages in kept.
+func repack(b, p, kept []byte) []byte {
+	switch len(kept) {
+	case 0:
+		return nil
+	case len(p):
+		return b
+	}
+	return sendData(b[7], binary.BigEndian.Uint16(b[8:])+1001, binary.BigEndian.Uint16(b[10:]), kept)
 }
 
 // signInInfo replaces the account, the start program and the compression that
@@ -642,10 +681,21 @@ func (r *rdpRelay) fromServer(b []byte) ([]byte, error) {
 		if binary.LittleEndian.Uint32(p) == 0x400 || int(binary.LittleEndian.Uint16(p)) == len(p) && p[2]&0xf == 10 {
 			return nil, errors.New("the server sends its users on to another server, which the gateway doesn't follow")
 		}
-		if p[2] == 0x17 && len(p) >= 15 && p[14] == 0x26 {
-			return nil, nil // names the account and lets the client come back without a check
+		kept, screen := make([]byte, 0, len(p)), false
+		for q := p; len(q) > 0; {
+			m, rest := rdpMessage(q)
+			if m == nil { // licences, and older servers are loose here
+				kept = append(kept, q...)
+				break
+			}
+			q = rest
+			if m[2] == 0x17 && len(m) >= 15 && m[14] == 0x26 {
+				continue // names the account and lets the client come back without a check
+			}
+			screen = screen || slices.Contains([]byte{1, 6, 7}, m[2]&0xf) && m[2]&0xf0 == 0x10
+			kept = append(kept, m...)
 		}
-		if t := p[2] & 0xf; int(binary.LittleEndian.Uint16(p)) <= len(p) && slices.Contains([]byte{1, 6, 7}, t) && p[2]&0xf0 == 0x10 {
+		if b = repack(b, p, kept); b != nil && screen {
 			r.d.screen(b)
 		}
 	}
@@ -658,27 +708,61 @@ func (r *rdpRelay) channel(side string, id uint16, b, p []byte) ([]byte, error) 
 	if name == "" || !r.allowed(name) {
 		return nil, nil
 	}
-	if name != "cliprdr" || len(p) < 8 {
+	if name != "cliprdr" || r.d.may("desktop:files") {
 		return b, nil
 	}
 	// The clipboard can carry files as well, those need their own permission.
-	flags := binary.LittleEndian.Uint32(p[4:])
-	if flags&1 != 0 {
-		r.drop[side] = false
-		if m := p[8:]; len(m) >= 8 && !r.d.may("desktop:files") {
-			switch t := binary.LittleEndian.Uint16(m); {
-			case t == 7 && len(m) >= 24: // what the clipboard can do
-				m[20] &^= 0x04 | 0x08 | 0x10
-			case t == 8 || t == 9: // file contents
-				r.drop[side] = true
-				r.d.s.Note("files_blocked", "true")
-			}
-		}
-	}
-	if r.drop[side] {
+	// What this can't read for sure doesn't pass.
+	if len(p) < 8 {
 		return nil, nil
 	}
+	flags := binary.LittleEndian.Uint32(p[4:])
+	if flags&1 != 0 {
+		r.open[side] = clipboardText(p[8:])
+		if !r.open[side] {
+			r.d.s.Note("files_blocked", "true")
+		}
+	}
+	if !r.open[side] || flags&0x200000 != 0 { // compressed
+		return nil, nil
+	}
+	r.open[side] = flags&2 == 0
 	return b, nil
+}
+
+// clipboardText reads the start of a clipboard message. It takes files out of
+// what a side says it can do, and tells whether the message may pass.
+func clipboardText(m []byte) bool {
+	le := binary.LittleEndian
+	if len(m) < 8 {
+		return false
+	}
+	switch le.Uint16(m) {
+	case 8, 9: // file contents
+		return false
+	case 7: // what the clipboard can do
+		if len(m) < 12 {
+			return false
+		}
+		sets := m[12:]
+		for range le.Uint16(m[8:]) {
+			if len(sets) < 4 {
+				return false
+			}
+			n := int(le.Uint16(sets[2:]))
+			if n < 4 || n > len(sets) {
+				return false
+			}
+			if le.Uint16(sets) == 1 {
+				if n < 12 {
+					return false
+				}
+				sets[8] &^= 0x04 | 0x08 | 0x10
+			}
+			sets = sets[n:]
+		}
+	}
+	return true
 }
 
 // RDPOffer is the set of security protocols in a client's first packet.

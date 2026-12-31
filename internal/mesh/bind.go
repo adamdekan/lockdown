@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +33,11 @@ const (
 	pingEvery = time.Second
 	aliveFor  = 4 * time.Second
 	idleAfter = 90 * time.Second
+
+	// What one peer can make this node remember, and do.
+	maxPings  = 64
+	maxAddrs  = 32
+	callEvery = time.Second
 )
 
 type path struct {
@@ -60,7 +66,11 @@ type Peer struct {
 	pings    map[[12]byte]sentPing
 	lastTry  time.Time
 	lastPing time.Time
-	watch    bool // keep probing even when idle (gateways and routers)
+	lastCall time.Time
+	heard    [maxPings][12]byte // the last pings answered, one that comes again is a copy
+	nextID   int
+	addrs    []netip.AddrPort // where it has answered, oldest first; guarded by Bind.mu
+	watch    bool             // keep probing even when idle (gateways and routers)
 	pq       pqState
 }
 
@@ -87,6 +97,11 @@ func (p *Peer) direct() *path {
 	return b
 }
 
+type stunAsk struct {
+	of netip.AddrPort
+	at time.Time
+}
+
 type relayPkt struct {
 	from *Peer
 	b    []byte
@@ -107,6 +122,7 @@ type Bind struct {
 	byAddr map[netip.AddrPort]*Peer
 	relays map[string]*relay.Client
 	home   string
+	asked  map[[12]byte]stunAsk
 
 	relayIn chan relayPkt
 	closed  chan struct{}
@@ -122,7 +138,7 @@ func NewBind(self relay.Key, log *slog.Logger) *Bind {
 		panic(err)
 	}
 	return &Bind{std: conn.NewDefaultBind(), log: log, self: self, discoPriv: priv, DiscoPub: pub,
-		peers: map[relay.Key]*Peer{}, byAddr: map[netip.AddrPort]*Peer{}, relays: map[string]*relay.Client{},
+		peers: map[relay.Key]*Peer{}, byAddr: map[netip.AddrPort]*Peer{}, relays: map[string]*relay.Client{}, asked: map[[12]byte]stunAsk{},
 		relayIn: make(chan relayPkt, 2048)}
 }
 
@@ -256,7 +272,7 @@ func (b *Bind) wrap(fn conn.ReceiveFunc) conn.ReceiveFunc {
 				continue
 			}
 			if len(p) >= 20 && binary.BigEndian.Uint32(p[4:]) == 0x2112A442 && p[0] == 1 {
-				if a, ok := relay.STUNReply(p); ok && b.onSTUN != nil {
+				if a, ok := relay.STUNReply(p); ok && b.onSTUN != nil && b.wasAsked([12]byte(p[8:20]), from) {
 					b.onSTUN(a)
 				}
 				sizes[i] = 0
@@ -366,6 +382,33 @@ func (b *Bind) viaRelay(p *Peer, x []byte) bool {
 	return false
 }
 
+// ask sends a STUN request.
+func (b *Bind) ask(server netip.AddrPort) {
+	x := relay.STUNRequest()
+	b.mu.Lock()
+	for k, q := range b.asked {
+		if time.Since(q.at) > 10*time.Second {
+			delete(b.asked, k)
+		}
+	}
+	b.asked[[12]byte(x[8:20])] = stunAsk{netip.AddrPortFrom(server.Addr().Unmap(), server.Port()), time.Now()}
+	b.mu.Unlock()
+	b.sendTo(server, x)
+}
+
+// wasAsked tells whether this is the answer to a question of ours, from whom we
+// asked. Anybody can send a packet that looks like one.
+func (b *Bind) wasAsked(id [12]byte, from netip.AddrPort) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	q, ok := b.asked[id]
+	if !ok || q.of != from || time.Since(q.at) > 10*time.Second {
+		return false
+	}
+	delete(b.asked, id)
+	return true
+}
+
 func (b *Bind) sendTo(addr netip.AddrPort, x []byte) error {
 	ep, err := b.std.ParseEndpoint(addr.String())
 	if err != nil {
@@ -410,6 +453,11 @@ func (b *Bind) ping(p *Peer, addr netip.AddrPort) {
 		if time.Since(v.at) > 5*time.Second {
 			delete(p.pings, k)
 		}
+	}
+	// The path in use is always checked.
+	if d := p.direct(); len(p.pings) >= maxPings && (d == nil || d.addr != addr) {
+		p.mu.Unlock()
+		return
 	}
 	p.pings[id] = sentPing{time.Now(), addr}
 	p.mu.Unlock()
@@ -474,13 +522,21 @@ func (b *Bind) disco(pkt []byte, from netip.AddrPort, via *Peer) {
 		if len(body) != 12 {
 			return
 		}
-		if from.IsValid() {
-			b.learn(from, p)
+		p.mu.Lock()
+		again := slices.Contains(p.heard[:], [12]byte(body))
+		if !again {
+			p.heard[p.nextID%maxPings] = [12]byte(body)
+			p.nextID++
+		}
+		p.mu.Unlock()
+		if again {
+			return
 		}
 		x := b.seal(p, mPong, append(append([]byte{}, body...), from.String()...))
 		if from.IsValid() {
-			b.sendTo(from, x)
-			// The peer can reach us here, so check the reverse direction too.
+			// The peer says it is here, so check that. This goes first: the peer
+			// uses the path once it has the answer below, and until its own
+			// answer to this has arrived, nothing from there is let in.
 			if d := p.direct(); d == nil || d.addr != from {
 				p.mu.Lock()
 				known := false
@@ -492,6 +548,7 @@ func (b *Bind) disco(pkt []byte, from netip.AddrPort, via *Peer) {
 					b.ping(p, from)
 				}
 			}
+			b.sendTo(from, x)
 		} else {
 			b.viaRelay(p, x)
 		}
@@ -533,8 +590,14 @@ func (b *Bind) disco(pkt []byte, from netip.AddrPort, via *Peer) {
 			return
 		}
 		p.mu.Lock()
-		p.lastTry = time.Now()
+		soon := time.Since(p.lastCall) < callEvery
+		if !soon {
+			p.lastTry, p.lastCall = time.Now(), time.Now()
+		}
 		p.mu.Unlock()
+		if soon {
+			return
+		}
 		for _, a := range eps {
 			b.ping(p, a)
 		}
@@ -545,6 +608,8 @@ func (b *Bind) disco(pkt []byte, from netip.AddrPort, via *Peer) {
 	}
 }
 
+// learn lets packets from an address through to WireGuard. It must have
+// answered a ping, a ping alone could come from anywhere.
 func (b *Bind) learn(a netip.AddrPort, p *Peer) {
 	b.mu.RLock()
 	same := b.byAddr[a] == p
@@ -555,7 +620,13 @@ func (b *Bind) learn(a netip.AddrPort, p *Peer) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.peers[p.Key] == p {
-		b.byAddr[a] = p
+		if len(p.addrs) >= maxAddrs {
+			if b.byAddr[p.addrs[0]] == p {
+				delete(b.byAddr, p.addrs[0])
+			}
+			p.addrs = p.addrs[1:]
+		}
+		b.byAddr[a], p.addrs = p, append(p.addrs, a)
 	}
 }
 

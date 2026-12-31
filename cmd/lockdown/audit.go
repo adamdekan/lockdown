@@ -37,7 +37,7 @@ func rawLogs(ctx context.Context, l *node.Local) (map[string][]*trust.Envelope, 
 				return nil, err
 			}
 			all = append(all, page...)
-			if len(page) < 1000 {
+			if len(page) == 0 {
 				break
 			}
 		}

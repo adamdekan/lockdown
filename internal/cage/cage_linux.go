@@ -1,6 +1,7 @@
 package cage
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,9 +37,20 @@ func Run(ctx context.Context, s *Spec) (int, error) {
 	if err := unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC); err != nil {
 		return 1, fmt.Errorf("this kernel is too old to confine an agent: %w", err)
 	}
+	stopped, stops, err := os.Pipe() // Init says when the program was paused
+	if err != nil {
+		return 1, err
+	}
+	defer stopped.Close()
+	std := [3]*os.File{os.Stdin, os.Stdout, os.Stderr}
+	t, inner, err := newTerminal(&std)
+	if err != nil {
+		return 1, err
+	}
+	s.Term = std[0] == inner && t != nil
 	c := exec.Command("/proc/self/exe", "cage-setup")
-	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
-	c.ExtraFiles = []*os.File{r}
+	c.Stdin, c.Stdout, c.Stderr = std[0], std[1], std[2]
+	c.ExtraFiles = []*os.File{r, stops}
 	c.Env = []string{}
 	c.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  unix.CLONE_NEWUSER | unix.CLONE_NEWNS | unix.CLONE_NEWPID | unix.CLONE_NEWNET | unix.CLONE_NEWIPC | unix.CLONE_NEWUTS | unix.CLONE_NEWCGROUP,
@@ -46,12 +58,26 @@ func Run(ctx context.Context, s *Spec) (int, error) {
 		GidMappings: []syscall.SysProcIDMap{{ContainerID: s.GID, HostID: s.GID, Size: 1}},
 		AmbientCaps: []uintptr{unix.CAP_SYS_ADMIN, unix.CAP_NET_ADMIN, unix.CAP_SETPCAP},
 		Pdeathsig:   unix.SIGKILL,
+		// Without a session of its own the program could open the person's
+		// terminal as /dev/tty.
+		Setsid: true,
+	}
+	if t != nil {
+		c.SysProcAttr.Setctty, c.SysProcAttr.Ctty = true, slices.Index(std[:], inner)
 	}
 	// Pdeathsig follows the thread that started the child.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if err := c.Start(); err != nil {
+	err = c.Start()
+	stops.Close()
+	if inner != nil {
+		inner.Close()
+	}
+	if err != nil {
 		w.Close()
+		if t != nil {
+			t.own.Close()
+		}
 		return 1, fmt.Errorf("this system doesn't let programs confine others (user namespaces): %w. On Ubuntu see packaging/README.md, in a container give it more rights or use the container as the wall", err)
 	}
 	err = json.NewEncoder(w).Encode(s)
@@ -61,7 +87,51 @@ func Run(ctx context.Context, s *Spec) (int, error) {
 	}
 	stop := context.AfterFunc(ctx, func() { c.Process.Kill() })
 	defer stop()
+	over := make(chan struct{})
+	replaced := make(chan string, 1)
+	go s.watch(over, func(p string) {
+		replaced <- p
+		c.Process.Kill()
+	})
+	if t != nil {
+		t.run()
+	}
+	go func() {
+		for b := make([]byte, 1); ; {
+			if _, err := stopped.Read(b); err != nil {
+				return
+			}
+			t.pause()
+			c.Process.Signal(goOn)
+		}
+	}()
+	// The program is in another session, so these no longer reach it by themselves.
+	sig := make(chan os.Signal, 4)
+	signal.Notify(sig, unix.SIGINT, unix.SIGQUIT)
+	defer signal.Stop(sig)
+	go func() {
+		for {
+			select {
+			case <-over:
+				return
+			case x := <-sig:
+				c.Process.Signal(x)
+			}
+		}
+	}()
 	err = c.Wait()
+	close(over)
+	if t != nil {
+		t.close()
+	}
+	select {
+	case p := <-replaced:
+		if slices.Contains(s.Fresh, p) {
+			return 1, movedAway(p)
+		}
+		return 1, fmt.Errorf("%s was replaced while the agent ran, so it was no longer hidden. The agent was stopped", p)
+	default:
+	}
 	var x *exec.ExitError
 	if errors.As(err, &x) {
 		if x.ExitCode() < 0 {
@@ -70,6 +140,68 @@ func Run(ctx context.Context, s *Spec) (int, error) {
 		return x.ExitCode(), nil
 	}
 	return 0, err
+}
+
+// watch calls f once when a hidden file isn't the one any more that was hidden:
+// the kernel ties what hides it to the file, so a new one would be readable. It
+// also does when one of fresh is there, which must not exist.
+func (s *Spec) watch(over chan struct{}, f func(string)) {
+	type hidden struct {
+		p   string
+		f   *os.File
+		was unix.Stat_t
+	}
+	var hs []*hidden
+	for _, p := range s.Hidden {
+		h := &hidden{p: p}
+		// An open file keeps its number, or a new one could get the same.
+		if fd, err := unix.Open(p, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0); err == nil {
+			h.f = os.NewFile(uintptr(fd), p)
+			defer h.f.Close()
+			unix.Fstat(fd, &h.was)
+		} else if err = unix.Lstat(p, &h.was); err != nil {
+			f(p)
+			return
+		}
+		hs = append(hs, h)
+	}
+	for {
+		for _, h := range hs {
+			var now unix.Stat_t
+			if h.f != nil && unix.Fstat(int(h.f.Fd()), &now) == nil && now.Nlink == 0 {
+				f(h.p)
+				return
+			}
+			// The agent may move a folder with a hidden file, which stays hidden.
+			if unix.Lstat(h.p, &now) == nil && (now.Dev != h.was.Dev || now.Ino != h.was.Ino) {
+				f(h.p)
+				return
+			}
+		}
+		for _, p := range s.Fresh {
+			if _, err := os.Lstat(p); err == nil {
+				f(p)
+				return
+			}
+		}
+		select {
+		case <-over:
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// goOn tells Init that the program can continue after a pause.
+const goOn = unix.SIGUSR1
+
+// carefully opens no link and never waits.
+const carefully = unix.O_NONBLOCK | unix.O_NOFOLLOW
+
+// own tells whether p belongs to whoever runs this.
+func own(p string) bool {
+	var st unix.Stat_t
+	return unix.Lstat(p, &st) == nil && int(st.Uid) == os.Getuid()
 }
 
 // Setup runs in the new namespaces with rights that count only there. It
@@ -88,8 +220,13 @@ func Setup() error {
 	if err := harden(); err != nil {
 		return fmt.Errorf("cannot confine the agent, it was not started: %w", err)
 	}
-	b, _ := json.Marshal(s.Command)
+	b, _ := json.Marshal(start{s.Command, s.Term})
 	return unix.Exec(Dir+"/bin/lockdown", []string{"lockdown", "cage-init", string(b)}, s.Env)
+}
+
+type start struct {
+	Command []string
+	Term    bool
 }
 
 func step(what string, err error) error {
@@ -203,9 +340,23 @@ func walls(s *Spec) error {
 	}
 	// A folder that is a mount can't be renamed. Without that the agent could
 	// put another .git with its own hooks in place.
-	if g := filepath.Join(s.Project, ".git"); isDir("/old" + g) {
-		if err := bind(g, g, true); err != nil {
-			return err
+	// The same goes for every folder above something locked.
+	above := []string{}
+	for _, root := range append([]string{s.Project}, s.RW...) {
+		if g := filepath.Join(root, ".git"); isDir("/old" + g) {
+			above = append(above, g)
+		}
+		for _, p := range s.Locked {
+			for d := filepath.Dir(p); within(d, root) && d != root; d = filepath.Dir(d) {
+				above = append(above, d)
+			}
+		}
+	}
+	slices.SortFunc(above, func(a, b string) int { return cmp.Or(len(a)-len(b), strings.Compare(a, b)) })
+	for _, d := range slices.Compact(above) {
+		// From the new root, so that what is to read only stays that.
+		if err := unix.Mount("/new"+d, "/new"+d, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			return step(d, err)
 		}
 	}
 	for _, p := range s.Locked {
@@ -245,6 +396,16 @@ func walls(s *Spec) error {
 		return step("local network", err)
 	}
 	return step("working directory", unix.Chdir(s.Project))
+}
+
+// movedAway moves a file out of the way that would make git outside run what the
+// agent wrote, also when nobody reads the warning.
+func movedAway(p string) error {
+	to := p + ".from-agent"
+	if err := os.Rename(p, to); err != nil {
+		return fmt.Errorf("the agent made %s, with which git runs programs out here. The agent was stopped. Delete the file before you use git in this folder", p)
+	}
+	return fmt.Errorf("the agent made %s, with which git runs programs out here. The agent was stopped and the file is now called %s", p, filepath.Base(to))
 }
 
 func isDir(p string) bool { fi, err := os.Lstat(p); return err == nil && fi.IsDir() }
@@ -355,10 +516,13 @@ func harden() error {
 // socket, starts the command, and ends with it.
 func Init() error {
 	unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
-	var cmd []string
-	if err := json.Unmarshal([]byte(os.Args[2]), &cmd); err != nil || len(cmd) == 0 {
+	unix.CloseOnExec(4)
+	stops := os.NewFile(4, "stops")
+	var st start
+	if err := json.Unmarshal([]byte(os.Args[2]), &st); err != nil || len(st.Command) == 0 {
 		return errors.New("no command")
 	}
+	cmd := st.Command
 	ln, err := net.Listen("tcp", ProxyAddr)
 	if err != nil {
 		return err
@@ -393,30 +557,42 @@ func Init() error {
 		fmt.Fprintf(os.Stderr, "lockdown: %s is not there inside. Programs come from /usr, name other folders with --ro\n", cmd[0])
 		os.Exit(127)
 	}
-	// Signals from the terminal go to the command as well, this one only waits.
 	sig := make(chan os.Signal, 8)
-	signal.Notify(sig, unix.SIGINT, unix.SIGQUIT, unix.SIGTERM, unix.SIGHUP)
+	signal.Notify(sig, unix.SIGINT, unix.SIGQUIT, unix.SIGTERM, unix.SIGHUP, goOn)
 	c := exec.Command(p, cmd[1:]...)
 	c.Args[0] = cmd[0]
 	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Foreground: st.Term}
 	if err := c.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "lockdown:", err)
 		os.Exit(126)
 	}
 	go func() {
 		for s := range sig {
-			if s == unix.SIGTERM || s == unix.SIGHUP {
-				c.Process.Signal(s)
+			if s == goOn {
+				s = unix.SIGCONT
 			}
+			unix.Kill(-c.Process.Pid, s.(syscall.Signal))
 		}
 	}()
 	go reap(c.Process.Pid)
-	c.Wait()
-	if s, ok := c.ProcessState.Sys().(syscall.WaitStatus); ok && s.Signaled() {
-		os.Exit(128 + int(s.Signal()))
+	for {
+		var ws unix.WaitStatus
+		_, err := unix.Wait4(c.Process.Pid, &ws, unix.WUNTRACED, nil)
+		switch {
+		case err == unix.EINTR:
+		case err != nil:
+			return err
+		case ws.Stopped():
+			if st.Term {
+				stops.Write([]byte{'z'})
+			}
+		case ws.Signaled():
+			os.Exit(128 + int(ws.Signal()))
+		default:
+			os.Exit(ws.ExitStatus())
+		}
 	}
-	os.Exit(c.ProcessState.ExitCode())
-	return nil
 }
 
 // reap takes care of processes whose parents are gone.

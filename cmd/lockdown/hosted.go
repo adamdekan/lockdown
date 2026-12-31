@@ -78,7 +78,7 @@ func hostedAgent(ctx context.Context, a hosted.AgentConfig, log *slog.Logger) (*
 	who := func(ctx context.Context) (string, string, error) {
 		led, self, err := l.Ledger(ctx)
 		if err != nil {
-			return "", "", err
+			return "", "", fmt.Errorf("%w: %w", hosted.ErrAway, err)
 		}
 		if self.Kind != "agent" {
 			return "", "", errors.New("the node in " + a.Dir + " is not an agent")

@@ -162,7 +162,10 @@ func TestShipAgain(t *testing.T) {
 		return nil
 	}
 	head := func(context.Context) (int64, error) { mu.Lock(); defer mu.Unlock(); return has, nil }
-	go l.Ship(t.Context(), put, head)
+	ctx, stop := context.WithCancel(t.Context())
+	over := make(chan struct{})
+	go func() { l.Ship(ctx, put, head); close(over) }()
+	defer func() { stop(); <-over }()
 	until := func(what string, f func() bool) {
 		t.Helper()
 		for range 500 {

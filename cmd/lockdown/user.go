@@ -239,6 +239,7 @@ type requestRow struct {
 	Of        int       `json:"of,omitempty"`
 	Title     string    `json:"title,omitempty"`
 	CanDecide bool      `json:"can_decide"`
+	Unread    bool      `json:"unread,omitempty"` // an exact call whose text can't be opened here
 }
 
 func requestRows(ctx context.Context, l *node.Local, st *trust.State, self *trust.Node) []requestRow {
@@ -272,12 +273,10 @@ func requestRows(ctx context.Context, l *node.Local, st *trust.State, self *trus
 		if b, err := l.Raw(ctx, "POST", "/open", r.Sealed); err == nil {
 			var t trust.RequestText
 			if json.Unmarshal(b, &t) == nil {
-				row.Reason = t.Reason
-				if r.Via != "" { // the gateway's words, not the requester's
-					row.Summary, row.Title = t.Summary, t.Title
-				}
+				row.words(&t, r.Via != "")
 			}
 		}
+		row.Unread = row.Exact && row.Summary == ""
 		out = append(out, row)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -287,6 +286,15 @@ func requestRows(ctx context.Context, l *node.Local, st *trust.State, self *trus
 		return out[i].Created.After(out[j].Created)
 	})
 	return out
+}
+
+// words takes over what the request says. Whoever wrote it may want it to look
+// like something else, so nothing in it can turn or hide text.
+func (r *requestRow) words(t *trust.RequestText, gateway bool) {
+	r.Reason = trust.Printable(t.Reason)
+	if gateway { // the gateway's words, not the requester's
+		r.Summary, r.Title = trust.Printable(t.Summary), trust.Printable(t.Title)
+	}
 }
 
 func cmdRequests(ctx context.Context, args []string) error {
@@ -338,6 +346,13 @@ func decideRequest(ctx context.Context, l *node.Local, id string, yes bool, comm
 	steps, err := decisionOf(st, self, id)
 	if err != nil {
 		return err
+	}
+	if yes {
+		for _, r := range requestRows(ctx, l, st, self) {
+			if r.Unread && slices.ContainsFunc(steps, func(s *trust.Request) bool { return s.ID == r.ID }) {
+				return errors.New("the text of this call can't be opened with your keys, so nobody here knows what it does. Ask for it again, or refuse it")
+			}
+		}
 	}
 	k, err := key()
 	if err != nil {
@@ -851,7 +866,7 @@ func gatewayCall(ctx context.Context, l *node.Local, st *trust.State, gw *trust.
 			Message string `json:"message"`
 		}
 		json.Unmarshal(b, &e)
-		return nil, &refused{e.Message}
+		return nil, &refused{trust.Printable(e.Message)}
 	}
 	return b, nil
 }

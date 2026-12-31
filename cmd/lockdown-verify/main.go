@@ -34,9 +34,10 @@ import (
 
 func main() {
 	network := flag.String("network", "", "identity of the network, from its owner and not from this file")
+	admins := flag.Int("admins", -1, "version of the list of admins that the owner has now, the first one is 0")
 	full := flag.Bool("full", false, "print the recorded content of every session in full")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lockdown-verify [--network ID] [--full] FILE")
+		fmt.Fprintln(os.Stderr, "usage: lockdown-verify [--network ID] [--admins VERSION] [--full] FILE")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -49,7 +50,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	r := Verify(b, *network)
+	r := Verify(b, *network, *admins)
 	r.Print(os.Stdout, *full)
 	if len(r.Bad) > 0 {
 		os.Exit(1)
@@ -119,6 +120,11 @@ type policy struct {
 	Resources    []resource          `json:"resources"`
 	SecurityKeys []securityKey       `json:"security_keys"`
 	OfflineMax   string              `json:"offline_max"`
+	Auditors     []auditor           `json:"auditors"`
+}
+
+type auditor struct {
+	User string `json:"user"`
 }
 
 type resource struct {
@@ -335,7 +341,7 @@ func (a *assertion) valid(k *securityKey, challenge []byte) bool {
 	case ed25519.PublicKey:
 		return ed25519.Verify(p, msg, a.Sig)
 	case *rsa.PublicKey:
-		return p.N.BitLen() >= 2048 && rsa.VerifyPKCS1v15(p, crypto.SHA256, sum[:], a.Sig) == nil
+		return p.N.BitLen() >= 2048 && p.E == 65537 && rsa.VerifyPKCS1v15(p, crypto.SHA256, sum[:], a.Sig) == nil
 	}
 	return false
 }
@@ -387,6 +393,7 @@ type verifier struct {
 	*Report
 	net      string
 	seal     seal
+	atLeast  int // version of the list of admins
 	chain    []*authority
 	policies map[string]*policy
 	tokens   map[string]*delegation
@@ -398,9 +405,10 @@ type verifier struct {
 	records  map[string]string
 }
 
-// Verify checks a whole file.
-func Verify(file []byte, network string) *Report {
-	v := &verifier{Report: &Report{}, policies: map[string]*policy{}, tokens: map[string]*delegation{}, nodes: map[string]*node{}, requests: map[string]*envelope{}, records: map[string]string{}}
+// Verify checks a whole file. The list of admins in it must be at least as new
+// as version admins, -1 for any.
+func Verify(file []byte, network string, admins int) *Report {
+	v := &verifier{Report: &Report{}, atLeast: admins, policies: map[string]*policy{}, tokens: map[string]*delegation{}, nodes: map[string]*node{}, requests: map[string]*envelope{}, records: map[string]string{}}
 	if err := v.run(file, network); err != nil {
 		v.bad("%v", err)
 	}
@@ -462,14 +470,32 @@ func (v *verifier) run(file []byte, network string) error {
 	if err := v.admins(of("genesis"), of("authority"), network); err != nil {
 		return err
 	}
+	switch last := v.chain[len(v.chain)-1]; {
+	case v.atLeast > len(v.chain)-1:
+		return fmt.Errorf("the owner has version %d of the list of admins, this file ends with version %d. Somebody who isn't an admin any more could have made it", v.atLeast, len(v.chain)-1)
+	case v.atLeast < 0:
+		var who []string
+		for _, a := range last.Admins {
+			who = append(who, a.Name)
+		}
+		v.note("the list of admins ends with version %d: %s. Ask the owner whether there is a newer one, or somebody who was removed could have made this file. With --admins VERSION this program does it", len(v.chain)-1, strings.Join(who, ", "))
+	}
 	if err := v.members(of("policy"), of("delegation"), of("node")); err != nil {
 		return err
 	}
 	by := v.nodes[v.seal.Node]
+	if by != nil && by.Kind != "human" {
+		return fmt.Errorf("%s made this file, but only a person who may read the log can vouch for one", name(by))
+	}
 	if by == nil || !top.signedBy(v.net, by.SignKey) {
 		return errors.New("the signature of whoever made this file is not valid")
 	}
 	v.good("made by %s on %s, %s", name(by), by.Name, v.seal.Created.Format(time.RFC3339))
+	if !slices.ContainsFunc(slices.Collect(maps.Values(v.policies)), func(p *policy) bool {
+		return slices.ContainsFunc(p.Auditors, func(a auditor) bool { return strings.EqualFold(a.User, by.User) })
+	}) {
+		v.note("no policy in this file names %s as an auditor", name(by))
+	}
 	tasks := of("task")
 	if len(tasks) != 1 {
 		return errors.New("the task is missing")
@@ -531,10 +557,18 @@ func (v *verifier) admins(first, later []*envelope, network string) error {
 }
 
 func (v *verifier) members(policies, tokens, nodes []*envelope) error {
+	// What only earlier admins have signed was good in its time.
+	last, old := v.chain[len(v.chain)-1], map[string]int{}
 	enough := func(e *envelope) bool {
+		if last.admins(v.net, e) == 0 {
+			old[e.Kind]++
+		}
 		return slices.ContainsFunc(v.chain, func(a *authority) bool { return a.quorum(v.net, e) })
 	}
 	one := func(e *envelope) bool {
+		if last.admins(v.net, e) == 0 {
+			old[e.Kind]++
+		}
 		return slices.ContainsFunc(v.chain, func(a *authority) bool { return a.admins(v.net, e) > 0 })
 	}
 	for _, e := range policies {
@@ -571,12 +605,15 @@ func (v *verifier) members(policies, tokens, nodes []*envelope) error {
 			return fmt.Errorf("the identity of %s doesn't belong to its key", n.Name)
 		case d == nil || !e.signedBy(v.net, d.Key) || !e.signedBy(v.net, n.SignKey):
 			return fmt.Errorf("the identity of %s isn't backed by an admin's invitation", n.Name)
-		case n.Kind != d.Kind || !strings.EqualFold(n.User, d.User) || !slices.Equal(n.Tags, d.Tags) || n.ApproveKey != "" && n.Kind != "human":
+		case n.Kind != d.Kind || strings.ToLower(n.User) != strings.ToLower(d.User) || !slices.Equal(n.Tags, d.Tags) || n.ApproveKey != "" && n.Kind != "human":
 			return fmt.Errorf("%s claims to be more than an admin has allowed", n.Name)
 		}
 		v.nodes[n.ID] = n
 	}
 	v.good("%s and %s, all backed by admins", count(len(v.policies), "policy"), count(len(v.nodes), "device"))
+	if n := old["policy"] + old["delegation"]; n > 0 {
+		v.note("%s and %s carry only signatures of people who aren't admins any more", count(old["policy"], "policy"), count(old["delegation"], "invitation"))
+	}
 	return nil
 }
 
@@ -844,6 +881,9 @@ func (v *verifier) calls() {
 		p := v.policies[e.Detail["policy"]]
 		for _, r := range v.revoked {
 			n := v.nodes[e.Node]
+			if n == nil {
+				continue
+			}
 			hit := r.Kind == "task" && r.Target == t.ID || r.Kind == "agent" && r.Target == t.Agent || r.Kind == "node" && r.Target == n.ID || r.Kind == "delegation" && r.Target == n.Delegation || r.Kind == "user" && strings.EqualFold(r.Target, n.User)
 			late := skew
 			if p != nil {
@@ -1030,9 +1070,23 @@ func clean(s string) string {
 	}, s)
 }
 
+// block is text of several lines, each already marked as quoted.
+type block string
+
 // Print writes the report for people.
 func (r *Report) Print(w io.Writer, full bool) {
-	p := func(f string, a ...any) { fmt.Fprint(w, clean(fmt.Sprintf(f, a...))) }
+	// A value stays on its line, so that none can look like a line of this report.
+	p := func(f string, a ...any) {
+		for i := range a {
+			switch s := a[i].(type) {
+			case string:
+				a[i] = strings.NewReplacer("\n", "\ufffd", "\t", "\ufffd").Replace(s)
+			case block:
+				a[i] = string(s)
+			}
+		}
+		fmt.Fprint(w, clean(fmt.Sprintf(f, a...)))
+	}
 	if len(r.Bad) > 0 {
 		p("NOT VALID\n")
 		for _, x := range r.Bad {
@@ -1080,7 +1134,7 @@ func (r *Report) Print(w io.Writer, full bool) {
 			if !full && len(text) > 400 {
 				text = append(text[:400:400], []rune(" ... (--full shows all)")...)
 			}
-			p("      | %s\n", strings.ReplaceAll(strings.TrimSpace(string(text)), "\n", "\n      | "))
+			p("      | %s\n", block(strings.ReplaceAll(strings.TrimSpace(string(text)), "\n", "\n      | ")))
 		}
 	}
 	p("\nChecked\n")

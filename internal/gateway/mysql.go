@@ -17,6 +17,7 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -323,10 +324,11 @@ const (
 )
 
 type myConn struct {
-	c   net.Conn
-	r   *bufio.Reader
-	w   *bufio.Writer
-	seq byte
+	c    net.Conn
+	r    *bufio.Reader
+	w    *bufio.Writer
+	seq  byte
+	most int // longest packet to accept, 0 for any
 }
 
 func newMyConn(c net.Conn) *myConn {
@@ -339,7 +341,11 @@ func (m *myConn) read() ([]byte, error) {
 		return nil, err
 	}
 	m.seq = h[3] + 1
-	b := make([]byte, int(h[0])|int(h[1])<<8|int(h[2])<<16)
+	n := int(h[0]) | int(h[1])<<8 | int(h[2])<<16
+	if m.most > 0 && n > m.most {
+		return nil, errors.New("the message is too long")
+	}
+	b := make([]byte, n)
 	_, err := io.ReadFull(m.r, b)
 	return b, err
 }
@@ -647,6 +653,10 @@ func mySignIn(ctx context.Context, c net.Conn, res *policy.Resource, user, pass 
 	}
 }
 
+// Collations of big5, sjis, gbk, cp932 and gb18030. In these a backslash or a
+// quote can be the second half of a letter.
+var myOddCharsets = []byte{1, 84, 13, 88, 28, 87, 95, 96, 248, 249, 250}
+
 type myKill struct {
 	node string
 	kill func(whole bool)
@@ -688,7 +698,9 @@ func (g *Gateway) serveMySQL(ctx context.Context, c net.Conn, n *trust.Node, nam
 	if cl.send(hi.encode()) != nil {
 		return
 	}
+	cl.most = 64 << 10 // nobody has been let in yet
 	b, err := cl.read()
+	cl.most = 0
 	if err != nil {
 		return
 	}
@@ -717,6 +729,10 @@ func (g *Gateway) serveMySQL(ctx context.Context, c net.Conn, n *trust.Node, nam
 		return cl.send(myOK)
 	}
 	if g.byStatement(a) {
+		if slices.Contains(myOddCharsets, h.charset) {
+			refuse(1115, "42000", "in the character set of this client a statement can read differently than what an approver sees. Set it to utf8mb4")
+			return
+		}
 		if c.SetDeadline(time.Time{}); welcome() == nil {
 			g.myStatements(ctx, cl, n, res, h, hi.thread)
 		}
@@ -757,7 +773,7 @@ func (g *Gateway) serveMySQL(ctx context.Context, c net.Conn, n *trust.Node, nam
 		c.SetWriteDeadline(time.Now().Add(time.Second))
 		up.c.SetDeadline(time.Now())
 	})()
-	r := &myRelay{g: g, s: s, res: res, node: n, name: name, cl: cl, up: up, prepared: map[uint32]string{}}
+	r := &myRelay{g: g, s: s, res: res, node: n, name: name, cl: cl, up: up, prepared: map[uint32]myStmt{}, long: map[uint32]*bulk{}}
 	err = r.run()
 	why := "closed"
 	var lim myStop
@@ -784,6 +800,18 @@ type myStop string
 
 func (e myStop) Error() string { return string(e) }
 
+// myStmt is a prepared statement.
+type myStmt struct {
+	text      string // the start of it
+	defines   int64
+	returning bool
+}
+
+const (
+	maxPrepared     = 4096
+	statusNoEscapes = 0x200
+)
+
 // myRelay passes commands one at a time and follows every answer to its end.
 type myRelay struct {
 	g           *Gateway
@@ -792,7 +820,9 @@ type myRelay struct {
 	node        *trust.Node
 	name        string
 	cl, up      *myConn
-	prepared    map[uint32]string
+	prepared    map[uint32]myStmt
+	runs        myStmt // what is executed now
+	long        map[uint32]*bulk
 	rows, stmts int64
 	over        error
 	torn        bool // a packet to the client is incomplete
@@ -816,7 +846,16 @@ func (r *myRelay) run() error {
 			if len(b) == maxChunk {
 				return myStop("statements over 16 MB are not supported")
 			}
+			if cmd == 22 && len(r.prepared) >= maxPrepared {
+				if err := r.cl.send(myErr(1461, "42000", fmt.Sprintf("more than %d prepared statements at once", maxPrepared))); err != nil {
+					return err
+				}
+				continue
+			}
 			text = string(b[1:])
+			if err := r.s.countable(text, true); err != nil {
+				return myStop(err.Error())
+			}
 			if done, err := r.intercept(text); err != nil {
 				return err
 			} else if done {
@@ -824,9 +863,23 @@ func (r *myRelay) run() error {
 			}
 		case 23: // execute
 			if len(b) >= 5 {
-				text = "execute: " + r.prepared[binary.LittleEndian.Uint32(b[1:])]
+				r.runs = r.prepared[binary.LittleEndian.Uint32(b[1:])]
+				text = executes + r.runs.text
+				if d := r.long[binary.LittleEndian.Uint32(b[1:])]; d != nil {
+					d.end()
+				}
 				if len(b) > 10 {
 					text += "\n-- values: " + recordValues([][]byte{b[10:]})
+				}
+			}
+		case 24: // a long value in parts
+			if len(b) >= 7 {
+				id := binary.LittleEndian.Uint32(b[1:])
+				if r.long[id] == nil && r.prepared[id].text != "" {
+					r.long[id] = &bulk{rec: r.s.Rec}
+				}
+				if d := r.long[id]; d != nil {
+					d.add(b[7:])
 				}
 			}
 		case 12: // process kill
@@ -836,7 +889,7 @@ func (r *myRelay) run() error {
 				}
 				continue
 			}
-		case 2, 4, 9, 14, 24, 25, 26, 27, 28, 31:
+		case 2, 4, 9, 14, 25, 26, 27, 28, 31:
 		default: // change user, replication, shutdown and whatever comes next
 			if err := r.cl.send(myErr(1047, "08S01", fmt.Sprintf("command %d is not allowed through this gateway", cmd))); err != nil {
 				return err
@@ -856,6 +909,7 @@ func (r *myRelay) run() error {
 		}
 		if cmd == 25 && len(b) == 5 {
 			delete(r.prepared, binary.LittleEndian.Uint32(b[1:]))
+			delete(r.long, binary.LittleEndian.Uint32(b[1:]))
 		}
 		r.up.seq = 0
 		for {
@@ -882,17 +936,6 @@ func (r *myRelay) run() error {
 			return myStop(r.over.Error())
 		}
 	}
-}
-
-var myDDL = regexp.MustCompile(`(?i)^\s*(create|drop|alter|truncate|rename|grant|revoke)\b`)
-
-// myDefines counts statements that change what the database consists of. MySQL
-// reports no changed rows for them.
-func myDefines(q string) int64 {
-	if myDDL.MatchString(q) {
-		return 1
-	}
-	return 0
 }
 
 // intercept handles KILL for a thread number the gateway gave out. The client
@@ -1041,7 +1084,8 @@ func (r *myRelay) answer(cmd byte, text string) error {
 		if len(b) < 9 {
 			return errors.New("unexpected answer")
 		}
-		r.prepared[binary.LittleEndian.Uint32(b[1:])] = text[:min(len(text), 4<<10)]
+		// Its length could be 16 MB, and this stays for the whole session.
+		r.prepared[binary.LittleEndian.Uint32(b[1:])] = myStmt{strings.Clone(text[:min(len(text), 4<<10)]), myDefines(text), myReturning(text)}
 		for _, n := range []uint16{binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[5:])} {
 			if n > 0 {
 				if _, _, err := r.skip(); err != nil {
@@ -1051,6 +1095,10 @@ func (r *myRelay) answer(cmd byte, text string) error {
 		}
 		return nil
 	case 3, 23:
+		q := r.runs
+		if cmd == 3 {
+			q = myStmt{defines: myDefines(text), returning: myReturning(text)}
+		}
 		for {
 			b, err := r.next()
 			if err != nil || r.failed(b) {
@@ -1067,7 +1115,7 @@ func (r *myRelay) answer(cmd byte, text string) error {
 					status = binary.LittleEndian.Uint16(rest)
 				}
 				r.s.Rec.Add("r", fmt.Sprintf("OK, %d rows changed", n))
-				if err := r.s.spent("changes", max(int64(n), myDefines(text))); err != nil {
+				if err := r.s.spent("changes", max(int64(n), q.defines)); err != nil {
 					r.over = err // it has happened, so the client gets its answer
 				}
 			case 0xfb:
@@ -1080,9 +1128,18 @@ func (r *myRelay) answer(cmd byte, text string) error {
 				if cmd == 23 && status&statusCursor != 0 {
 					return nil // rows come with fetch
 				}
+				before := r.rows
 				if status, failed, err = r.data(); err != nil || failed {
 					return err
 				}
+				if n := r.rows - before; n > 0 && q.returning { // MariaDB
+					if err := r.s.spent("changes", n); err != nil {
+						r.over = err
+					}
+				}
+			}
+			if status&statusNoEscapes != 0 && r.s.counts() {
+				r.over = errHidden // \' ends a text there, and not here
 			}
 			if status&statusMore == 0 {
 				return nil

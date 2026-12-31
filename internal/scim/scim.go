@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -54,6 +55,7 @@ type Server struct {
 	mu     sync.Mutex
 	d      data
 	gone   []time.Time // revocations of the last hour
+	again  []time.Time // the same for people who only have to log in again
 	said   map[string]time.Time
 	failed *rate.Limiter
 }
@@ -70,6 +72,7 @@ type user struct {
 	External string   `json:"external,omitempty"`
 	Name     string   `json:"name"` // userName
 	Emails   []string `json:"emails,omitempty"`
+	Was      []string `json:"was,omitempty"` // names from before, devices may still carry them
 	Active   bool     `json:"active"`
 	Left     bool     `json:"left,omitempty"` // the revocation is out
 }
@@ -451,10 +454,12 @@ func (s *Server) changed(ctx context.Context, u *user, was bool) error {
 func (s *Server) leave(ctx context.Context, u *user) error {
 	s.gone = slices.DeleteFunc(s.gone, func(t time.Time) bool { return time.Since(t) > time.Hour })
 	st := s.Ledger.State()
-	for _, name := range u.names() {
+	found := u.Left
+	for _, name := range s.names(u) {
 		if !hasAccess(st, name) {
 			continue
 		}
+		found = true
 		if len(s.gone) >= s.MaxLeavers {
 			if time.Since(s.said[name]) > time.Hour { // it is tried again every few seconds
 				s.said[name] = time.Now()
@@ -467,6 +472,11 @@ func (s *Server) leave(ctx context.Context, u *user) error {
 			return err
 		}
 		s.gone = append(s.gone, time.Now())
+	}
+	if !found { // rather one line too many than a device that stays without anybody knowing
+		if err := s.Audit(audit.Event{Type: "directory.user", Outcome: "nothing", User: u.Name, Detail: map[string]string{"note": "left, says the identity provider, and no device or invite under this name is active"}}); err != nil {
+			return err
+		}
 	}
 	u.Left = true
 	return nil
@@ -499,16 +509,43 @@ func (s *Server) lost(ctx context.Context, g *group, now []string) error {
 		if slices.Contains(now, m) || u == nil {
 			continue
 		}
-		for _, name := range u.names() {
+		out := false
+		for _, name := range s.names(u) {
 			if !hasAccess(st, name) {
 				continue
 			}
+			s.again = slices.DeleteFunc(s.again, func(t time.Time) bool { return time.Since(t) > time.Hour })
+			if len(s.again) >= maxAgain {
+				s.save() // the next try goes on from here
+				return &fault{http.StatusTooManyRequests, "too many people lost a group within an hour"}
+			}
+			s.again = append(s.again, time.Now())
 			if err := s.revoke(ctx, "login", name, "no longer in group "+g.Name, audit.Event{Type: "directory.group", Outcome: "removed", User: name, Detail: map[string]string{"group": g.Name}}); err != nil {
 				return err
 			}
+			out = true
+		}
+		if out {
+			g.Members = slices.DeleteFunc(slices.Clone(g.Members), func(x string) bool { return x == m })
 		}
 	}
 	return nil
+}
+
+// maxAgain bounds how many people an hour have to log in again. Each of them
+// stays in the network's history for good.
+const maxAgain = 1000
+
+// names are all names of a person, also those from before a change. One of
+// those may belong to somebody else by now.
+func (s *Server) names(u *user) []string {
+	out := u.names()
+	for _, w := range u.Was {
+		if !slices.Contains(out, w) && !slices.ContainsFunc(slices.Collect(maps.Values(s.d.Users)), func(o *user) bool { return o != u && o.ID != u.ID && o.Active && slices.Contains(o.names(), w) }) {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func (s *Server) revoke(ctx context.Context, kind, target, why string, ev audit.Event) error {
@@ -545,6 +582,18 @@ func (u *user) json() obj {
 }
 
 func (u *user) set(b obj) error {
+	if u.Name != "" {
+		before := u.names()
+		defer func() {
+			now, was := u.names(), []string{}
+			for _, n := range append(slices.Clone(u.Was), before...) {
+				if !slices.Contains(now, n) && !slices.Contains(was, n) {
+					was = append(was, n)
+				}
+			}
+			u.Was = was[max(0, len(was)-20):]
+		}()
+	}
 	for k, v := range b {
 		switch strings.ToLower(k) {
 		case "username":

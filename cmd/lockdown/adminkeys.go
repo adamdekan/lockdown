@@ -126,6 +126,9 @@ func (a *adminCtx) unprotect(ctx context.Context, name string) (*trust.Authority
 func (a *adminCtx) nextAuthority() *trust.Authority {
 	n := *a.st.Authority
 	n.Epoch, n.Prev, n.Created, n.Nonce = n.Epoch+1, a.st.AuthHash, time.Now().UTC(), ""
+	if a.st.Policy != nil {
+		n.PolicyMin = a.st.Policy.Epoch
+	}
 	n.Admins = slices.Clone(n.Admins)
 	return &n
 }
@@ -144,9 +147,16 @@ func (a *adminCtx) checkKeys(n *trust.Authority) error {
 }
 
 // relied lists the statements that need the signatures of admins: the policy in
-// force and all join tokens.
+// force and all join tokens in force.
 func (a *adminCtx) relied() []*trust.Item {
-	out := a.led.All(trust.KDelegation)
+	var out []*trust.Item
+	for _, it := range a.led.All(trust.KDelegation) {
+		// One that still waits for signatures is a new decision, and nobody
+		// makes it by the way.
+		if a.st.Delegations[it.ID] != nil {
+			out = append(out, it)
+		}
+	}
 	for _, it := range a.led.All(trust.KPolicy) {
 		if it.Env.Hash() == a.st.PolicyHash {
 			out = append(out, it)

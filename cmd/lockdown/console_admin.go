@@ -81,6 +81,9 @@ func (c *console) adminRoutes(api func(string, func(context.Context, *consoleCal
 			if it == nil {
 				return nil, errors.New("this change is gone")
 			}
+			if it.Env.Hash() != q.Hash { // only what was on the screen gets a signature
+				return nil, errors.New("this change isn't the one you looked at any more. Open it again")
+			}
 			n, err := a.cosign(ctx, it)
 			return map[string]int{"have": n, "need": a.st.Authority.Threshold}, err
 		})

@@ -14,7 +14,7 @@ async function cosign() {
   busy.value = true
   error.value = ''
   try {
-    const r = await api.post<{ have: number, need: number }>('admin/cosign', { kind: look.value!.kind, id: look.value!.id })
+    const r = await api.post<{ have: number, need: number }>('admin/cosign', { kind: look.value!.kind, id: look.value!.id, hash: look.value!.hash })
     toast.add({ title: r.have >= r.need ? 'Signed, the change is in force' : `Signed, ${r.have} of ${r.need}`, color: 'success', icon: 'i-lucide-pen-line' })
     look.value = undefined
   } catch (e) { error.value = (e as Error).message } finally { busy.value = false }
@@ -39,7 +39,7 @@ async function cosign() {
       <Nothing v-else icon="i-lucide-inbox" :title="tab === 'open' ? 'Nothing is waiting' : 'No decisions yet'" :text="tab === 'open' ? 'New requests from people and AI agents appear here at once.' : ''" />
     </Panel>
     <UModal :open="!!look" :title="look?.title" description="Compare before you sign. Your signature is added on this device." :ui="{ content: 'max-w-3xl' }" @update:open="v => { if (!v) look = undefined }">
-      <template #body><DiffView v-if="look" :before="look.before || ''" :after="look.after || ''" /><p v-if="error" role="alert" class="text-sm text-error mt-3">{{ error }}</p></template>
+      <template #body><UAlert v-if="look?.unseen" color="warning" variant="subtle" icon="i-lucide-triangle-alert" class="mb-3" title="This change has parts that can't be shown here" description="Another version of Lockdown may have made it. Ask who signed it, and don't sign before you know what it does." /><DiffView v-if="look" :before="look.before || ''" :after="look.after || ''" /><p v-if="error" role="alert" class="text-sm text-error mt-3">{{ error }}</p></template>
       <template #footer>
         <p v-if="look?.mine" class="text-sm text-muted mr-auto">You already signed this.</p>
         <UButton color="neutral" variant="ghost" @click="look = undefined">Close</UButton>
